@@ -113,7 +113,7 @@ test("reconstructs full checkpoints, diffs, tool calls, explicit titles, and pin
 	assert.equal(c02.pinned, true);
 	assert.equal(store.getFiltered("code").length, 1);
 	assert.equal(store.getFiltered("pinned").length, 2);
-	assert.equal(store.getFiltered("all")[0]!.id, "c02"); // newest first
+	assert.equal(store.getFiltered("all")[0]!.id, "c01"); // ascending order (c01 first)
 });
 
 test("live turn updates upgrade active checkpoint on explicit checkpoint tool call", () => {

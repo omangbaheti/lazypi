@@ -197,13 +197,13 @@ test("Quick-Jump modal scrolls selection into view on short terminals and transc
 		const after = stripAnsi(view.render(100).join("\n"));
 		assert.ok(after.includes("Body BBB_10_ZZZ"));
 
-		// Open Quick-Jump on a 12-row terminal and move selection to the last item (c01)
+		// Open Quick-Jump on a 12-row terminal and move selection to the last item (c10)
 		view.handleInput("\x10"); // Ctrl+P
 		for (let i = 0; i < 9; i++) {
 			view.handleInput("\x1b[B"); // Down arrow
 		}
 		const modalScreen = stripAnsi(view.render(100).join("\n"));
-		assert.ok(modalScreen.includes("▶") && modalScreen.includes("c01"), "selected off-screen match should scroll into view");
+		assert.ok(modalScreen.includes("▶") && modalScreen.includes("c10"), "selected off-screen match should scroll into view");
 	} finally {
 		view.dispose();
 	}

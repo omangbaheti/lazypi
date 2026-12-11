@@ -7,7 +7,7 @@ export type SkillInvocationState = "enabled" | "model-disabled" | "disabled";
 export type SkillConfigScope = "project" | "global";
 export type SkillStateSource = "project" | "global" | "default";
 export type SkillSortMode = "alpha" | "group";
-export type OutputTab = "transcript" | "diff" | "tools" | "thinking";
+export type OutputTab = "transcript" | "diff" | "tools" | "thinking" | "raw";
 export type DiffFileStatus = "M" | "A" | "D" | "R" | "?";
 export type DiffScope = "all" | "checkpoint";
 
@@ -37,6 +37,7 @@ export interface ToolCallRecord {
 	startedAt: number;
 	durationMs?: number;
 	expanded: boolean;
+	args?: Record<string, unknown>;
 }
 
 export interface Checkpoint {
@@ -190,6 +191,7 @@ export interface HitRegion {
 		| { type: "focus_pane"; pane: PaneId }
 		| { type: "focus_prompt" }
 		| { type: "toggle_zen" }
+		| { type: "disable_lazypi" }
 		| { type: "toggle_ext_collapse" }
 		| { type: "select_ckpt_filter"; filter: CheckpointFilter }
 		| { type: "select_ckpt"; id: string }
@@ -201,6 +203,7 @@ export interface HitRegion {
 		| { type: "select_mcp_tool"; serverName: string; toolIndex: number; toggle: boolean }
 		| { type: "focus_ext_inspector" }
 		| { type: "select_output_tab"; tab: OutputTab }
+		| { type: "select_transcript_line"; lineIndex: number }
 		| { type: "select_diff_scope"; scope: DiffScope }
 		| { type: "select_diff_file"; index: number }
 		| { type: "focus_diff_subpane"; subpane: "files" | "diff" }

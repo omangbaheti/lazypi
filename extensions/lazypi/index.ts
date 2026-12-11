@@ -129,6 +129,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let overlayTui: TUI | undefined;
 	let view: LazyPiWorkspaceView | undefined;
 	let zenMode = config.zenMode;
+	let lazyPiEnabled = config.autoOpen;
 	let isStreaming = false;
 	let gitSummary: GitSummary = emptyGitSummary();
 	let capturedEditor: EditorComponent | undefined;
@@ -391,7 +392,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 	const updateZenStatusBar = (ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
 		if (!target || !target.hasUI) return;
-		target.ui.setStatus("lazypi", undefined);
+		target.ui.setStatus(
+			"lazypi",
+			lazyPiEnabled ? undefined : "LazyPi off (Alt+L / /lazypi on)",
+		);
 	};
 
 	const refreshAll = async (ctx?: ExtensionContext) => {
@@ -415,9 +419,16 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	const applyOverlayVisibility = () => {
 		if (!overlayHandle) return;
-		// LazyPi stays visible at all times (including in Zen mode and when Pi submenus open —
+		if (!lazyPiEnabled) {
+			disableMainScreenMouse();
+			overlayHandle.setHidden(true);
+			overlayTui?.requestRender();
+			return;
+		}
+		// LazyPi stays visible while enabled (including in Zen mode and when Pi submenus open —
 		// submenus render directly inside LazyPi's framed modal, and higher extension overlays
 		// stack natively on top of LazyPi).
+		enableMainScreenMouse();
 		overlayHandle.setHidden(false);
 		if (!getActiveSubmenu() && !hasOtherVisibleOverlay() && !askUser.isBlocked()) {
 			overlayHandle.focus();
@@ -425,13 +436,36 @@ export default function lazypi(pi: ExtensionAPI): void {
 		overlayTui?.requestRender();
 	};
 
+	const setLazyPiEnabled = (enabled: boolean, ctx?: ExtensionContext) => {
+		const target = ctx ?? lastCtx;
+		lazyPiEnabled = enabled;
+		persistConfig({ autoOpen: enabled });
+		updateZenStatusBar(target);
+		if (!enabled) {
+			applyOverlayVisibility();
+			target?.ui?.notify?.("LazyPi disabled — viewing Pi TUI (/lazypi on or Alt+L to re-enable)", "info");
+			return;
+		}
+		if (!overlayMounted && target) {
+			mountOverlay(target);
+			void refreshAll(target);
+			return;
+		}
+		applyOverlayVisibility();
+		if (target) {
+			void refreshAll(target);
+		}
+	};
+
 	const setZenMode = (nextZen: boolean, ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
+		lazyPiEnabled = true;
 		zenMode = nextZen;
-		persistConfig({ zenMode });
+		persistConfig({ autoOpen: true, zenMode });
 		appendUiEntry({ zenMode });
 		view?.setZenMode(nextZen);
 		applyOverlayVisibility();
+		updateZenStatusBar(target);
 		if (!nextZen && target) {
 			// Refresh collapsed sidebar panels [1], [2], [3] immediately when expanding!
 			void refreshAll(target);
@@ -581,6 +615,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 							onToggleZen: () => {
 								setZenMode(!zenMode);
 							},
+							onDisableLazyPi: () => {
+								setLazyPiEnabled(false);
+							},
 							onToggleExtCollapse: (collapsed) => {
 								persistConfig({ extensionsCollapsed: collapsed });
 								appendUiEntry({ extensionsCollapsed: collapsed });
@@ -683,6 +720,19 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	const runLazyPiCommand = async (rawArgs: string, ctx: ExtensionContext) => {
 		const arg = rawArgs.trim().toLowerCase();
+		if (arg === "off" || arg === "disable" || arg === "hide" || arg === "pi") {
+			setLazyPiEnabled(false, ctx);
+			return;
+		}
+		if (arg === "on" || arg === "enable" || arg === "show") {
+			setLazyPiEnabled(true, ctx);
+			return;
+		}
+		if (arg === "raw") {
+			setLazyPiEnabled(true, ctx);
+			view?.selectOutputTab("raw");
+			return;
+		}
 		if (arg === "zen" || arg === "toggle") {
 			setZenMode(!zenMode, ctx);
 			return;
@@ -716,7 +766,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			view?.focusPane("checkpoints");
 			return;
 		}
-		// Default `/lazypi`: open/un-zen LazyPi and refresh state!
+		// Default `/lazypi`: re-enable/un-zen LazyPi and refresh state!
 		setZenMode(false, ctx);
 		if (!overlayMounted) mountOverlay(ctx);
 		await refreshAll(ctx);
@@ -790,10 +840,18 @@ export default function lazypi(pi: ExtensionAPI): void {
 	// ── Register /lazypi Command & Ctrl+\ Zen Shortcut ────────────────────────
 
 	pi.registerCommand("lazypi", {
-		description: "Open LazyPi TUI or run subcommand (zen | skills | plugins | mcp | checkpoints | reload)",
+		description: "Open LazyPi TUI or run subcommand (on | off | zen | raw | skills | plugins | mcp | checkpoints | reload)",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			await runLazyPiCommand(args, ctx);
+		},
+	});
+
+	pi.registerShortcut("alt+l", {
+		description: "Toggle LazyPi overlay on/off (switch between LazyPi and native Pi TUI)",
+		handler: async (ctx) => {
+			lastCtx = ctx;
+			setLazyPiEnabled(!lazyPiEnabled, ctx);
 		},
 	});
 
@@ -830,6 +888,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		lastCtx = ctx;
 		config = loadLazyPiConfig();
+		lazyPiEnabled = config.autoOpen;
 		const restoredUi = restoreSessionState(ctx);
 		zenMode = restoredUi?.zenMode ?? config.zenMode;
 
@@ -916,7 +975,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 						return inner;
 					});
 				}
-				if (config.autoOpen) {
+				if (lazyPiEnabled) {
 					mountOverlay(ctx, restoredUi);
 				}
 				applyOverlayVisibility();

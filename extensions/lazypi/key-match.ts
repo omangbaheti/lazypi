@@ -3,7 +3,7 @@ import type { CheckpointFilter, ExtensionsTab, OutputTab } from "./types.ts";
 
 export const CHECKPOINT_FILTERS: readonly CheckpointFilter[] = ["all", "code", "pinned"];
 export const EXTENSIONS_TABS: readonly ExtensionsTab[] = ["skills", "plugins", "mcp"];
-export const OUTPUT_TABS: readonly OutputTab[] = ["transcript", "diff", "tools", "thinking"];
+export const OUTPUT_TABS: readonly OutputTab[] = ["transcript", "diff", "tools", "thinking", "raw"];
 
 const RE_SHIFT_J_CHARS = /^J+$/;
 const RE_SHIFT_K_CHARS = /^K+$/;

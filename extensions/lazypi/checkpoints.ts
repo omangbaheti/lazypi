@@ -322,10 +322,10 @@ export class CheckpointStore {
 		return this.checkpoints;
 	}
 
-	/** Most recent first — matching lazygit's Commits rail order */
+	/** Ascending chronological order (c01, c02, ...) matching transcript order */
 	getFiltered(filter: CheckpointFilter): Checkpoint[] {
 		const out: Checkpoint[] = [];
-		for (let i = this.checkpoints.length - 1; i >= 0; i--) {
+		for (let i = 0; i < this.checkpoints.length; i++) {
 			const c = this.checkpoints[i]!;
 			if (filter === "code" && c.diffs.length === 0) continue;
 			if (filter === "pinned" && !c.pinned) continue;
@@ -529,6 +529,7 @@ export class CheckpointStore {
 							output: "",
 							startedAt: ts,
 							expanded: false,
+							args: tc.arguments,
 						};
 						ckpt.tools.push(rec);
 						toolById.set(tc.id, { ckpt, record: rec });
@@ -804,11 +805,13 @@ export class CheckpointStore {
 				output: "",
 				startedAt: Date.now(),
 				expanded: false,
+				args,
 			});
 		} else {
 			existing.target = target;
 			existing.status = "running";
 			existing.summary = initialSummary;
+			existing.args = args;
 		}
 		return ckpt;
 	}

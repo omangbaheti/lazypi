@@ -203,11 +203,11 @@ test("vim keys navigate checkpoints, collapse/uncollapse refreshes [3], and /neo
 	const { view, getRefreshCalls, getZenToggles, getSubmitted } = makeHarness();
 	view.render(140);
 
-	// Initial selected checkpoint is newest (c02)
+	// Initial selected checkpoint is newest (c02), with c01 above it in ascending order
 	assert.equal(view.getSelectedCheckpointId(), "c02");
-	view.handleInput("j"); // move to older c01
+	view.handleInput("k"); // move up to older c01
 	assert.equal(view.getSelectedCheckpointId(), "c01");
-	view.handleInput("]"); // jump newer -> c02
+	view.handleInput("j"); // move down to newer c02
 	assert.equal(view.getSelectedCheckpointId(), "c02");
 
 	// Collapse and uncollapse [3] Skills & Plugins -> must trigger refresh on uncollapse!
@@ -236,7 +236,7 @@ test("mouse clicks toggle Zen, collapse [3], toggle skills, and scroll wheel scr
 	const { view, skills, getZenToggles } = makeHarness(140, 36);
 	view.render(140);
 
-	// Wheel down inside [2] Checkpoints moves from c02 -> c01
+	// Wheel up inside [2] Checkpoints moves from c02 -> c01 in ascending order
 	assert.equal(view.getSelectedCheckpointId(), "c02");
 	const wheelRes = view.handleMouse({
 		type: "wheel",
@@ -250,7 +250,7 @@ test("mouse clicks toggle Zen, collapse [3], toggle skills, and scroll wheel scr
 		shift: false,
 		alt: false,
 		ctrl: false,
-		wheelDelta: 1,
+		wheelDelta: -1,
 	});
 	assert.equal(wheelRes?.handled, true);
 	assert.equal(view.getSelectedCheckpointId(), "c01");
@@ -305,11 +305,11 @@ test("panel [2] Checkpoints shows clean lazygit 1-line id + title rows without d
 	const lines = view.render(120).map(stripAnsi);
 	const ckptHeaderY = lines.findIndex((l) => l.includes("[2] Checkpoints"));
 	assert.ok(ckptHeaderY >= 0, "should render [2] Checkpoints headline");
-	// First row right under [2] header is c02, second row is c01 (1 line per checkpoint, no +2 -1 clutter!)
+	// Ascending order: first row right under [2] header is c01, second row is c02 (1 line per checkpoint, no +2 -1 clutter!)
 	const row1 = lines[ckptHeaderY + 1]!.slice(0, 36);
 	const row2 = lines[ckptHeaderY + 2]!.slice(0, 36);
-	assert.ok(row1.includes("c02") && row1.includes("Add fuzzy"), `expected clean c02 row, got: ${row1}`);
-	assert.ok(row2.includes("c01") && row2.includes("Scaffold"), `expected clean c01 row, got: ${row2}`);
+	assert.ok(row1.includes("c01") && row1.includes("Scaffold"), `expected clean c01 row, got: ${row1}`);
+	assert.ok(row2.includes("c02") && row2.includes("Add fuzzy"), `expected clean c02 row, got: ${row2}`);
 	assert.equal(row1.includes("+2"), false, "panel [2] must not clutter rows with diff stats");
 });
 
@@ -317,13 +317,13 @@ test("handles Kitty CSI-u (Alacritty/Ghostty/Kitty) and modifyOtherKeys sequence
 	const { view, getSubmitted, getZenToggles } = makeHarness(120, 32);
 	view.render(120);
 
-	// Kitty CSI-u 'j' (\x1b[106u) moves c02 -> c01
+	// Kitty CSI-u 'k' (\x1b[107u) moves up c02 -> c01 in ascending order
 	assert.equal(view.getSelectedCheckpointId(), "c02");
-	view.handleInput("\x1b[106u");
+	view.handleInput("\x1b[107u");
 	assert.equal(view.getSelectedCheckpointId(), "c01");
 
-	// xterm modifyOtherKeys 'k' (\x1b[27;1;107~) moves c01 -> c02
-	view.handleInput("\x1b[27;1;107~");
+	// xterm modifyOtherKeys 'j' (\x1b[27;1;106~) moves down c01 -> c02
+	view.handleInput("\x1b[27;1;106~");
 	assert.equal(view.getSelectedCheckpointId(), "c02");
 
 	// Kitty CSI-u 'b' (\x1b[98u) collapses [3]
@@ -434,10 +434,10 @@ test("continuous transcript scrolling syncs active checkpoint bidirectionally", 
 
 	// Direction B: Choose c03 from [2] Checkpoints -> transcript jumps straight to c03's anchor!
 	view.focusPane("checkpoints");
-	view.handleInput("g"); // c04 (newest in [2])
+	view.handleInput("G"); // c04 (newest at bottom in [2])
 	view.render(120);
 	const scrollAtC04 = view.getOutputScroll();
-	view.handleInput("j"); // move to c03
+	view.handleInput("k"); // move up to c03
 	view.render(120);
 	assert.equal(view.getSelectedCheckpointId(), "c03");
 	const scrollAtC03 = view.getOutputScroll();
@@ -793,11 +793,11 @@ test("[ and ] switch sub-tabs in the active panel and do NOT move checkpoints gl
 	assert.equal(view.getSelectedCheckpointId(), "c01", "']' in [2] should switch to Code sub-tab");
 	view.handleInput("["); // back to Checkpoints (All)
 	view.render(130);
-	assert.equal(view.getSelectedCheckpointId(), "c02");
-	view.handleInput("j"); // move down in [2] Checkpoints -> c01
 	assert.equal(view.getSelectedCheckpointId(), "c01");
-	view.handleInput("k"); // move up in [2] Checkpoints -> c02
+	view.handleInput("j"); // move down in [2] Checkpoints -> c02
 	assert.equal(view.getSelectedCheckpointId(), "c02");
+	view.handleInput("k"); // move up in [2] Checkpoints -> c01
+	assert.equal(view.getSelectedCheckpointId(), "c01");
 });
 
 test("Transcript renders color-coded Pi markdown with zero forced RGB backgrounds, and [3] Skills cycles states, scopes, and color-coded groups/sorting", () => {
@@ -1228,5 +1228,122 @@ test("Skill inspector displays color-coded SKILL.md content below controls and s
 		assert.equal(view.isExtInspectorFocused(), false);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
+test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, and both Transcript and Raw have a movable cursor", () => {
+	const checkpoints = new CheckpointStore();
+	const longPrompt = Array.from({ length: 10 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+	const longToolOut = Array.from({ length: 50 }, (_, i) => `Tool out line ${i + 1}`).join("\n");
+
+	checkpoints.onUserPrompt(longPrompt);
+	checkpoints.onAssistantUpdate([], { type: "thinking_delta", delta: "Deep reasoning step A\nDeep reasoning step B" });
+	checkpoints.onAssistantEnd([], undefined);
+	checkpoints.onToolStart("tc1", "bash", { command: "echo raw-arg-check", cwd: "/repo" });
+	checkpoints.onToolEnd("tc1", "bash", { content: [{ type: "text", text: longToolOut }] }, false);
+	checkpoints.onAssistantEnd([{ type: "text", text: "First turn assistant reply." }]);
+	checkpoints.onAgentEnd();
+
+	checkpoints.onUserPrompt("Second turn prompt");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Second turn reply." }]);
+	checkpoints.onAgentEnd();
+
+	let disableCalls = 0;
+	const copied: string[] = [];
+	const fuzzy = new FuzzyCommandEngine({
+		getCommands: () => [],
+		getModels: () => [],
+		getCheckpoints: () => checkpoints.getAll(),
+	});
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 130, rows: 32 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }),
+		} as any,
+		fuzzy,
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onDisableLazyPi() {
+				disableCalls++;
+			},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			onCopyText(t) {
+				copied.push(t);
+			},
+			getSessionMeta: () => ({
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 10%",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		const cleanScreen = stripAnsi(view.render(130).join("\n"));
+		assert.ok(cleanScreen.includes("Raw"), "5th tab Raw should be visible in [4]");
+		assert.ok(cleanScreen.includes("▸"), "Transcript should render a visible line cursor");
+		assert.ok(cleanScreen.includes("Prompt line 6"));
+		assert.equal(cleanScreen.includes("Prompt line 10"), false, "Clean Transcript truncates prompt after 6 lines");
+		assert.equal(cleanScreen.includes("Deep reasoning step A"), false);
+
+		view.focusPane("output");
+		view.handleInput("g");
+		view.render(130);
+		assert.equal(view.getTranscriptCursor(), 0);
+		assert.equal(view.getSelectedCheckpointId(), "c01");
+		view.handleInput("j");
+		view.handleInput("j");
+		const movedScreen = stripAnsi(view.render(130).join("\n"));
+		assert.equal(view.getTranscriptCursor(), 2);
+		assert.ok(movedScreen.includes("L3/"), "bottom metadata should show L3/<total> cursor line");
+
+		view.handleInput("r");
+		assert.equal(view.getOutputTab(), "raw");
+		view.handleInput("g");
+		const rawTop = stripAnsi(view.render(130).join("\n"));
+		assert.ok(rawTop.includes("▸"), "Raw view should also render a visible line cursor");
+		assert.ok(rawTop.includes("Prompt line 10"), "Raw view must show full untruncated user prompt");
+		assert.ok(rawTop.includes("◆ THINKING") && rawTop.includes("Deep reasoning step B"));
+		assert.ok(rawTop.includes("echo raw-arg-check"), "Raw view must show tool arguments");
+
+		view.handleInput("J");
+		view.handleInput("J");
+		view.handleInput("J");
+		const rawLower = stripAnsi(view.render(130).join("\n"));
+		assert.ok(rawLower.includes("Tool out line 50"), "Raw view must show all 50 lines of tool output");
+		assert.ok(view.getTranscriptCursor() > 0);
+
+		view.handleInput("G");
+		const rawBottom = stripAnsi(view.render(130).join("\n"));
+		assert.equal(view.getSelectedCheckpointId(), "c02");
+		assert.ok(rawBottom.includes("Second turn reply."));
+		view.handleInput("k");
+		assert.ok(view.getTranscriptCursor() >= 0);
+
+		view.handleInput("g");
+		view.render(130);
+		view.handleInput("y");
+		assert.equal(copied.length, 1);
+		assert.ok(copied[0]!.includes("THINKING:") && copied[0]!.includes("Tool out line 50"));
+
+		view.handleInput("Q");
+		assert.equal(disableCalls, 1);
+	} finally {
+		view.dispose();
 	}
 });

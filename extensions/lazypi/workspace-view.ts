@@ -73,6 +73,7 @@ import {
 	TranscriptSectionCache,
 	buildThinkingLines,
 	buildToolsLines,
+	formatRawCheckpointText,
 } from "./transcript-renderer.ts";
 import type {
 	Checkpoint,
@@ -92,6 +93,7 @@ import type {
 export interface WorkspaceCallbacks {
 	onSubmitPrompt(event: PromptSubmitEvent): void;
 	onToggleZen(): void;
+	onDisableLazyPi?(): void;
 	onToggleExtCollapse(collapsed: boolean): void;
 	onExtensionsTabChange(tab: ExtensionsTab): void;
 	onOutputTabChange?(tab: OutputTab): void;
@@ -156,7 +158,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	private outputTab: OutputTab = "transcript";
 	private outputScroll = 0;
+	private transcriptCursor = 0;
 	private lastOutputMaxScroll = 0;
+	private lastOutputTotalLines = 0;
 	private lastOutputViewportHeight = 20;
 	private transcriptAnchors: TranscriptAnchor[] = [];
 	private pendingJumpToCheckpointId: string | undefined;
@@ -322,6 +326,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					return;
 				}
 			}
+		} else if (this.outputTab === "raw" && ckpt) {
+			this.copyTextWithToast(formatRawCheckpointText(ckpt));
+			return;
 		} else if (this.outputTab === "thinking" && ckpt?.thinkingText) {
 			this.copyTextWithToast(ckpt.thinkingText);
 			return;
@@ -356,6 +363,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	getOutputTab(): OutputTab {
 		return this.outputTab;
+	}
+
+	getTranscriptCursor(): number {
+		return this.transcriptCursor;
+	}
+
+	selectOutputTab(tab: OutputTab): void {
+		this.setOutputTab(tab);
+		this.activeFocus = "output";
+		this.lastWorkspacePane = "output";
+		this.tui.requestRender();
 	}
 
 	getDiffSubFocus(): "files" | "diff" {
@@ -492,6 +510,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return latest;
 	}
 
+	private isTranscriptView(): boolean {
+		return this.outputTab === "transcript" || this.outputTab === "raw";
+	}
+
 	private selectCheckpointById(id: string): void {
 		const ckpt = this.checkpoints.getById(id);
 		if (!ckpt) return;
@@ -499,18 +521,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.diffFileIdx = 0;
 		const latest = this.checkpoints.getLatest();
 		const isLatestStreaming = Boolean(latest?.id === ckpt.id && latest.streaming);
+		const isTranscript = this.isTranscriptView();
 		this.followLive =
-			isLatestStreaming || (latest?.id === ckpt.id && this.outputTab !== "transcript");
+			isLatestStreaming || (latest?.id === ckpt.id && !isTranscript);
 
-		if (this.outputTab === "transcript") {
+		if (isTranscript) {
 			if (isLatestStreaming) {
 				this.pendingJumpToCheckpointId = undefined;
 				this.outputScroll = this.lastOutputMaxScroll;
+				this.transcriptCursor = Math.max(0, this.lastOutputTotalLines - 1);
 			} else {
 				this.pendingJumpToCheckpointId = ckpt.id;
 				const anchor = this.transcriptAnchors.find((a) => a.checkpointId === ckpt.id);
 				if (anchor) {
 					this.outputScroll = anchor.startLine;
+					this.transcriptCursor = anchor.startLine;
 				}
 			}
 		} else {
@@ -519,14 +544,18 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	private syncCheckpointFromTranscriptScroll(): void {
-		if (this.outputTab !== "transcript" || this.transcriptAnchors.length === 0) return;
-		if (this.lastOutputMaxScroll > 0 && this.outputScroll >= this.lastOutputMaxScroll) {
+		if (!this.isTranscriptView() || this.transcriptAnchors.length === 0) return;
+		const maxIdx = Math.max(0, this.lastOutputTotalLines - 1);
+		if (
+			(this.lastOutputMaxScroll > 0 && this.outputScroll >= this.lastOutputMaxScroll && this.transcriptCursor >= this.outputScroll) ||
+			(maxIdx > 0 && this.transcriptCursor >= maxIdx)
+		) {
 			const lastAnchor = this.transcriptAnchors.at(-1);
 			if (lastAnchor) this.selectedCheckpointId = lastAnchor.checkpointId;
 			this.followLive = true;
 			return;
 		}
-		const probeLine = this.outputScroll + 1;
+		const probeLine = Math.max(0, this.transcriptCursor);
 		let matched = this.transcriptAnchors[0];
 		for (const anchor of this.transcriptAnchors) {
 			if (anchor.startLine <= probeLine) {
@@ -540,12 +569,38 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 	}
 
-	private scrollOutputBy(delta: number): void {
+	private moveTranscriptCursor(delta: number): void {
 		this.pendingJumpToCheckpointId = undefined;
+		const maxIdx = Math.max(0, this.lastOutputTotalLines - 1);
+		const vh = Math.max(1, this.lastOutputViewportHeight);
+		this.transcriptCursor = Math.max(0, Math.min(maxIdx, this.transcriptCursor + delta));
+		if (this.transcriptCursor < this.outputScroll) {
+			this.outputScroll = this.transcriptCursor;
+		} else if (this.transcriptCursor >= this.outputScroll + vh) {
+			this.outputScroll = this.transcriptCursor - vh + 1;
+		}
+		this.outputScroll = Math.max(0, Math.min(this.lastOutputMaxScroll, this.outputScroll));
+		this.followLive =
+			this.transcriptCursor >= maxIdx &&
+			(this.lastOutputMaxScroll === 0 || this.outputScroll >= this.lastOutputMaxScroll);
+		this.syncCheckpointFromTranscriptScroll();
+	}
+
+	private scrollOutputBy(delta: number, moveCursor = false): void {
+		this.pendingJumpToCheckpointId = undefined;
+		const maxIdx = Math.max(0, this.lastOutputTotalLines - 1);
+		const vh = Math.max(1, this.lastOutputViewportHeight);
 		this.outputScroll = Math.max(
 			0,
 			Math.min(this.lastOutputMaxScroll, this.outputScroll + delta),
 		);
+		if (this.isTranscriptView()) {
+			if (moveCursor) {
+				this.transcriptCursor = Math.max(0, Math.min(maxIdx, this.transcriptCursor + delta));
+			}
+			const viewEnd = Math.min(maxIdx, this.outputScroll + vh - 1);
+			this.transcriptCursor = Math.max(this.outputScroll, Math.min(viewEnd, this.transcriptCursor));
+		}
 		this.followLive =
 			this.lastOutputMaxScroll === 0 || this.outputScroll >= this.lastOutputMaxScroll;
 		this.syncCheckpointFromTranscriptScroll();
@@ -573,10 +628,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (tab === "diff") {
 			this.diffSubFocus = "files";
 		}
-		if (tab === "transcript" && this.selectedCheckpointId) {
+		if ((tab === "transcript" || tab === "raw") && this.selectedCheckpointId) {
 			this.pendingJumpToCheckpointId = this.selectedCheckpointId;
 		} else {
 			this.outputScroll = 0;
+			this.transcriptCursor = 0;
 		}
 		this.callbacks.onOutputTabChange?.(tab);
 	}
@@ -826,6 +882,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.callbacks.onToggleZen();
 			return;
 		}
+		if (ch === "Q") {
+			this.callbacks.onDisableLazyPi?.();
+			return;
+		}
 		if (ch === "b" || matchesKey(data, "ctrl+b")) {
 			this.setExtensionsCollapsed(!this.extensionsCollapsed);
 			return;
@@ -1006,7 +1066,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const target = ch === "g" ? list[0] : list.at(-1);
 			if (target) {
 				this.selectCheckpointById(target.id);
-				if (ch === "g") this.followLive = true;
+				if (ch === "G") this.followLive = true;
 			}
 			this.tui.requestRender();
 			return;
@@ -1389,40 +1449,50 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 
-		// ── Transcript / Tools / Thinking navigation ──────────────────────────
+		// ── Transcript / Raw / Tools / Thinking navigation ────────────────────
+		const transcriptMode = this.isTranscriptView();
 		if (shiftJCount > 0) {
-			this.scrollOutputBy(fullPageStep * shiftJCount);
+			this.scrollOutputBy(fullPageStep * shiftJCount, transcriptMode);
 			this.tui.requestRender();
 			return;
 		}
 		if (shiftKCount > 0) {
-			this.scrollOutputBy(-fullPageStep * shiftKCount);
+			this.scrollOutputBy(-fullPageStep * shiftKCount, transcriptMode);
 			this.tui.requestRender();
 			return;
 		}
 		if (lowerJCount > 0) {
-			this.scrollOutputBy(lowerJCount);
+			if (transcriptMode) this.moveTranscriptCursor(lowerJCount);
+			else this.scrollOutputBy(lowerJCount);
 			this.tui.requestRender();
 			return;
 		}
 		if (lowerKCount > 0) {
-			this.scrollOutputBy(-lowerKCount);
+			if (transcriptMode) this.moveTranscriptCursor(-lowerKCount);
+			else this.scrollOutputBy(-lowerKCount);
 			this.tui.requestRender();
 			return;
 		}
 		if (matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) {
-			this.scrollOutputBy(Math.max(4, Math.floor(this.lastOutputViewportHeight / 2)));
+			this.scrollOutputBy(
+				Math.max(4, Math.floor(this.lastOutputViewportHeight / 2)),
+				transcriptMode,
+			);
 			this.tui.requestRender();
 			return;
 		}
 		if (matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) {
-			this.scrollOutputBy(-Math.max(4, Math.floor(this.lastOutputViewportHeight / 2)));
+			this.scrollOutputBy(
+				-Math.max(4, Math.floor(this.lastOutputViewportHeight / 2)),
+				transcriptMode,
+			);
 			this.tui.requestRender();
 			return;
 		}
 		if (ch === "g") {
 			this.pendingJumpToCheckpointId = undefined;
 			this.outputScroll = 0;
+			this.transcriptCursor = 0;
 			this.followLive = false;
 			this.syncCheckpointFromTranscriptScroll();
 			this.tui.requestRender();
@@ -1431,6 +1501,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (ch === "G") {
 			this.pendingJumpToCheckpointId = undefined;
 			this.outputScroll = this.lastOutputMaxScroll;
+			this.transcriptCursor = Math.max(0, this.lastOutputTotalLines - 1);
 			this.followLive = true;
 			const latest = this.checkpoints.getLatest();
 			if (latest) this.selectedCheckpointId = latest.id;
@@ -1445,6 +1516,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		if (ch === "d") {
 			this.setOutputTab("diff");
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "r") {
+			this.setOutputTab(this.outputTab === "raw" ? "transcript" : "raw");
 			this.tui.requestRender();
 			return;
 		}
@@ -1682,6 +1758,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			case "toggle_zen":
 				this.callbacks.onToggleZen();
 				return;
+			case "disable_lazypi":
+				this.callbacks.onDisableLazyPi?.();
+				return;
 			case "toggle_ext_collapse":
 				this.setExtensionsCollapsed(!this.extensionsCollapsed);
 				return;
@@ -1743,6 +1822,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.focusPane("output");
 				this.setOutputTab(action.tab);
 				return;
+			case "select_transcript_line": {
+				this.focusPane("output");
+				this.pendingJumpToCheckpointId = undefined;
+				const maxIdx = Math.max(0, this.lastOutputTotalLines - 1);
+				this.transcriptCursor = Math.max(0, Math.min(maxIdx, action.lineIndex));
+				this.followLive =
+					this.transcriptCursor >= maxIdx &&
+					(this.lastOutputMaxScroll === 0 || this.outputScroll >= this.lastOutputMaxScroll);
+				this.syncCheckpointFromTranscriptScroll();
+				return;
+			}
 			case "select_diff_scope":
 				this.focusPane("output");
 				this.diffScope = action.scope;
@@ -1966,15 +2056,30 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${pendingTag}`, PALETTE.inkMuted)}${liveDot}${toast}`
 						: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${pendingTag}`, PALETTE.inkMuted)}${liveDot}${toast}`;
 			const zenBtn = paint(this.zenMode ? "[z Sidebar]" : "[z Zen]", PALETTE.accent);
+			const piTuiBtn =
+				safeWidth >= 104 && this.callbacks.onDisableLazyPi
+					? paint("[Q Pi TUI]", PALETTE.inkMuted)
+					: "";
+			const rightBtns = piTuiBtn ? `${zenBtn} ${piTuiBtn}` : zenBtn;
 			const rightMeta = dockedAboveOverlay
 				? paint("scroll above · Ctrl+] collapse · Esc cancel", PALETTE.inkMuted)
 				: safeWidth < 88
-					? `${paint(`${meta.modelLabel} · ${meta.contextLabel}`, PALETTE.ink)}  ${zenBtn}`
-					: `${paint(`${meta.modelLabel} (${meta.thinkingLevel}) · ${meta.contextLabel} · ${meta.costLabel}`, PALETTE.ink)}  ${zenBtn}`;
+					? `${paint(`${meta.modelLabel} · ${meta.contextLabel}`, PALETTE.ink)}  ${rightBtns}`
+					: `${paint(`${meta.modelLabel} (${meta.thinkingLevel}) · ${meta.contextLabel} · ${meta.costLabel}`, PALETTE.ink)}  ${rightBtns}`;
 			if (!dockedAboveOverlay) {
+				const piTuiW = piTuiBtn ? visibleWidth(piTuiBtn) : 0;
 				const zenW = visibleWidth(zenBtn);
+				if (piTuiBtn) {
+					this.hitRegions.push({
+						x: Math.max(0, safeWidth - piTuiW - 1),
+						y: statusY,
+						width: piTuiW,
+						height: 1,
+						action: { type: "disable_lazypi" },
+					});
+				}
 				this.hitRegions.push({
-					x: Math.max(0, safeWidth - zenW - 1),
+					x: Math.max(0, safeWidth - (piTuiBtn ? piTuiW + 1 + zenW : zenW) - 1),
 					y: statusY,
 					width: zenW,
 					height: 1,
@@ -2088,6 +2193,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			[diffCount > 0 ? `Diff(${diffCount})` : "Diff", "diff"],
 			["Tools", "tools"],
 			["Thinking", "thinking"],
+			["Raw", "raw"],
 		];
 		const tabStr = tabLabels
 			.map(([lbl, tab]) =>
@@ -2579,11 +2685,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			: getActiveDiffCount(this.diffScope, this.checkpoints, selectedCkpt, meta.git, meta.cwd);
 
 		const toolCount = selectedCkpt?.tools.length ?? 0;
-		const compactTabs = innerW < 52;
+		const compactTabs = innerW < 56;
 		const tTrans = compactTabs ? "Chat" : "Transcript";
 		const tDiff = diffCount > 0 ? `Diff(${diffCount})` : "Diff";
 		const tTools = toolCount > 0 ? `Tools(${toolCount})` : "Tools";
 		const tThink = compactTabs ? "Think" : "Thinking";
+		const tRaw = "Raw";
 
 		const prefix = "[4]";
 		const sepRaw = " - ";
@@ -2593,7 +2700,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			`${mkTab(tTrans, this.outputTab === "transcript")}${sep}` +
 			`${mkTab(tDiff, this.outputTab === "diff")}${sep}` +
 			`${mkTab(tTools, this.outputTab === "tools")}${sep}` +
-			`${mkTab(tThink, this.outputTab === "thinking")}`;
+			`${mkTab(tThink, this.outputTab === "thinking")}${sep}` +
+			`${mkTab(tRaw, this.outputTab === "raw")}`;
 
 		let tx = startX + 3 + prefix.length + 1;
 		const tabPairs: Array<[string, OutputTab]> = [
@@ -2601,6 +2709,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			[tDiff, "diff"],
 			[tTools, "tools"],
 			[tThink, "thinking"],
+			[tRaw, "raw"],
 		];
 		for (const [label, tab] of tabPairs) {
 			this.hitRegions.push({
@@ -2626,6 +2735,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 		const diffBottomTag =
 			isDiffTab && diffCount > 0 ? `${this.diffFileIdx + 1}/${diffCount} files` : undefined;
+		const ckptLabel = this.selectedCheckpointId ?? selectedCkpt?.id ?? "";
+		const cursorBottomTag =
+			this.isTranscriptView() && this.lastOutputTotalLines > 0
+				? `L${this.transcriptCursor + 1}/${this.lastOutputTotalLines}`
+				: undefined;
+		const baseMeta = [ckptLabel, cursorBottomTag].filter(Boolean).join(" · ");
 		const bottomMeta =
 			!this.followLive && this.checkpoints.getLatest()?.streaming
 				? "paused · G live"
@@ -2634,8 +2749,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						? `${diffBottomTag} · ${Math.round((this.outputScroll / this.lastOutputMaxScroll) * 100)}%`
 						: diffBottomTag
 					: this.lastOutputMaxScroll > 0
-						? `${this.selectedCheckpointId ?? selectedCkpt?.id ?? ""} · ${Math.round((this.outputScroll / this.lastOutputMaxScroll) * 100)}%`
-						: (this.selectedCheckpointId ?? selectedCkpt?.id);
+						? `${baseMeta} · ${Math.round((this.outputScroll / this.lastOutputMaxScroll) * 100)}%`
+						: baseMeta || undefined;
 
 		return renderBoxPane({
 			title: "[4] Output",
@@ -2740,6 +2855,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.markdown,
 				rawContentLines,
 			);
+		} else if (this.outputTab === "raw") {
+			this.transcriptAnchors = this.transcriptCache.buildRawTranscriptLines(
+				allCheckpoints,
+				this.selectedCheckpointId,
+				width,
+				this.markdown,
+				rawContentLines,
+			);
 		} else if (selectedCkpt && this.outputTab === "tools") {
 			this.transcriptAnchors = [];
 			buildToolsLines(selectedCkpt, width, rawContentLines);
@@ -2748,22 +2871,28 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			buildThinkingLines(selectedCkpt, width, rawContentLines);
 		}
 
+		const isTranscript = this.isTranscriptView();
+		this.lastOutputTotalLines = allCheckpoints.length > 0 ? rawContentLines.length : 0;
+		const maxLineIdx = Math.max(0, rawContentLines.length - 1);
 		const maxScroll = Math.max(0, rawContentLines.length - height);
 		this.lastOutputMaxScroll = maxScroll;
 
-		if (this.outputTab === "transcript") {
+		if (isTranscript) {
 			if (this.pendingJumpToCheckpointId) {
 				const anchor = this.transcriptAnchors.find(
 					(a) => a.checkpointId === this.pendingJumpToCheckpointId,
 				);
 				if (anchor) {
 					this.outputScroll = Math.max(0, Math.min(maxScroll, anchor.startLine));
+					this.transcriptCursor = Math.max(0, Math.min(maxLineIdx, anchor.startLine));
 				}
 				this.pendingJumpToCheckpointId = undefined;
 			} else if (this.followLive) {
 				this.outputScroll = maxScroll;
+				this.transcriptCursor = maxLineIdx;
 			} else {
 				this.outputScroll = Math.max(0, Math.min(maxScroll, this.outputScroll));
+				this.transcriptCursor = Math.max(0, Math.min(maxLineIdx, this.transcriptCursor));
 			}
 		} else if (this.outputTab === "thinking" && this.followLive && selectedCkpt?.streaming) {
 			this.outputScroll = maxScroll;
@@ -2771,10 +2900,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.outputScroll = Math.max(0, Math.min(maxScroll, this.outputScroll));
 		}
 
+		const cursorFocused = this.zenMode || this.activeFocus === "output";
 		const out: string[] = [];
 		for (let r = 0; r < height; r++) {
-			const entry = rawContentLines[this.outputScroll + r];
-			out.push(padRight(entry?.line ?? "", width));
+			const lineIdx = this.outputScroll + r;
+			const entry = rawContentLines[lineIdx];
+			const isCursorLine =
+				isTranscript && allCheckpoints.length > 0 && entry !== undefined && lineIdx === this.transcriptCursor;
+			const renderedLine = isCursorLine
+				? this.applyTranscriptCursorMarker(entry.line, width, cursorFocused)
+				: padRight(entry?.line ?? "", width);
+			out.push(renderedLine);
 			if (entry?.toolIndex !== undefined) {
 				const ownerId = entry.checkpointId ?? selectedCkpt?.id;
 				if (ownerId) {
@@ -2790,9 +2926,33 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						},
 					});
 				}
+			} else if (isTranscript && allCheckpoints.length > 0 && entry !== undefined) {
+				this.hitRegions.push({
+					x: startX,
+					y: startY + r,
+					width,
+					height: 1,
+					action: {
+						type: "select_transcript_line",
+						lineIndex: lineIdx,
+					},
+				});
 			}
 		}
 		return out;
+	}
+
+	private applyTranscriptCursorMarker(line: string, width: number, focused: boolean): string {
+		const marker = focused
+			? paint("▸", PALETTE.accent, PALETTE.bold)
+			: paint("▸", PALETTE.inkMuted);
+		if (line.startsWith(" ")) {
+			return padRight(`${marker}${line.slice(1)}`, width);
+		}
+		if (!line) {
+			return padRight(marker, width);
+		}
+		return padRight(`${marker}${line}`, width);
 	}
 
 	private buildNavInstructions(
@@ -2913,16 +3073,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					? [
 							k("i", "prompt", true),
 							k("/", "cmd"),
-							k("j/k", "scroll"),
+							k("j/k", "cursor"),
 							k("J/K", "page"),
 							k("z", "sidebar"),
 						]
 					: [
 							k("i", "prompt", true),
 							k("/", "cmd"),
-							k("j/k", "scroll"),
+							k("j/k", "cursor"),
 							k("Shift+J/K", "page"),
 							k("[/]", "tab"),
+							k("r", "raw"),
 							k("z", "sidebar"),
 						];
 		} else {
@@ -2936,8 +3097,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							k("j/k", "move"),
 							k("Shift+J/K", "page"),
 							k("[/]", "tab"),
-							k("{/}", "width"),
+							k("r", "raw"),
 							k("z", "zen"),
+							k("Q", "pi tui"),
 						];
 		}
 

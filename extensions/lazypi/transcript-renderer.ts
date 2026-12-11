@@ -66,6 +66,94 @@ interface CachedBody {
 	lines: TranscriptLine[];
 }
 
+interface RawToolSnapshot {
+	id: string;
+	name: string;
+	status: ToolCallRecord["status"];
+	target: string;
+	summary: string;
+	durationMs: number | undefined;
+	output: string;
+	argsJson: string;
+}
+
+interface CachedRawBody {
+	width: number;
+	streaming: boolean;
+	livePhase: Checkpoint["livePhase"];
+	userPrompt: string;
+	summary: string | undefined;
+	assistantText: string;
+	thinkingText: string;
+	tokensUsed: number | undefined;
+	costUsd: number | undefined;
+	tools: RawToolSnapshot[];
+	lines: TranscriptLine[];
+}
+
+function serializeToolArgs(args: Record<string, unknown> | undefined): string {
+	if (!args) return "";
+	try {
+		const keys = Object.keys(args);
+		if (keys.length === 0) return "";
+		return JSON.stringify(args, null, 2);
+	} catch {
+		return String(args);
+	}
+}
+
+function snapshotRawTools(tools: readonly ToolCallRecord[]): RawToolSnapshot[] {
+	return tools.map((t) => ({
+		id: t.id,
+		name: t.name,
+		status: t.status,
+		target: t.target,
+		summary: t.summary,
+		durationMs: t.durationMs,
+		output: t.output,
+		argsJson: serializeToolArgs(t.args),
+	}));
+}
+
+function matchesCachedRawBody(
+	cached: CachedRawBody,
+	ckpt: Checkpoint,
+	width: number,
+	toolSnaps: readonly RawToolSnapshot[],
+): boolean {
+	if (
+		cached.width !== width ||
+		cached.streaming !== ckpt.streaming ||
+		cached.livePhase !== ckpt.livePhase ||
+		cached.userPrompt !== ckpt.userPrompt ||
+		cached.summary !== ckpt.summary ||
+		cached.assistantText !== ckpt.assistantText ||
+		cached.thinkingText !== ckpt.thinkingText ||
+		cached.tokensUsed !== ckpt.tokensUsed ||
+		cached.costUsd !== ckpt.costUsd ||
+		cached.tools.length !== toolSnaps.length
+	) {
+		return false;
+	}
+	for (let i = 0; i < toolSnaps.length; i++) {
+		const a = cached.tools[i]!;
+		const b = toolSnaps[i]!;
+		if (
+			a.id !== b.id ||
+			a.name !== b.name ||
+			a.status !== b.status ||
+			a.target !== b.target ||
+			a.summary !== b.summary ||
+			a.durationMs !== b.durationMs ||
+			a.output !== b.output ||
+			a.argsJson !== b.argsJson
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
 function matchesCachedBody(
 	cached: CachedBody,
 	ckpt: Checkpoint,
@@ -92,10 +180,41 @@ function matchesCachedBody(
  */
 export class TranscriptSectionCache {
 	private bodyCache = new Map<string, CachedBody>();
+	private rawBodyCache = new Map<string, CachedRawBody>();
 	private readonly maxEntries = 128;
 
 	clear(): void {
 		this.bodyCache.clear();
+		this.rawBodyCache.clear();
+	}
+
+	buildRawTranscriptLines(
+		allCheckpoints: readonly Checkpoint[],
+		selectedCheckpointId: string | undefined,
+		width: number,
+		markdown: TranscriptMarkdownRenderer,
+		out: TranscriptLine[],
+	): TranscriptAnchor[] {
+		const now = Date.now();
+		const anchors: TranscriptAnchor[] = [];
+
+		for (let i = 0; i < allCheckpoints.length; i++) {
+			const ckpt = allCheckpoints[i]!;
+			if (i > 0) {
+				out.push({ line: "" });
+			}
+			const startLine = out.length;
+			const isCurrent = ckpt.id === selectedCheckpointId;
+			this.appendHeaderLines(ckpt, isCurrent, width, now, out);
+			const bodyLines = this.getOrBuildRawBodyLines(ckpt, width, markdown);
+			for (let j = 0; j < bodyLines.length; j++) {
+				out.push(bodyLines[j]!);
+			}
+			const endLine = Math.max(startLine, out.length - 1);
+			anchors.push({ checkpointId: ckpt.id, startLine, endLine });
+		}
+
+		return anchors;
 	}
 
 	buildFullTranscriptLines(
@@ -297,6 +416,200 @@ export class TranscriptSectionCache {
 		});
 		return lines;
 	}
+
+	private getOrBuildRawBodyLines(
+		ckpt: Checkpoint,
+		width: number,
+		markdown: TranscriptMarkdownRenderer,
+	): TranscriptLine[] {
+		const toolSnaps = snapshotRawTools(ckpt.tools);
+		const cached = this.rawBodyCache.get(ckpt.id);
+		if (cached && matchesCachedRawBody(cached, ckpt, width, toolSnaps)) {
+			return cached.lines;
+		}
+
+		const lines: TranscriptLine[] = [];
+		const innerWrapW = Math.max(10, width - 6);
+		const toolWrapW = Math.max(10, width - 8);
+
+		if (ckpt.tokensUsed !== undefined || ckpt.costUsd !== undefined) {
+			const usageParts: string[] = [];
+			if (ckpt.tokensUsed !== undefined) usageParts.push(`tokens: ${ckpt.tokensUsed.toLocaleString()}`);
+			if (ckpt.costUsd !== undefined) usageParts.push(`cost: $${ckpt.costUsd.toFixed(4)}`);
+			lines.push({
+				line: `  ${paint(usageParts.join(" · "), PALETTE.inkMuted)}`,
+				checkpointId: ckpt.id,
+			});
+		}
+
+		if (ckpt.userPrompt.trim().length > 0) {
+			const wrappedPrompt = wrapPlain(ckpt.userPrompt, innerWrapW);
+			const bar = paint("  ▎", PALETTE.accent, PALETTE.bold);
+			const promptChevron = paint("❯ ", PALETTE.accent, PALETTE.bold);
+			for (let i = 0; i < wrappedPrompt.length; i++) {
+				const lead = i === 0 ? promptChevron : "  ";
+				lines.push({
+					line: `${bar} ${lead}${paint(wrappedPrompt[i] ?? "", PALETTE.info, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+			}
+			lines.push({ line: "", checkpointId: ckpt.id });
+		}
+
+		if (ckpt.summary) {
+			for (const l of wrapPlain(ckpt.summary, innerWrapW)) {
+				lines.push({
+					line: `  ${paint("▎", PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
+					checkpointId: ckpt.id,
+				});
+			}
+			lines.push({ line: "", checkpointId: ckpt.id });
+		}
+
+		if (ckpt.thinkingText) {
+			lines.push({
+				line: `  ${paint("◆ THINKING", PALETTE.accent, PALETTE.bold)}`,
+				checkpointId: ckpt.id,
+			});
+			for (const tl of wrapPlain(ckpt.thinkingText, innerWrapW)) {
+				lines.push({
+					line: `  ${paint("│", PALETTE.border)} ${paint(tl, PALETTE.inkMuted, PALETTE.italic)}`,
+					checkpointId: ckpt.id,
+				});
+			}
+			lines.push({ line: "", checkpointId: ckpt.id });
+		}
+
+		for (let idx = 0; idx < ckpt.tools.length; idx++) {
+			const tool = ckpt.tools[idx]!;
+			const snap = toolSnaps[idx]!;
+			const statusColor = getToolStatusColor(tool.status);
+			const isAsk = isAskUserQuestionTool(tool.name);
+			const displayName = isAsk ? "Ask" : tool.name;
+			const nameColor = isAsk ? PALETTE.accent : PALETTE.info;
+			const glyph =
+				tool.status === "error"
+					? "✗"
+					: tool.status === "cancelled"
+						? "○"
+						: tool.status === "running"
+							? "◆"
+							: "✓";
+			const dur = tool.durationMs !== undefined ? ` · ${tool.durationMs}ms` : "";
+			lines.push({
+				line: fillRow(
+					`  ${paint(glyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
+					`${paint(`${tool.status}${dur}`, statusColor)}  `,
+					width,
+				),
+				checkpointId: ckpt.id,
+			});
+			if (snap.argsJson) {
+				lines.push({
+					line: `    ${paint("args:", PALETTE.inkMuted)}`,
+					checkpointId: ckpt.id,
+				});
+				for (const al of wrapPlain(snap.argsJson, toolWrapW)) {
+					lines.push({
+						line: `    ${paint("│", PALETTE.border)} ${paint(al, PALETTE.inkMuted)}`,
+						checkpointId: ckpt.id,
+					});
+				}
+			}
+			lines.push({
+				line: `    ${paint("output:", PALETTE.inkMuted)}`,
+				checkpointId: ckpt.id,
+			});
+			const outBody = tool.output || "(no text output)";
+			for (const ol of wrapPlain(outBody, toolWrapW)) {
+				lines.push({
+					line: `    ${paint("│", PALETTE.border)} ${paint(ol, PALETTE.ink)}`,
+					checkpointId: ckpt.id,
+				});
+			}
+			lines.push({ line: "", checkpointId: ckpt.id });
+		}
+
+		if (ckpt.assistantText) {
+			lines.push({
+				line: `  ${paint("◆ ASSISTANT", PALETTE.success, PALETTE.bold)}`,
+				checkpointId: ckpt.id,
+			});
+			const mdLines = markdown.render(ckpt.assistantText, width, 2, ckpt.streaming);
+			for (const ml of mdLines) {
+				lines.push({ line: ml, checkpointId: ckpt.id });
+			}
+		}
+
+		if (ckpt.streaming) {
+			const phase = ckpt.livePhase ?? (ckpt.assistantText ? "text" : "thinking");
+			const activeTool = getActiveRunningTool(ckpt);
+			if (phase === "waiting_user") {
+				lines.push({
+					line: `  ${paint("◆ Waiting for your answer…", PALETTE.accent, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+			} else if (phase === "tool") {
+				const liveLabel = activeTool
+					? `◆ Running ${activeTool.name}${activeTool.target && activeTool.target !== activeTool.name ? ` ${activeTool.target}` : ""}…`
+					: "◆ Running tool…";
+				lines.push({
+					line: `  ${paint(liveLabel, PALETTE.info, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+			} else if (phase === "thinking") {
+				lines.push({
+					line: `  ${paint("◆ Thinking…", PALETTE.accent, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+			} else if (ckpt.assistantText) {
+				lines.push({
+					line: `  ${paint("◆ Streaming…", PALETTE.success)}`,
+					checkpointId: ckpt.id,
+				});
+			} else {
+				lines.push({
+					line: `  ${paint("◆ Generating response…", PALETTE.success, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+			}
+		}
+
+		if (!this.rawBodyCache.has(ckpt.id) && this.rawBodyCache.size >= this.maxEntries) {
+			const oldest = this.rawBodyCache.keys().next().value;
+			if (oldest !== undefined) this.rawBodyCache.delete(oldest);
+		}
+		this.rawBodyCache.set(ckpt.id, {
+			width,
+			streaming: ckpt.streaming,
+			livePhase: ckpt.livePhase,
+			userPrompt: ckpt.userPrompt,
+			summary: ckpt.summary,
+			assistantText: ckpt.assistantText,
+			thinkingText: ckpt.thinkingText,
+			tokensUsed: ckpt.tokensUsed,
+			costUsd: ckpt.costUsd,
+			tools: toolSnaps,
+			lines,
+		});
+		return lines;
+	}
+}
+
+export function formatRawCheckpointText(ckpt: Checkpoint): string {
+	const parts: string[] = [`${ckpt.id} · ${ckpt.title}`];
+	if (ckpt.userPrompt.trim()) parts.push(`USER:\n${ckpt.userPrompt}`);
+	if (ckpt.summary) parts.push(`SUMMARY:\n${ckpt.summary}`);
+	if (ckpt.thinkingText) parts.push(`THINKING:\n${ckpt.thinkingText}`);
+	for (const tool of ckpt.tools) {
+		const argsJson = serializeToolArgs(tool.args);
+		const lines = [`TOOL: ${tool.name} (${tool.status}) ${tool.target}`];
+		if (argsJson) lines.push(`ARGS:\n${argsJson}`);
+		lines.push(`OUTPUT:\n${tool.output || "(no text output)"}`);
+		parts.push(lines.join("\n"));
+	}
+	if (ckpt.assistantText) parts.push(`ASSISTANT:\n${ckpt.assistantText}`);
+	return parts.join("\n\n");
 }
 
 export function buildToolsLines(

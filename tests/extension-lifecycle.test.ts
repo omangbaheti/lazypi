@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -65,6 +65,7 @@ test("lazypi registers checkpoint tool, /lazypi command, ctrl+\\ shortcut, live 
 		assert.ok(tools.has("checkpoint"), "checkpoint tool must be registered");
 		assert.ok(commands.has("lazypi"), "/lazypi command must be registered");
 		assert.ok(shortcuts.has("ctrl+\\"), "ctrl+\\ Zen shortcut must be registered");
+		assert.ok(shortcuts.has("alt+l"), "alt+l LazyPi toggle shortcut must be registered");
 
 		let autocompleteWrapper: any;
 		let overlayHiddenStates: boolean[] = [];
@@ -171,6 +172,22 @@ test("lazypi registers checkpoint tool, /lazypi command, ctrl+\\ shortcut, live 
 		await shortcuts.get("ctrl+\\").handler(mockCtx);
 		assert.equal(overlayHiddenStates.at(-1), false);
 		assert.equal(mountedView.isZenMode(), false);
+
+		// /lazypi raw switches output tab to Raw
+		await commands.get("lazypi").handler("raw", mockCtx);
+		assert.equal(mountedView.getOutputTab(), "raw");
+
+		// /lazypi off hides LazyPi overlay and persists autoOpen: false
+		await commands.get("lazypi").handler("off", mockCtx);
+		assert.equal(overlayHiddenStates.at(-1), true, "/lazypi off must hide LazyPi overlay");
+		const disabledCfg = JSON.parse(readFileSync(join(tempAgentDir, "lazypi.json"), "utf8"));
+		assert.equal(disabledCfg.autoOpen, false);
+
+		// alt+l re-enables LazyPi overlay and persists autoOpen: true
+		await shortcuts.get("alt+l").handler(mockCtx);
+		assert.equal(overlayHiddenStates.at(-1), false, "alt+l must re-show LazyPi overlay");
+		const enabledCfg = JSON.parse(readFileSync(join(tempAgentDir, "lazypi.json"), "utf8"));
+		assert.equal(enabledCfg.autoOpen, true);
 	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
