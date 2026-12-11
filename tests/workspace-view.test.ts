@@ -1,0 +1,956 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
+import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
+import { LazyPiWorkspaceView } from "../extensions/lazypi/workspace-view.ts";
+import type { ManagedPlugin, ManagedSkill } from "../extensions/lazypi/types.ts";
+
+function stripAnsi(str: string): string {
+	return str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b_pi:[^\x07]*\x07/g, "");
+}
+
+function makeHarness(cols = 140, rows = 36) {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Initial lazygit TUI layout");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Built 4-pane grid with checkpoints." }]);
+	checkpoints.recordExplicitCheckpoint("Scaffold 4-pane grid", "Created responsive layout", false);
+	checkpoints.onAgentEnd();
+
+	checkpoints.onUserPrompt("Add fuzzy /neo command matcher");
+	checkpoints.onToolStart("t1", "edit", {
+		path: "extensions/lazypi/fuzzy-commands.ts",
+		oldText: "old",
+		newText: "new1\nnew2",
+	});
+	checkpoints.onToolEnd("t1", "edit", { content: [{ type: "text", text: "ok" }] }, false);
+	checkpoints.recordExplicitCheckpoint("Add fuzzy /model matcher", undefined, true);
+	checkpoints.onAgentEnd();
+
+	const skills: ManagedSkill[] = [
+		{
+			name: "diagnosing-bugs",
+			description: "Diagnosis loop",
+			scope: "global",
+			source: "user",
+			filePath: "/skills/diagnosing-bugs/SKILL.md",
+			group: "matt",
+			groupColor: "\x1b[36m",
+			state: "enabled",
+			stateSource: "default",
+			sourceDefaultDisabled: false,
+			enabled: true,
+			canPersistToSettings: true,
+		},
+		{
+			name: "unity-cli",
+			description: "Unity CLI",
+			scope: "global",
+			source: "user",
+			filePath: "/skills/unity-cli/SKILL.md",
+			group: "local",
+			groupColor: "\x1b[35m",
+			state: "disabled",
+			stateSource: "global",
+			sourceDefaultDisabled: false,
+			enabled: false,
+			canPersistToSettings: true,
+		},
+	];
+	const plugins: ManagedPlugin[] = [
+		{
+			id: "npm:pi-web-access",
+			name: "pi-web-access",
+			type: "npm",
+			version: "0.48.0",
+			scope: "user",
+			description: "Web search and fetch tools",
+			tools: ["web_search", "fetch_content"],
+			estimatedTokens: 1200,
+			enabled: true,
+			isSelf: false,
+			requiresReloadForUi: false,
+		},
+	];
+
+	const fakeExtensions = {
+		getSkills: () => skills,
+		getPlugins: () => plugins,
+		getPendingChangeCount: () => 0,
+		getCounts: () => ({
+			enabledSkills: skills.filter((s) => s.enabled).length,
+			totalSkills: skills.length,
+			enabledPlugins: plugins.filter((p) => p.enabled).length,
+			totalPlugins: plugins.length,
+		}),
+		toggleSkill: (name: string) => {
+			const s = skills.find((x) => x.name === name)!;
+			s.enabled = !s.enabled;
+			return { ok: true, enabled: s.enabled, message: `toggled ${name}` };
+		},
+		togglePlugin: (id: string) => {
+			const p = plugins.find((x) => x.id === id)!;
+			p.enabled = !p.enabled;
+			return { ok: true, enabled: p.enabled, message: `toggled ${p.name}` };
+		},
+		setAllSkills: (v: boolean) => skills.forEach((s) => (s.enabled = v)),
+		setAllPlugins: (v: boolean) => plugins.forEach((p) => (p.enabled = v)),
+	};
+
+	const fuzzy = new FuzzyCommandEngine({
+		getCommands: () => [{ name: "lazypi", description: "LazyPi TUI" }],
+		getModels: () => [{ provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" }],
+		getCheckpoints: () => checkpoints.getAll(),
+	});
+
+	let zenToggles = 0;
+	let refreshCalls = 0;
+	let submitted: string[] = [];
+
+	const fakeTui = {
+		terminal: { columns: cols, rows },
+		requestRender: () => {},
+	} as unknown as Parameters<typeof LazyPiWorkspaceView.prototype.render> extends never
+		? never
+		: any;
+
+	const view = new LazyPiWorkspaceView({
+		tui: fakeTui,
+		checkpoints,
+		extensions: fakeExtensions as any,
+		fuzzy,
+		extensionsCollapsed: false,
+		extensionsTab: "skills",
+		callbacks: {
+			onSubmitPrompt: (ev) => submitted.push(ev.text),
+			onToggleZen: () => zenToggles++,
+			onToggleExtCollapse: () => {},
+			onExtensionsTabChange: () => {},
+			onPinCheckpoint: () => {},
+			onRefreshAll: () => {
+				refreshCalls++;
+			},
+			onReloadSession: () => {},
+			onAbortStreaming: () => {},
+			getSessionMeta: () => ({
+				cwdLabel: "~/Repositories/pi-frontend",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 38%",
+				costLabel: "$0.14",
+				streaming: false,
+				git: { branch: "main", dirty: true, added: 42, removed: 4, modifiedFiles: 2 },
+			}),
+		},
+	});
+
+	return {
+		view,
+		skills,
+		plugins,
+		getZenToggles: () => zenToggles,
+		getRefreshCalls: () => refreshCalls,
+		getSubmitted: () => submitted,
+	};
+}
+
+test("renders responsively across wide, medium, narrow, and short sizes with zero forced RGB backgrounds and NO yellow INSERT button", () => {
+	for (const [cols, rows] of [
+		[160, 42],
+		[140, 36],
+		[100, 28],
+		[80, 24],
+		[68, 22],
+		[52, 16],
+	] as const) {
+		const { view } = makeHarness(cols, rows);
+		const lines = view.render(cols);
+		assert.equal(lines.length, rows, `height mismatch for ${cols}x${rows}`);
+		for (let i = 0; i < lines.length; i++) {
+			const w = visibleWidth(lines[i]!);
+			assert.ok(w <= cols, `line ${i} overflowed ${cols} cols (got ${w})`);
+			assert.equal(
+				lines[i]!.includes("\x1b[48;2;"),
+				false,
+				`must not force RGB background colors (breaks custom terminal themes) at ${cols}x${rows}`,
+			);
+			assert.equal(
+				lines[i]!.includes("\x1b[38;2;"),
+				false,
+				`must not force RGB foreground colors (breaks custom terminal themes) at ${cols}x${rows}`,
+			);
+		}
+
+		// Narrow mode (<76 cols) shows clickable single-column pane switcher strip
+		const fullPlain = stripAnsi(lines.join("\n"));
+		if (cols < 76) {
+			assert.ok(fullPlain.includes("[1]Ses"), `expected narrow tab bar at ${cols}x${rows}`);
+			assert.ok(fullPlain.includes("[2]Ckpt"), `expected narrow ckpt tab at ${cols}x${rows}`);
+		}
+
+		// Enter prompt mode and confirm NO "INSERT" button badge appears!
+		view.handleInput("i");
+		const promptLines = view.render(cols);
+		const plain = stripAnsi(promptLines.join("\n"));
+		assert.equal(plain.includes("INSERT"), false, "yellow INSERT button must be removed");
+	}
+});
+
+test("vim keys navigate checkpoints, collapse/uncollapse refreshes [3], and /neo submits /model gemini-4-neon", () => {
+	const { view, getRefreshCalls, getZenToggles, getSubmitted } = makeHarness();
+	view.render(140);
+
+	// Initial selected checkpoint is newest (c02)
+	assert.equal(view.getSelectedCheckpointId(), "c02");
+	view.handleInput("j"); // move to older c01
+	assert.equal(view.getSelectedCheckpointId(), "c01");
+	view.handleInput("]"); // jump newer -> c02
+	assert.equal(view.getSelectedCheckpointId(), "c02");
+
+	// Collapse and uncollapse [3] Skills & Plugins -> must trigger refresh on uncollapse!
+	view.handleInput("b");
+	assert.equal(view.isExtensionsCollapsed(), true);
+	assert.equal(getRefreshCalls(), 0);
+	view.handleInput("b");
+	assert.equal(view.isExtensionsCollapsed(), false);
+	assert.equal(getRefreshCalls(), 1);
+
+	// Zen mode shortcut 'z'
+	view.handleInput("z");
+	assert.equal(getZenToggles(), 1);
+
+	// Typing '/' opens fuzzy command prompt; typing 'neo' + Enter submits '/model gemini-4-neon'
+	view.handleInput("/");
+	view.handleInput("n");
+	view.handleInput("e");
+	view.handleInput("o");
+	assert.equal(view.prompt.getSuggestions()[0]!.value, "/model gemini-4-neon");
+	view.handleInput("\r");
+	assert.equal(getSubmitted()[0], "/model gemini-4-neon");
+});
+
+test("mouse clicks toggle Zen, collapse [3], toggle skills, and scroll wheel scrubs checkpoints", () => {
+	const { view, skills, getZenToggles } = makeHarness(140, 36);
+	view.render(140);
+
+	// Wheel down inside [2] Checkpoints moves from c02 -> c01
+	assert.equal(view.getSelectedCheckpointId(), "c02");
+	const wheelRes = view.handleMouse({
+		type: "wheel",
+		button: "none",
+		x: 10,
+		y: 10,
+		screenX: 10,
+		screenY: 10,
+		width: 140,
+		height: 36,
+		shift: false,
+		alt: false,
+		ctrl: false,
+		wheelDelta: 1,
+	});
+	assert.equal(wheelRes?.handled, true);
+	assert.equal(view.getSelectedCheckpointId(), "c01");
+
+	// Focus [3] Skills & Plugins and click ● on first skill in the left pane to toggle/cycle it
+	view.focusPane("extensions");
+	const lines = view.render(140);
+	const skillRowY = lines.findIndex((l) => {
+		const leftCol = stripAnsi(l).slice(0, 44);
+		return leftCol.includes("●") && leftCol.includes("diagnosing-bugs");
+	});
+	assert.ok(skillRowY > 0, "should render diagnosing-bugs row");
+	assert.equal(skills[0]!.enabled, true);
+
+	view.handleMouse({
+		type: "click",
+		button: "left",
+		x: 2,
+		y: skillRowY,
+		screenX: 2,
+		screenY: skillRowY,
+		width: 140,
+		height: 36,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	});
+	assert.equal(skills[0]!.enabled, false);
+
+	// Click [z Zen] button in status strip
+	const zenRowY = lines.findIndex((l) => stripAnsi(l).includes("[z Zen]"));
+	assert.ok(zenRowY >= 0, "should show clickable [z Zen] button");
+	const zenX = stripAnsi(lines[zenRowY]!).indexOf("[z Zen]");
+	view.handleMouse({
+		type: "click",
+		button: "left",
+		x: zenX + 1,
+		y: zenRowY,
+		screenX: zenX + 1,
+		screenY: zenRowY,
+		width: 140,
+		height: 36,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	});
+	assert.equal(getZenToggles(), 1);
+});
+
+test("panel [2] Checkpoints shows clean lazygit 1-line id + title rows without diff stats clutter", () => {
+	const { view } = makeHarness(120, 28);
+	const lines = view.render(120).map(stripAnsi);
+	const ckptHeaderY = lines.findIndex((l) => l.includes("[2] Checkpoints"));
+	assert.ok(ckptHeaderY >= 0, "should render [2] Checkpoints headline");
+	// First row right under [2] header is c02, second row is c01 (1 line per checkpoint, no +2 -1 clutter!)
+	const row1 = lines[ckptHeaderY + 1]!.slice(0, 36);
+	const row2 = lines[ckptHeaderY + 2]!.slice(0, 36);
+	assert.ok(row1.includes("c02") && row1.includes("Add fuzzy"), `expected clean c02 row, got: ${row1}`);
+	assert.ok(row2.includes("c01") && row2.includes("Scaffold"), `expected clean c01 row, got: ${row2}`);
+	assert.equal(row1.includes("+2"), false, "panel [2] must not clutter rows with diff stats");
+});
+
+test("handles Kitty CSI-u (Alacritty/Ghostty/Kitty) and modifyOtherKeys sequences", () => {
+	const { view, getSubmitted, getZenToggles } = makeHarness(120, 32);
+	view.render(120);
+
+	// Kitty CSI-u 'j' (\x1b[106u) moves c02 -> c01
+	assert.equal(view.getSelectedCheckpointId(), "c02");
+	view.handleInput("\x1b[106u");
+	assert.equal(view.getSelectedCheckpointId(), "c01");
+
+	// xterm modifyOtherKeys 'k' (\x1b[27;1;107~) moves c01 -> c02
+	view.handleInput("\x1b[27;1;107~");
+	assert.equal(view.getSelectedCheckpointId(), "c02");
+
+	// Kitty CSI-u 'b' (\x1b[98u) collapses [3]
+	view.handleInput("\x1b[98u");
+	assert.equal(view.isExtensionsCollapsed(), true);
+
+	// Kitty CSI-u '/' + 'n','e','o' + Enter (\x1b[13u) submits /model gemini-4-neon
+	view.handleInput("\x1b[47u");
+	view.handleInput("\x1b[110u");
+	view.handleInput("\x1b[101u");
+	view.handleInput("\x1b[111u");
+	view.handleInput("\x1b[13u");
+	assert.equal(getSubmitted()[0], "/model gemini-4-neon");
+
+	// Kitty CSI-u 'z' (\x1b[122u) triggers Zen mode
+	view.handleInput("\x1b[122u");
+	assert.equal(getZenToggles(), 1);
+});
+
+test("Zen mode collapses sidebar panels 1, 2, 3 into full-width open-tui layout inside LazyPi", () => {
+	const { view } = makeHarness(120, 26);
+	view.setZenMode(true);
+	const lines = view.render(120);
+	assert.equal(lines.length, 26);
+	const plain = stripAnsi(lines.join("\n"));
+
+	// Sidebar panels [1], [2], [3] are completely collapsed
+	assert.equal(plain.includes("[1] Status"), false);
+	assert.equal(plain.includes("[2] Checkpoints"), false);
+	assert.equal(plain.includes("[3] Skills - Plugins"), false);
+	// open-tui-style header, full-width transcript, prompt box, and [z Sidebar] are active
+	assert.ok(plain.includes("π pi"));
+	assert.ok(plain.includes("[z Sidebar]"));
+	assert.ok(plain.includes("❯"));
+	assert.ok(plain.includes("Add fuzzy /model matcher"));
+});
+
+test("continuous transcript scrolling syncs active checkpoint bidirectionally", () => {
+	const checkpoints = new CheckpointStore();
+	for (let i = 1; i <= 4; i++) {
+		checkpoints.onUserPrompt(`Prompt for checkpoint ${i}`);
+		const longBody = Array.from({ length: 10 }, (_, k) => `Checkpoint ${i} line ${k + 1} content`).join("\n");
+		checkpoints.onAssistantEnd([{ type: "text", text: longBody }]);
+		checkpoints.recordExplicitCheckpoint(`Milestone ${i}`, undefined, false);
+		checkpoints.onAgentEnd();
+	}
+
+	const fuzzy = new FuzzyCommandEngine({
+		getCommands: () => [],
+		getModels: () => [],
+		getCheckpoints: () => checkpoints.getAll(),
+	});
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 120, rows: 24 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }),
+			toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+			togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+			setAllSkills() {},
+			setAllPlugins() {},
+		} as any,
+		fuzzy,
+		extensionsCollapsed: false,
+		extensionsTab: "skills",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({
+				cwdLabel: "~/pi-frontend",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 30%",
+				costLabel: "$0.05",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0 },
+			}),
+		},
+	});
+
+	// Initial render lands at latest checkpoint (c04)
+	view.render(120);
+	assert.equal(view.getSelectedCheckpointId(), "c04");
+	const bottomScroll = view.getOutputScroll();
+	assert.ok(bottomScroll > 0, "transcript should be scrollable across all 4 checkpoints");
+
+	// Direction A: Focus [4] Output and press 'g' (scroll to top) -> checkpoint automatically syncs to c01!
+	view.focusPane("output");
+	view.handleInput("g");
+	view.render(120);
+	assert.equal(view.getOutputScroll(), 0);
+	assert.equal(view.getSelectedCheckpointId(), "c01");
+
+	// Scroll down into c02/c03 via Ctrl+D -> checkpoint tracks forward automatically!
+	view.handleInput("\x04"); // Ctrl+D
+	view.handleInput("\x04"); // Ctrl+D
+	view.render(120);
+	assert.notEqual(view.getSelectedCheckpointId(), "c01");
+
+	// Direction B: Choose c03 from [2] Checkpoints -> transcript jumps straight to c03's anchor!
+	view.focusPane("checkpoints");
+	view.handleInput("g"); // c04 (newest in [2])
+	view.render(120);
+	const scrollAtC04 = view.getOutputScroll();
+	view.handleInput("j"); // move to c03
+	view.render(120);
+	assert.equal(view.getSelectedCheckpointId(), "c03");
+	const scrollAtC03 = view.getOutputScroll();
+	assert.ok(scrollAtC03 < scrollAtC04 && scrollAtC03 > 0, "selecting c03 must jump transcript to c03 anchor");
+});
+
+test("Diff tab shows ALL changed files (git working tree + session checkpoints) and supports scope toggle & file jump", () => {
+	const checkpoints = new CheckpointStore();
+	// c01 edited a file (already committed so not in git working tree)
+	checkpoints.onUserPrompt("Edit committed.ts");
+	checkpoints.onToolStart("t1", "edit", {
+		path: "src/committed-earlier.ts",
+		oldText: "old",
+		newText: "new",
+	});
+	checkpoints.onToolEnd("t1", "edit", { content: [{ type: "text", text: "ok" }] }, false);
+	checkpoints.onAgentEnd();
+
+	// c02 has NO edits of its own (e.g. just ran tests / answered a question)
+	checkpoints.onUserPrompt("Run tests");
+	checkpoints.onAssistantEnd([{ type: "text", text: "All tests pass." }]);
+	checkpoints.onAgentEnd();
+
+	const gitDiffs = [
+		{
+			path: "src/alpha.ts",
+			status: "M" as const,
+			source: "git" as const,
+			added: 3,
+			removed: 1,
+			lines: [
+				{ kind: "hunk" as const, text: "@@ -1,2 +1,4 @@" },
+				{ kind: "del" as const, lineNo: 1, text: "-const alpha = 1;" },
+				{ kind: "add" as const, lineNo: 1, text: "+const alpha = 2;" },
+			],
+		},
+		{
+			path: "src/beta.ts",
+			status: "A" as const,
+			source: "git" as const,
+			added: 5,
+			removed: 0,
+			lines: [
+				{ kind: "hunk" as const, text: "@@ -0,0 +1,5 @@" },
+				{ kind: "add" as const, lineNo: 1, text: "+export const beta = true;" },
+			],
+		},
+		{
+			path: "src/gamma-untracked.ts",
+			status: "?" as const,
+			source: "git" as const,
+			added: 2,
+			removed: 0,
+			lines: [
+				{ kind: "hunk" as const, text: "@@ untracked file src/gamma-untracked.ts @@" },
+				{ kind: "add" as const, lineNo: 1, text: "+export const gamma = 42;" },
+			],
+		},
+	];
+
+	const fuzzy = new FuzzyCommandEngine({
+		getCommands: () => [],
+		getModels: () => [],
+		getCheckpoints: () => checkpoints.getAll(),
+	});
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 130, rows: 30 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }),
+			toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+			togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+			setAllSkills() {},
+			setAllPlugins() {},
+		} as any,
+		fuzzy,
+		extensionsCollapsed: false,
+		extensionsTab: "skills",
+		outputTab: "diff",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({
+				cwd: "/repo",
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 12%",
+				costLabel: "$0.01",
+				streaming: false,
+				git: {
+					branch: "main",
+					dirty: true,
+					added: 10,
+					removed: 1,
+					modifiedFiles: 3,
+					diffs: gitDiffs,
+				},
+			}),
+		},
+	});
+
+	// Even though c02 (active checkpoint) has 0 edits, Diff tab defaults to ALL changed files (3 git + 1 session = 4)!
+	const plain = stripAnsi(view.render(130).join("\n"));
+	assert.ok(plain.includes("Diff(4)"), `Expected Diff(4) tab badge, got:\n${plain}`);
+	assert.ok(plain.includes("All changed (4)"));
+	assert.ok(plain.includes("c02 (0)"));
+	// Pinned list shows ALL 4 changed files
+	assert.ok(plain.includes("src/alpha.ts"));
+	assert.ok(plain.includes("src/beta.ts"));
+	assert.ok(plain.includes("src/gamma-untracked.ts"));
+	assert.ok(plain.includes("src/committed-earlier.ts"));
+	// Diff body shows ONLY the selected file (alpha.ts) individually — NOT beta or gamma diff content!
+	assert.ok(plain.includes("+const alpha = 2;"));
+	assert.equal(plain.includes("+export const beta = true;"), false);
+	assert.equal(plain.includes("+export const gamma = 42;"), false);
+
+	// Toggle scope with 's' -> shows only selected checkpoint c02 (0 files)
+	view.focusPane("output");
+	view.handleInput("s");
+	const ckptScopePlain = stripAnsi(view.render(130).join("\n"));
+	assert.ok(ckptScopePlain.includes("No file changes recorded in c02"));
+
+	// Toggle back with 's', then use j / k in the left Files panel to choose files individually!
+	view.handleInput("s");
+	view.render(130);
+	assert.equal(view.getDiffSubFocus(), "files");
+	assert.ok(plain.includes("Files"));
+
+	view.handleInput("j"); // move to beta.ts
+	const betaPlain = stripAnsi(view.render(130).join("\n"));
+	assert.equal(view.getOutputScroll(), 0, "switching file resets diff scroll to top of that file");
+	assert.ok(betaPlain.includes("+export const beta = true;"));
+	assert.equal(betaPlain.includes("+const alpha = 2;"), false);
+
+	// Move to gamma-untracked.ts with j, then press Enter -> focuses right Diff panel!
+	view.handleInput("j");
+	const gammaPlain = stripAnsi(view.render(130).join("\n"));
+	assert.ok(gammaPlain.includes("+export const gamma = 42;"));
+
+	view.handleInput("\r"); // Enter -> focus right diff sub-panel
+	assert.equal(view.getDiffSubFocus(), "diff");
+	view.handleInput("j"); // while focused on diff, j scrolls diff (does NOT change file!)
+	const stillGamma = stripAnsi(view.render(130).join("\n"));
+	assert.ok(stillGamma.includes("+export const gamma = 42;"));
+
+	// Press Esc -> returns focus to left Files panel, where k selects beta.ts again!
+	view.handleInput("\x1b"); // Escape
+	assert.equal(view.getDiffSubFocus(), "files");
+	view.handleInput("k");
+	const backBetaPlain = stripAnsi(view.render(130).join("\n"));
+	assert.ok(backBetaPlain.includes("+export const beta = true;"));
+});
+
+test("Shift+[ and Shift+] resize outer sidebar and Diff split panels, and Shift+J/K scroll full pages including hold repeats", () => {
+	const checkpoints = new CheckpointStore();
+	for (let i = 1; i <= 5; i++) {
+		checkpoints.onUserPrompt(`Prompt ${i}`);
+		const body = Array.from({ length: 14 }, (_, k) => `Turn ${i} line ${k + 1}`).join("\n");
+		checkpoints.onAssistantEnd([{ type: "text", text: body }]);
+		checkpoints.onAgentEnd();
+	}
+
+	const resizeEvents: Array<{ sidebarWidthRatio: number; diffFilesWidthRatio: number }> = [];
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 130, rows: 24 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }),
+			toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+			togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+			setAllSkills() {},
+			setAllPlugins() {},
+		} as any,
+		fuzzy: new FuzzyCommandEngine({ getCommands: () => [], getModels: () => [], getCheckpoints: () => checkpoints.getAll() }),
+		extensionsCollapsed: false,
+		extensionsTab: "skills",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onLayoutResize(r) {
+				resizeEvents.push(r);
+			},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({
+				cwd: "/repo",
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 12%",
+				costLabel: "$0.01",
+				streaming: false,
+				git: {
+					branch: "main",
+					dirty: true,
+					added: 5,
+					removed: 1,
+					modifiedFiles: 1,
+					diffs: [
+						{
+							path: "a.ts",
+							status: "M",
+							source: "git",
+							added: 5,
+							removed: 1,
+							lines: [{ kind: "add", lineNo: 1, text: "+line" }],
+						},
+					],
+				},
+			}),
+		},
+	});
+
+	// 1. Shift+[ and Shift+] resize outer sidebar width
+	view.focusPane("checkpoints");
+	view.render(130);
+	const initialSidebar = view.getSidebarWidthRatio();
+	view.handleInput("}"); // Shift+] (legacy)
+	assert.ok(view.getSidebarWidthRatio() > initialSidebar);
+	view.handleInput("\x1b[91;2u"); // Shift+[ (Kitty CSI-u)
+	assert.equal(view.getSidebarWidthRatio(), initialSidebar);
+	assert.ok(resizeEvents.length >= 2);
+
+	// 2. In [4] Diff: Shift+[ and Shift+] resize inner Diff file-list panel width
+	view.focusPane("output");
+	view.handleInput("]"); // Transcript -> Diff
+	const initialDiffRatio = view.getDiffFilesWidthRatio();
+	view.handleInput("\x1b[93;2u"); // Shift+] (Kitty CSI-u)
+	assert.ok(view.getDiffFilesWidthRatio() > initialDiffRatio);
+	view.handleInput("{"); // Shift+[
+	assert.equal(view.getDiffFilesWidthRatio(), initialDiffRatio);
+
+	// 3. Back in Transcript: Shift+J / Shift+K scroll full pages & support hold repeats (and ignore :3 release!)
+	view.handleInput("["); // Diff -> Transcript
+	view.render(130);
+	view.handleInput("g"); // scroll to line 0
+	view.render(130);
+	assert.equal(view.getOutputScroll(), 0);
+
+	// Single Shift+J via Kitty CSI-u (\x1b[106;2u) scrolls a full page
+	view.handleInput("\x1b[106;2u");
+	const afterOnePage = view.getOutputScroll();
+	assert.ok(afterOnePage >= 10, `expected full page scroll >= 10, got ${afterOnePage}`);
+
+	// Holding Shift+J (Kitty repeat :2 event) keeps scrolling another full page
+	view.handleInput("\x1b[106:74;2:2u");
+	const afterHoldRepeat = view.getOutputScroll();
+	assert.ok(afterHoldRepeat > afterOnePage, "holding Shift+J (:2 repeat) must keep scrolling pages");
+
+	// Key release (:3) MUST be ignored (no extra scroll!)
+	view.handleInput("\x1b[106:74;2:3u");
+	assert.equal(view.getOutputScroll(), afterHoldRepeat, "Kitty release :3 must not scroll");
+
+	// Coalesced hold chunk ("KK") scrolls 2 full pages back up!
+	view.handleInput("KK");
+	assert.ok(view.getOutputScroll() < afterOnePage, "coalesced Shift+K hold must scroll multiple pages up");
+});
+
+test("[ and ] switch sub-tabs in the active panel and do NOT move checkpoints globally", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("First prompt");
+	checkpoints.onToolStart("t1", "edit", { path: "a.ts", oldText: "a", newText: "b" });
+	checkpoints.onToolEnd("t1", "edit", { content: [{ type: "text", text: "ok" }] }, false);
+	checkpoints.onAgentEnd();
+	checkpoints.onUserPrompt("Second prompt");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Done" }]);
+	checkpoints.onAgentEnd();
+
+	const fuzzy = new FuzzyCommandEngine({
+		getCommands: () => [],
+		getModels: () => [],
+		getCheckpoints: () => checkpoints.getAll(),
+	});
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 130, rows: 30 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [{ name: "s1", description: "Skill 1", scope: "global", source: "s", filePath: "/s", enabled: true, canPersistToSettings: false }],
+			getPlugins: () => [{ id: "p1", name: "plug1", type: "npm", version: "1.0", scope: "user", description: "Plug", tools: [], estimatedTokens: 0, enabled: true, isSelf: false, requiresReloadForUi: false }],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 1, totalSkills: 1, enabledPlugins: 1, totalPlugins: 1 }),
+			toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+			togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+			setAllSkills() {},
+			setAllPlugins() {},
+		} as any,
+		fuzzy,
+		extensionsCollapsed: false,
+		extensionsTab: "skills",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({
+				cwd: "/repo",
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 10%",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	// In [4] Output: pressing ']' moves from Transcript -> Diff WITHOUT changing selected checkpoint c02!
+	view.focusPane("output");
+	view.render(130);
+	assert.equal(view.getSelectedCheckpointId(), "c02");
+	view.handleInput("]");
+	const diffPlain = stripAnsi(view.render(130).join("\n"));
+	assert.equal(view.getSelectedCheckpointId(), "c02", "']' must NOT change checkpoint from Output pane");
+	assert.ok(diffPlain.includes("All changed (1)"), "']' should switch [4] Output from Transcript to Diff");
+
+	// Pressing '[' moves back from Diff -> Transcript
+	view.handleInput("[");
+	const transPlain = stripAnsi(view.render(130).join("\n"));
+	assert.ok(transPlain.includes("First prompt"), "'[' should switch [4] Output back to Transcript");
+
+	// In [3] Skills - Plugins: ']' switches from Skills to Plugins
+	view.focusPane("extensions");
+	view.handleInput("]");
+	const plugPlain = stripAnsi(view.render(130).join("\n"));
+	assert.ok(plugPlain.includes("plug1"), "']' should switch [3] from Skills to Plugins");
+
+	// In [2] Checkpoints: ']' switches sub-tab All -> Code (only c01 has diffs), while j/k moves checkpoints!
+	view.focusPane("checkpoints");
+	view.handleInput("]");
+	view.render(130);
+	assert.equal(view.getSelectedCheckpointId(), "c01", "']' in [2] should switch to Code sub-tab");
+	view.handleInput("["); // back to Checkpoints (All)
+	view.render(130);
+	assert.equal(view.getSelectedCheckpointId(), "c02");
+	view.handleInput("j"); // move down in [2] Checkpoints -> c01
+	assert.equal(view.getSelectedCheckpointId(), "c01");
+	view.handleInput("k"); // move up in [2] Checkpoints -> c02
+	assert.equal(view.getSelectedCheckpointId(), "c02");
+});
+
+test("Transcript renders color-coded Pi markdown with zero forced RGB backgrounds, and [3] Skills cycles states, scopes, and color-coded groups/sorting", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Explain `highlightCode`");
+	checkpoints.onAssistantEnd([
+		{
+			type: "text",
+			text: "# Summary\n\nUse **bold** and `inlineCode` cleanly.\n\n```ts\nconst answer: number = 42;\n```\n\n- item one",
+		},
+	]);
+	checkpoints.onAgentEnd();
+
+	let skillScope: "project" | "global" = "project";
+	let skillSort: "alpha" | "group" = "group";
+	const skills: Array<{
+		name: string;
+		description: string;
+		scope: "global";
+		source: string;
+		filePath: string;
+		group: string;
+		groupColor: string;
+		state: "enabled" | "model-disabled" | "disabled";
+		stateSource: "project" | "global" | "default";
+		sourceDefaultDisabled: boolean;
+		enabled: boolean;
+		canPersistToSettings: boolean;
+	}> = [
+		{
+			name: "zeta-ui",
+			description: "UI polish",
+			scope: "global",
+			source: "auto",
+			filePath: "/skills/zeta-ui/SKILL.md",
+			group: "emil",
+			groupColor: "\x1b[36m",
+			state: "enabled",
+			stateSource: "default",
+			sourceDefaultDisabled: false,
+			enabled: true,
+			canPersistToSettings: true,
+		},
+		{
+			name: "alpha-plan",
+			description: "Planning",
+			scope: "global",
+			source: "auto",
+			filePath: "/skills/alpha-plan/SKILL.md",
+			group: "pstack",
+			groupColor: "\x1b[35m",
+			state: "model-disabled",
+			stateSource: "global",
+			sourceDefaultDisabled: true,
+			enabled: true,
+			canPersistToSettings: true,
+		},
+	];
+
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 132, rows: 32 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => skills,
+			getPlugins: () => [],
+			getSkillScope: () => skillScope,
+			getSkillSort: () => skillSort,
+			setSkillScope: (next: "project" | "global") => {
+				skillScope = next;
+			},
+			setSkillSort: (next: "alpha" | "group") => {
+				skillSort = next;
+			},
+			cycleSkill: (name: string) => {
+				const s = skills.find((x) => x.name === name)!;
+				s.state =
+					s.state === "enabled"
+						? "model-disabled"
+						: s.state === "model-disabled"
+							? "disabled"
+							: "enabled";
+				s.stateSource = skillScope;
+				s.enabled = s.state !== "disabled";
+				return { ok: true, enabled: s.enabled, state: s.state, message: `${name} -> ${s.state}` };
+			},
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({
+				enabledSkills: skills.filter((s) => s.state === "enabled").length,
+				totalSkills: skills.length,
+				enabledPlugins: 0,
+				totalPlugins: 0,
+			}),
+			toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+			togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+			setAllSkills() {},
+			setAllPlugins() {},
+		} as any,
+		fuzzy: new FuzzyCommandEngine({ getCommands: () => [], getModels: () => [], getCheckpoints: () => checkpoints.getAll() }),
+		extensionsCollapsed: false,
+		extensionsTab: "skills",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({
+				cwd: "/repo",
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 10%",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	// 1. Transcript has ANSI color-coded headings, inline code, and syntax-highlighted code blocks, with zero forced RGB bg!
+	const rawTranscript = view.render(132).join("\n");
+	assert.equal(rawTranscript.includes("\x1b[48;2;"), false, "no forced RGB backgrounds allowed");
+	assert.ok(rawTranscript.includes("\x1b[33m") && rawTranscript.includes("Summary"), "heading should be color-coded");
+	assert.ok(rawTranscript.includes("\x1b[35m") && rawTranscript.includes("inlineCode"), "inline code should be color-coded");
+	assert.ok(rawTranscript.includes("const") && rawTranscript.includes("42"), "code block should render");
+
+	// 2. Focus [3] Skills: grouped sort shows color-coded group headers ('emil', 'pstack')
+	view.focusPane("extensions");
+	const groupedRaw = view.render(132).join("\n");
+	const groupedPlain = stripAnsi(groupedRaw);
+	assert.ok(groupedPlain.includes("Project (t)"));
+	assert.ok(groupedPlain.includes("Group (s)"));
+	assert.ok(groupedPlain.includes("emil (1)"));
+	assert.ok(groupedPlain.includes("pstack (1)"));
+	assert.ok(groupedRaw.includes("\x1b[36m") && groupedRaw.includes("\x1b[35m"), "groups use distinct ANSI colors");
+
+	// 3. Pressing Enter cycles skill state: enabled -> model-disabled -> disabled -> enabled!
+	assert.equal(skills[0]!.state, "enabled"); // zeta-ui is first under 'emil' group!
+	view.handleInput("\r");
+	assert.equal(skills[0]!.state, "model-disabled");
+	view.handleInput("\r");
+	assert.equal(skills[0]!.state, "disabled");
+	view.handleInput("\r");
+	assert.equal(skills[0]!.state, "enabled");
+
+	// 4. 't' toggles Project <-> Global scope; 's' toggles Group <-> A-Z alphabetical sort!
+	view.handleInput("t");
+	assert.equal(skillScope, "global");
+	view.handleInput("s");
+	assert.equal(skillSort, "alpha");
+	const alphaPlain = stripAnsi(view.render(132).join("\n"));
+	assert.ok(alphaPlain.includes("Global (t)"));
+	assert.ok(alphaPlain.includes("A-Z (s)"));
+	// In alphabetical order, alpha-plan appears before zeta-ui!
+	assert.ok(alphaPlain.indexOf("alpha-plan") < alphaPlain.indexOf("zeta-ui"));
+});
