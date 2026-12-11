@@ -1,0 +1,440 @@
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, join, relative } from "node:path";
+import { promisify } from "node:util";
+import type { DiffFileStatus, DiffHunkLine, FileDiffRecord, GitSummary } from "./types.ts";
+
+const execFileAsync = promisify(execFile);
+const MAX_GIT_BUFFER = 8 * 1024 * 1024;
+const MAX_LINES_PER_FILE = 300;
+const MAX_UNTRACKED_BYTES = 128 * 1024;
+
+export function emptyGitSummary(): GitSummary {
+	return {
+		branch: "",
+		dirty: false,
+		added: 0,
+		removed: 0,
+		modifiedFiles: 0,
+		diffs: [],
+	};
+}
+
+export function normalizeDiffPath(filePath: string, cwd?: string): string {
+	let cleaned = filePath.trim();
+	if (cwd && isAbsolute(cleaned)) {
+		const rel = relative(cwd, cleaned);
+		if (rel && !rel.startsWith("..")) {
+			cleaned = rel;
+		}
+	}
+	cleaned = cleaned.replace(/\\/g, "/").replace(/^\.\//, "");
+	return cleaned;
+}
+
+function unquoteGitPath(raw: string): string {
+	const trimmed = raw.trim();
+	if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+		return trimmed
+			.slice(1, -1)
+			.replace(/\\"/g, '"')
+			.replace(/\\\\/g, "\\");
+	}
+	return trimmed;
+}
+
+export function parseMultiFileGitDiff(
+	diffText: string,
+	pathMapper?: (gitPath: string) => string,
+): FileDiffRecord[] {
+	const results: FileDiffRecord[] = [];
+	if (!diffText.trim()) return results;
+
+	const rawBlocks = diffText.split(/^diff --git /m).filter(Boolean);
+	for (const block of rawBlocks) {
+		const rawLines = block.split("\n");
+		const header = rawLines[0] ?? "";
+		const headerMatch = header.match(/^a\/(.+?)\s+b\/(.+)$/);
+
+		let oldPath = headerMatch ? unquoteGitPath(headerMatch[1]!) : "";
+		let newPath = headerMatch ? unquoteGitPath(headerMatch[2]!) : "";
+		let status: DiffFileStatus = "M";
+		let isBinary = false;
+
+		const lines: DiffHunkLine[] = [];
+		let added = 0;
+		let removed = 0;
+		let lineNo = 1;
+		let truncatedCount = 0;
+
+		for (let i = 1; i < rawLines.length; i++) {
+			const raw = rawLines[i]!;
+			if (raw.startsWith("new file mode ")) {
+				status = "A";
+				continue;
+			}
+			if (raw.startsWith("deleted file mode ")) {
+				status = "D";
+				continue;
+			}
+			if (raw.startsWith("rename from ")) {
+				status = "R";
+				oldPath = unquoteGitPath(raw.slice("rename from ".length));
+				continue;
+			}
+			if (raw.startsWith("rename to ")) {
+				status = "R";
+				newPath = unquoteGitPath(raw.slice("rename to ".length));
+				continue;
+			}
+			if (raw.startsWith("--- ")) {
+				const p = raw.slice(4).trim();
+				if (p === "/dev/null") status = "A";
+				else if (p.startsWith("a/")) oldPath = unquoteGitPath(p.slice(2));
+				continue;
+			}
+			if (raw.startsWith("+++ ")) {
+				const p = raw.slice(4).trim();
+				if (p === "/dev/null") status = "D";
+				else if (p.startsWith("b/")) newPath = unquoteGitPath(p.slice(2));
+				continue;
+			}
+			if (raw.startsWith("Binary files ") || raw.startsWith("GIT binary patch")) {
+				isBinary = true;
+				continue;
+			}
+			if (
+				raw.startsWith("index ") ||
+				raw.startsWith("old mode ") ||
+				raw.startsWith("new mode ") ||
+				raw.startsWith("similarity index ") ||
+				raw.startsWith("dissimilarity index ") ||
+				raw.startsWith("\\ No newline at end of file")
+			) {
+				continue;
+			}
+
+			if (raw.startsWith("@@")) {
+				const match = raw.match(/\+(\d+)/);
+				if (match) lineNo = Number.parseInt(match[1] ?? "1", 10);
+				if (lines.length < MAX_LINES_PER_FILE) {
+					lines.push({ kind: "hunk", text: raw });
+				} else {
+					truncatedCount++;
+				}
+			} else if (raw.startsWith("+")) {
+				added++;
+				if (lines.length < MAX_LINES_PER_FILE) {
+					lines.push({ kind: "add", lineNo: lineNo++, text: raw });
+				} else {
+					lineNo++;
+					truncatedCount++;
+				}
+			} else if (raw.startsWith("-")) {
+				removed++;
+				if (lines.length < MAX_LINES_PER_FILE) {
+					lines.push({ kind: "del", lineNo, text: raw });
+				} else {
+					truncatedCount++;
+				}
+			} else if (raw.startsWith(" ")) {
+				if (lines.length < MAX_LINES_PER_FILE) {
+					lines.push({ kind: "ctx", lineNo: lineNo++, text: raw });
+				} else {
+					lineNo++;
+					truncatedCount++;
+				}
+			}
+		}
+
+		if (isBinary) {
+			lines.push({ kind: "ctx", text: "  (binary file changed)" });
+		} else if (truncatedCount > 0) {
+			lines.push({ kind: "ctx", text: `  … ${truncatedCount} more diff lines` });
+		}
+
+		const chosenPath = status === "D" ? oldPath || newPath : newPath || oldPath;
+		if (!chosenPath) continue;
+		const displayPath = pathMapper ? pathMapper(chosenPath) : chosenPath;
+
+		results.push({
+			path: displayPath,
+			status,
+			source: "git",
+			added,
+			removed,
+			lines:
+				lines.length > 0
+					? lines
+					: [{ kind: "ctx", text: status === "R" ? `  renamed from ${oldPath}` : "  (no text diff)" }],
+		});
+	}
+
+	return results;
+}
+
+interface PorcelainEntry {
+	xy: string;
+	status: DiffFileStatus;
+	gitPath: string;
+	oldGitPath?: string;
+}
+
+function parsePorcelainStatus(stdout: string): PorcelainEntry[] {
+	const entries: PorcelainEntry[] = [];
+	for (const line of stdout.split("\n")) {
+		if (!line || line.length < 4) continue;
+		const xy = line.slice(0, 2);
+		const rest = line.slice(3).trimEnd();
+		if (!rest) continue;
+
+		let gitPath = rest;
+		let oldGitPath: string | undefined;
+		if ((xy.includes("R") || xy.includes("C")) && rest.includes(" -> ")) {
+			const [from, to] = rest.split(" -> ");
+			oldGitPath = unquoteGitPath(from ?? "");
+			gitPath = unquoteGitPath(to ?? rest);
+		} else {
+			gitPath = unquoteGitPath(rest);
+		}
+
+		let status: DiffFileStatus = "M";
+		if (xy === "??") status = "?";
+		else if (xy.includes("D")) status = "D";
+		else if (xy.includes("R")) status = "R";
+		else if (xy.includes("A")) status = "A";
+
+		entries.push({ xy, status, gitPath, oldGitPath });
+	}
+	return entries;
+}
+
+async function buildUntrackedFileDiff(
+	fullPath: string,
+	displayPath: string,
+): Promise<FileDiffRecord> {
+	try {
+		const buf = await readFile(fullPath);
+		if (buf.length === 0) {
+			return {
+				path: displayPath,
+				status: "?",
+				source: "git",
+				added: 0,
+				removed: 0,
+				lines: [{ kind: "hunk", text: `@@ new untracked file ${displayPath} (empty) @@` }],
+			};
+		}
+		// Check first 4KB for NUL bytes to detect binary files
+		const sampleLen = Math.min(buf.length, 4096);
+		for (let i = 0; i < sampleLen; i++) {
+			if (buf[i] === 0) {
+				return {
+					path: displayPath,
+					status: "?",
+					source: "git",
+					added: 0,
+					removed: 0,
+					lines: [{ kind: "ctx", text: `  (untracked binary file, ${buf.length} bytes)` }],
+				};
+			}
+		}
+
+		const text = buf.subarray(0, MAX_UNTRACKED_BYTES).toString("utf8");
+		const allLines = text.split("\n");
+		// Don't double-count trailing newline
+		if (allLines.length > 1 && allLines.at(-1) === "") {
+			allLines.pop();
+		}
+		const preview = allLines.slice(0, MAX_LINES_PER_FILE);
+		const lines: DiffHunkLine[] = [
+			{
+				kind: "hunk",
+				text: `@@ untracked file ${displayPath} (${allLines.length} lines) @@`,
+			},
+			...preview.map<DiffHunkLine>((l, idx) => ({
+				kind: "add",
+				lineNo: idx + 1,
+				text: `+${l}`,
+			})),
+		];
+		if (allLines.length > preview.length || buf.length > MAX_UNTRACKED_BYTES) {
+			const remaining = Math.max(0, allLines.length - preview.length);
+			lines.push({
+				kind: "ctx",
+				text:
+					buf.length > MAX_UNTRACKED_BYTES
+						? "  … file truncated (exceeds 128KB preview)"
+						: `  … ${remaining} more lines`,
+			});
+		}
+		return {
+			path: displayPath,
+			status: "?",
+			source: "git",
+			added: allLines.length,
+			removed: 0,
+			lines,
+		};
+	} catch {
+		return {
+			path: displayPath,
+			status: "?",
+			source: "git",
+			added: 0,
+			removed: 0,
+			lines: [{ kind: "ctx", text: "  (untracked file)" }],
+		};
+	}
+}
+
+export async function readGitSummary(cwd: string): Promise<GitSummary> {
+	try {
+		const [topRes, branchRes, statusRes] = await Promise.all([
+			execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+				cwd,
+				timeout: 2000,
+			}),
+			execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+				cwd,
+				timeout: 2000,
+			}).catch(() =>
+				execFileAsync("git", ["symbolic-ref", "--short", "HEAD"], {
+					cwd,
+					timeout: 2000,
+				}).catch(() => ({ stdout: "HEAD" })),
+			),
+			execFileAsync(
+				"git",
+				["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
+				{
+					cwd,
+					timeout: 2500,
+					maxBuffer: MAX_GIT_BUFFER,
+				},
+			),
+		]);
+
+		const repoRoot = topRes.stdout.trim() || cwd;
+		const branch = branchRes.stdout.trim() || "HEAD";
+		const statusEntries = parsePorcelainStatus(statusRes.stdout);
+
+		const toDisplayPath = (gitRelPath: string): string => {
+			const abs = join(repoRoot, gitRelPath);
+			const rel = relative(cwd, abs).replace(/\\/g, "/");
+			if (!rel || rel.startsWith("../..")) return gitRelPath;
+			return rel.replace(/^\.\//, "");
+		};
+
+		// Read full unified diff vs HEAD (covers staged + unstaged tracked changes).
+		// On an unborn branch (repo with 0 commits), fall back to --cached + unstaged diff.
+		let diffStdout = "";
+		try {
+			const headDiff = await execFileAsync(
+				"git",
+				["-c", "core.quotepath=false", "diff", "--no-color", "-U3", "HEAD"],
+				{
+					cwd: repoRoot,
+					timeout: 3000,
+					maxBuffer: MAX_GIT_BUFFER,
+				},
+			);
+			diffStdout = headDiff.stdout;
+		} catch {
+			const [stagedRes, unstagedRes] = await Promise.all([
+				execFileAsync(
+					"git",
+					["-c", "core.quotepath=false", "diff", "--no-color", "--cached", "-U3"],
+					{ cwd: repoRoot, timeout: 2500, maxBuffer: MAX_GIT_BUFFER },
+				).catch(() => ({ stdout: "" })),
+				execFileAsync(
+					"git",
+					["-c", "core.quotepath=false", "diff", "--no-color", "-U3"],
+					{ cwd: repoRoot, timeout: 2500, maxBuffer: MAX_GIT_BUFFER },
+				).catch(() => ({ stdout: "" })),
+			]);
+			diffStdout = `${stagedRes.stdout}\n${unstagedRes.stdout}`;
+		}
+
+		const parsedDiffs = parseMultiFileGitDiff(diffStdout, toDisplayPath);
+		const diffByPath = new Map<string, FileDiffRecord>();
+		for (const d of parsedDiffs) {
+			diffByPath.set(d.path, d);
+		}
+
+		// Ensure EVERY file reported by `git status --porcelain -uall` appears in diffs
+		const orderedDiffs: FileDiffRecord[] = [];
+		const seen = new Set<string>();
+		const untrackedEntries = statusEntries.filter((e) => e.status === "?");
+		const untrackedDiffs = await Promise.all(
+			untrackedEntries.map((e) =>
+				buildUntrackedFileDiff(join(repoRoot, e.gitPath), toDisplayPath(e.gitPath)),
+			),
+		);
+		const untrackedByPath = new Map<string, FileDiffRecord>();
+		for (const ud of untrackedDiffs) {
+			untrackedByPath.set(ud.path, ud);
+		}
+
+		for (const entry of statusEntries) {
+			const displayPath = toDisplayPath(entry.gitPath);
+			if (seen.has(displayPath)) continue;
+			seen.add(displayPath);
+
+			if (entry.status === "?") {
+				const ud = untrackedByPath.get(displayPath);
+				if (ud) orderedDiffs.push(ud);
+				continue;
+			}
+
+			const existing = diffByPath.get(displayPath);
+			if (existing) {
+				existing.status = entry.status;
+				orderedDiffs.push(existing);
+			} else {
+				orderedDiffs.push({
+					path: displayPath,
+					status: entry.status,
+					source: "git",
+					added: 0,
+					removed: 0,
+					lines: [
+						{
+							kind: "ctx",
+							text:
+								entry.status === "R" && entry.oldGitPath
+									? `  renamed from ${toDisplayPath(entry.oldGitPath)}`
+									: `  (${entry.xy.trim() || entry.status} changed)`,
+						},
+					],
+				});
+			}
+		}
+
+		// Append any remaining diffs parsed from `git diff` that weren't in porcelain
+		for (const d of parsedDiffs) {
+			if (!seen.has(d.path)) {
+				seen.add(d.path);
+				orderedDiffs.push(d);
+			}
+		}
+
+		let added = 0;
+		let removed = 0;
+		for (const d of orderedDiffs) {
+			added += d.added;
+			removed += d.removed;
+		}
+
+		return {
+			branch,
+			dirty: orderedDiffs.length > 0,
+			added,
+			removed,
+			modifiedFiles: orderedDiffs.length,
+			diffs: orderedDiffs,
+		};
+	} catch {
+		return emptyGitSummary();
+	}
+}

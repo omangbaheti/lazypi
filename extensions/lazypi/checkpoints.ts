@@ -1,0 +1,649 @@
+import { normalizeDiffPath } from "./git.ts";
+import type {
+	Checkpoint,
+	CheckpointFilter,
+	DiffHunkLine,
+	FileDiffRecord,
+	SessionCheckpointEntry,
+	SessionPinEntry,
+	ToolCallRecord,
+} from "./types.ts";
+
+export const CHECKPOINT_ENTRY_TYPE = "lazypi:checkpoint";
+export const PIN_ENTRY_TYPE = "lazypi:pin";
+export const UI_ENTRY_TYPE = "lazypi:ui";
+
+function formatCheckpointId(index: number): string {
+	return `c${String(index).padStart(2, "0")}`;
+}
+
+function summarizePromptTitle(prompt: string): string {
+	const cleaned = prompt
+		.replace(/\s+/g, " ")
+		.replace(/^[\s>*-]+/, "")
+		.trim();
+	if (!cleaned) return "Turn checkpoint";
+	if (cleaned.length <= 58) return cleaned;
+	return `${cleaned.slice(0, 55)}…`;
+}
+
+function extractTextFromContent(content: unknown): {
+	text: string;
+	thinking: string;
+	toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+} {
+	if (typeof content === "string") {
+		return { text: content, thinking: "", toolCalls: [] };
+	}
+	if (!Array.isArray(content)) {
+		return { text: "", thinking: "", toolCalls: [] };
+	}
+	const textParts: string[] = [];
+	const thinkingParts: string[] = [];
+	const toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const b = block as Record<string, unknown>;
+		if (b.type === "text" && typeof b.text === "string") {
+			textParts.push(b.text);
+		} else if (b.type === "thinking" && typeof b.thinking === "string") {
+			thinkingParts.push(b.thinking);
+		} else if (b.type === "toolCall" && typeof b.name === "string") {
+			toolCalls.push({
+				id: typeof b.id === "string" ? b.id : `tc-${toolCalls.length}`,
+				name: b.name,
+				arguments:
+					b.arguments && typeof b.arguments === "object"
+						? (b.arguments as Record<string, unknown>)
+						: {},
+			});
+		}
+	}
+	return {
+		text: textParts.join("\n").trim(),
+		thinking: thinkingParts.join("\n\n").trim(),
+		toolCalls,
+	};
+}
+
+export function describeToolTarget(name: string, args: Record<string, unknown>): string {
+	const lower = name.toLowerCase();
+	if (typeof args.path === "string") return args.path;
+	if (typeof args.Path === "string") return args.Path;
+	if (typeof args.command === "string") return args.command.replace(/\s+/g, " ").slice(0, 80);
+	if (typeof args.query === "string") return args.query;
+	if (typeof args.title === "string") return args.title;
+	if (lower === "checkpoint" && typeof args.title === "string") return args.title;
+	const firstVal = Object.values(args).find((v) => typeof v === "string");
+	return typeof firstVal === "string" ? firstVal.replace(/\s+/g, " ").slice(0, 72) : name;
+}
+
+export function isEditLikeTool(name: string): boolean {
+	const lower = name.toLowerCase();
+	return (
+		lower === "edit" ||
+		lower === "edit_file" ||
+		lower.endsWith("_edit") ||
+		lower.endsWith("_edit_file")
+	);
+}
+
+export function isWriteLikeTool(name: string): boolean {
+	const lower = name.toLowerCase();
+	return (
+		lower === "write" ||
+		lower === "write_file" ||
+		lower.endsWith("_write") ||
+		lower.endsWith("_write_file")
+	);
+}
+
+export function buildDiffFromToolCall(
+	name: string,
+	args: Record<string, unknown>,
+	details?: unknown,
+): FileDiffRecord | null {
+	const filePath =
+		typeof args.path === "string"
+			? args.path
+			: typeof args.Path === "string"
+				? args.Path
+				: undefined;
+	if (!filePath) return null;
+
+	// Parse Pi's native edit tool diff string if present in details
+	if (details && typeof details === "object" && "diff" in details) {
+		const diffText = (details as { diff?: unknown }).diff;
+		if (typeof diffText === "string" && diffText.trim()) {
+			const parsed = parseUnifiedDiff(filePath, diffText);
+			parsed.status = isWriteLikeTool(name) ? "A" : "M";
+			parsed.source = "checkpoint";
+			return parsed;
+		}
+	}
+
+	// Fallback: synthesize clean diff lines from edit / write arguments
+	if (isEditLikeTool(name)) {
+		const lines: DiffHunkLine[] = [];
+		let added = 0;
+		let removed = 0;
+
+		const edits = Array.isArray(args.edits)
+			? (args.edits as Array<{ oldText?: string; newText?: string }>)
+			: typeof args.oldText === "string" || typeof args.newText === "string"
+				? [{ oldText: String(args.oldText ?? ""), newText: String(args.newText ?? "") }]
+				: typeof args.Target === "string" || typeof args.Replacement === "string"
+					? [{ oldText: String(args.Target ?? ""), newText: String(args.Replacement ?? "") }]
+					: [];
+
+		let ln = 1;
+		for (const edit of edits) {
+			const oldLines = (edit.oldText ?? "").split("\n");
+			const newLines = (edit.newText ?? "").split("\n");
+			lines.push({ kind: "hunk", text: `@@ edit ${filePath} @@` });
+			for (const l of oldLines) {
+				if (l.length === 0 && oldLines.length === 1) continue;
+				removed++;
+				lines.push({ kind: "del", lineNo: ln++, text: `- ${l}` });
+			}
+			let addLn = Math.max(1, ln - oldLines.length);
+			for (const l of newLines) {
+				if (l.length === 0 && newLines.length === 1) continue;
+				added++;
+				lines.push({ kind: "add", lineNo: addLn++, text: `+ ${l}` });
+			}
+		}
+		if (added > 0 || removed > 0) {
+			return { path: filePath, status: "M", source: "checkpoint", added, removed, lines };
+		}
+	}
+
+	const writeContent =
+		typeof args.content === "string"
+			? args.content
+			: typeof args.Content === "string"
+				? args.Content
+				: undefined;
+	if (isWriteLikeTool(name) && writeContent !== undefined) {
+		const rawLines = writeContent.split("\n");
+		const preview = rawLines.slice(0, 200);
+		const lines: DiffHunkLine[] = [
+			{ kind: "hunk", text: `@@ new file ${filePath} (${rawLines.length} lines) @@` },
+			...preview.map<DiffHunkLine>((text, idx) => ({
+				kind: "add",
+				lineNo: idx + 1,
+				text: `+ ${text}`,
+			})),
+		];
+		if (rawLines.length > preview.length) {
+			lines.push({
+				kind: "ctx",
+				text: `  … ${rawLines.length - preview.length} more lines`,
+			});
+		}
+		return {
+			path: filePath,
+			status: "A",
+			source: "checkpoint",
+			added: rawLines.length,
+			removed: 0,
+			lines,
+		};
+	}
+
+	return null;
+}
+
+export function parseUnifiedDiff(path: string, diffText: string): FileDiffRecord {
+	const lines: DiffHunkLine[] = [];
+	let added = 0;
+	let removed = 0;
+	let lineNo = 1;
+
+	for (const raw of diffText.split("\n")) {
+		if (raw.startsWith("@@")) {
+			const match = raw.match(/\+(\d+)/);
+			if (match) lineNo = Number.parseInt(match[1] ?? "1", 10);
+			lines.push({ kind: "hunk", text: raw });
+		} else if (raw.startsWith("+") && !raw.startsWith("+++")) {
+			added++;
+			lines.push({ kind: "add", lineNo: lineNo++, text: raw });
+		} else if (raw.startsWith("-") && !raw.startsWith("---")) {
+			removed++;
+			lines.push({ kind: "del", lineNo, text: raw });
+		} else if (raw.trim().length > 0 && !raw.startsWith("---") && !raw.startsWith("+++")) {
+			lines.push({ kind: "ctx", lineNo: lineNo++, text: raw });
+		}
+	}
+
+	return { path, added, removed, lines };
+}
+
+function mergeDiff(diffs: FileDiffRecord[], incoming: FileDiffRecord): void {
+	const existing = diffs.find((d) => d.path === incoming.path);
+	if (!existing) {
+		diffs.push(incoming);
+		return;
+	}
+	existing.added += incoming.added;
+	existing.removed += incoming.removed;
+	existing.lines.push(...incoming.lines);
+}
+
+/**
+ * Manages pseudo-commit checkpoints:
+ * - Reconstructs full history from Pi session branch entries on startup/resume.
+ * - Updates live during streaming turns and tool calls (even while sidebar/zen is collapsed!).
+ * - Supports explicit model-emitted `checkpoint` tool calls without duplicate spam.
+ */
+export class CheckpointStore {
+	private checkpoints: Checkpoint[] = [];
+	private activeTurn: Checkpoint | null = null;
+	private toolArgsById = new Map<string, { name: string; args: Record<string, unknown> }>();
+
+	getAll(): Checkpoint[] {
+		return this.checkpoints;
+	}
+
+	/** Most recent first — matching lazygit's Commits rail order */
+	getFiltered(filter: CheckpointFilter): Checkpoint[] {
+		const newestFirst = [...this.checkpoints].reverse();
+		if (filter === "code") {
+			return newestFirst.filter((c) => c.diffs.length > 0);
+		}
+		if (filter === "pinned") {
+			return newestFirst.filter((c) => c.pinned);
+		}
+		return newestFirst;
+	}
+
+	getById(id: string | undefined): Checkpoint | undefined {
+		if (!id) return undefined;
+		return this.checkpoints.find((c) => c.id === id);
+	}
+
+	getLatest(): Checkpoint | undefined {
+		return this.checkpoints.at(-1);
+	}
+
+	getTotalDiffStats(): { added: number; removed: number; files: number } {
+		let added = 0;
+		let removed = 0;
+		const files = new Set<string>();
+		for (const ckpt of this.checkpoints) {
+			for (const d of ckpt.diffs) {
+				added += d.added;
+				removed += d.removed;
+				files.add(normalizeDiffPath(d.path));
+			}
+		}
+		return { added, removed, files: files.size };
+	}
+
+	/** Aggregate all file diffs across every checkpoint in the session (deduplicated by normalized path). */
+	getSessionDiffs(cwd?: string): FileDiffRecord[] {
+		const byPath = new Map<string, FileDiffRecord>();
+		const ordered: FileDiffRecord[] = [];
+		for (const ckpt of this.checkpoints) {
+			for (const d of ckpt.diffs) {
+				const normPath = normalizeDiffPath(d.path, cwd);
+				const existing = byPath.get(normPath);
+				if (!existing) {
+					const clone: FileDiffRecord = {
+						path: normPath,
+						status: d.status ?? "M",
+						source: "checkpoint",
+						checkpointId: ckpt.id,
+						added: d.added,
+						removed: d.removed,
+						lines: [...d.lines],
+					};
+					byPath.set(normPath, clone);
+					ordered.push(clone);
+				} else {
+					existing.added += d.added;
+					existing.removed += d.removed;
+					existing.checkpointId = ckpt.id;
+					existing.lines.push(...d.lines);
+				}
+			}
+		}
+		return ordered;
+	}
+
+	togglePin(id: string): boolean | undefined {
+		const ckpt = this.getById(id);
+		if (!ckpt) return undefined;
+		ckpt.pinned = !ckpt.pinned;
+		return ckpt.pinned;
+	}
+
+	toggleToolExpanded(checkpointId: string, toolIndex: number): boolean {
+		const ckpt = this.getById(checkpointId);
+		const tool = ckpt?.tools[toolIndex];
+		if (!tool) return false;
+		tool.expanded = !tool.expanded;
+		return true;
+	}
+
+	/**
+	 * Rebuild complete checkpoint timeline from Pi's persisted SessionEntry branch.
+	 * Called on session_start, session_tree, session_compact, or manual reload.
+	 */
+	loadFromSessionEntries(entries: readonly Record<string, unknown>[]): void {
+		this.checkpoints = [];
+		this.activeTurn = null;
+		this.toolArgsById.clear();
+
+		const pendingPins = new Map<string, boolean>();
+		const explicitByIndex: SessionCheckpointEntry[] = [];
+
+		let current: Checkpoint | null = null;
+		const toolById = new Map<string, { ckpt: Checkpoint; record: ToolCallRecord }>();
+
+		const ensureCurrent = (createdAt: number, prompt = ""): Checkpoint => {
+			if (current) return current;
+			const index = this.checkpoints.length + 1;
+			current = {
+				id: formatCheckpointId(index),
+				index,
+				title: prompt ? summarizePromptTitle(prompt) : `Turn ${index}`,
+				explicitTitle: false,
+				pinned: false,
+				streaming: false,
+				createdAt,
+				userPrompt: prompt,
+				assistantText: "",
+				thinkingText: "",
+				tools: [],
+				diffs: [],
+			};
+			this.checkpoints.push(current);
+			return current;
+		};
+
+		for (const raw of entries) {
+			const type = raw.type;
+			const ts =
+				typeof raw.timestamp === "string"
+					? Date.parse(raw.timestamp) || Date.now()
+					: typeof raw.timestamp === "number"
+						? raw.timestamp
+						: Date.now();
+
+			if (type === "message" && raw.message && typeof raw.message === "object") {
+				const msg = raw.message as Record<string, unknown>;
+				const role = msg.role;
+				const parsed = extractTextFromContent(msg.content);
+
+				if (role === "user") {
+					// Start a new turn checkpoint for each user prompt
+					current = null;
+					ensureCurrent(ts, parsed.text);
+				} else if (role === "assistant") {
+					const ckpt = ensureCurrent(ts);
+					if (parsed.text) {
+						ckpt.assistantText = ckpt.assistantText
+							? `${ckpt.assistantText}\n\n${parsed.text}`
+							: parsed.text;
+					}
+					if (parsed.thinking) {
+						ckpt.thinkingText = ckpt.thinkingText
+							? `${ckpt.thinkingText}\n\n${parsed.thinking}`
+							: parsed.thinking;
+					}
+					if (msg.usage && typeof msg.usage === "object") {
+						const u = msg.usage as {
+							totalTokens?: number;
+							cost?: { total?: number };
+						};
+						if (typeof u.totalTokens === "number") {
+							ckpt.tokensUsed = (ckpt.tokensUsed ?? 0) + u.totalTokens;
+						}
+						if (typeof u.cost?.total === "number") {
+							ckpt.costUsd = (ckpt.costUsd ?? 0) + u.cost.total;
+						}
+					}
+
+					for (const tc of parsed.toolCalls) {
+						if (tc.name === "checkpoint") {
+							if (typeof tc.arguments.title === "string" && tc.arguments.title.trim()) {
+								ckpt.title = tc.arguments.title.trim();
+								ckpt.explicitTitle = true;
+							}
+							if (typeof tc.arguments.summary === "string" && tc.arguments.summary.trim()) {
+								ckpt.summary = tc.arguments.summary.trim();
+							}
+							if (tc.arguments.pin === true) {
+								ckpt.pinned = true;
+							}
+							continue;
+						}
+
+						this.toolArgsById.set(tc.id, { name: tc.name, args: tc.arguments });
+						const rec: ToolCallRecord = {
+							id: tc.id,
+							name: tc.name,
+							target: describeToolTarget(tc.name, tc.arguments),
+							status: "ok",
+							summary: "done",
+							output: "",
+							startedAt: ts,
+							expanded: false,
+						};
+						ckpt.tools.push(rec);
+						toolById.set(tc.id, { ckpt, record: rec });
+					}
+				} else if (role === "toolResult") {
+					const tcId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
+					const bound = toolById.get(tcId);
+					const outText = parsed.text;
+					const isError = msg.isError === true;
+					if (bound) {
+						bound.record.status = isError ? "error" : "ok";
+						bound.record.output = outText;
+						const firstLine = outText.split("\n").find((l) => l.trim().length > 0) ?? "done";
+						bound.record.summary =
+							firstLine.length > 40 ? `${firstLine.slice(0, 37)}…` : firstLine;
+
+						const savedArgs = this.toolArgsById.get(tcId);
+						if (savedArgs) {
+							const diff = buildDiffFromToolCall(savedArgs.name, savedArgs.args, msg.details);
+							if (diff) {
+								mergeDiff(bound.ckpt.diffs, diff);
+								bound.record.summary = `+${diff.added} -${diff.removed}`;
+							}
+						}
+					}
+				}
+			} else if (type === "custom" && typeof raw.customType === "string") {
+				if (raw.customType === CHECKPOINT_ENTRY_TYPE && raw.data && typeof raw.data === "object") {
+					const data = raw.data as SessionCheckpointEntry;
+					explicitByIndex.push(data);
+				} else if (raw.customType === PIN_ENTRY_TYPE && raw.data && typeof raw.data === "object") {
+					const data = raw.data as SessionPinEntry;
+					if (typeof data.id === "string" && typeof data.pinned === "boolean") {
+						pendingPins.set(data.id, data.pinned);
+					}
+				}
+			}
+		}
+
+		// Apply persisted explicit checkpoint metadata & pin toggles
+		for (const explicit of explicitByIndex) {
+			const existing = this.getById(explicit.id);
+			if (existing) {
+				existing.title = explicit.title;
+				existing.summary = explicit.summary ?? existing.summary;
+				existing.explicitTitle = true;
+				if (explicit.pinned !== undefined) existing.pinned = explicit.pinned;
+			}
+		}
+		for (const [id, pinned] of pendingPins) {
+			const existing = this.getById(id);
+			if (existing) existing.pinned = pinned;
+		}
+	}
+
+	// ── Live Event Updaters (work even when sidebar/Zen is collapsed!) ────────
+
+	onUserPrompt(text: string): Checkpoint {
+		if (this.activeTurn) {
+			this.activeTurn.streaming = false;
+		}
+		const index = this.checkpoints.length + 1;
+		const ckpt: Checkpoint = {
+			id: formatCheckpointId(index),
+			index,
+			title: summarizePromptTitle(text),
+			explicitTitle: false,
+			pinned: false,
+			streaming: true,
+			createdAt: Date.now(),
+			userPrompt: text,
+			assistantText: "",
+			thinkingText: "",
+			tools: [],
+			diffs: [],
+		};
+		this.checkpoints.push(ckpt);
+		this.activeTurn = ckpt;
+		return ckpt;
+	}
+
+	onAssistantUpdate(content: unknown): Checkpoint {
+		const ckpt = this.ensureActiveTurn();
+		ckpt.streaming = true;
+		const parsed = extractTextFromContent(content);
+		if (parsed.text) ckpt.assistantText = parsed.text;
+		if (parsed.thinking) ckpt.thinkingText = parsed.thinking;
+		return ckpt;
+	}
+
+	onAssistantEnd(content: unknown, usage?: { totalTokens?: number; cost?: { total?: number } }): Checkpoint {
+		const ckpt = this.ensureActiveTurn();
+		const parsed = extractTextFromContent(content);
+		if (parsed.text) {
+			ckpt.assistantText = parsed.text;
+		}
+		if (parsed.thinking) {
+			ckpt.thinkingText = parsed.thinking;
+		}
+		if (typeof usage?.totalTokens === "number") {
+			ckpt.tokensUsed = (ckpt.tokensUsed ?? 0) + usage.totalTokens;
+		}
+		if (typeof usage?.cost?.total === "number") {
+			ckpt.costUsd = (ckpt.costUsd ?? 0) + usage.cost.total;
+		}
+		return ckpt;
+	}
+
+	onToolStart(toolCallId: string, toolName: string, args: Record<string, unknown>): Checkpoint {
+		const ckpt = this.ensureActiveTurn();
+		if (toolName === "checkpoint") return ckpt;
+		this.toolArgsById.set(toolCallId, { name: toolName, args });
+		const existing = ckpt.tools.find((t) => t.id === toolCallId);
+		if (!existing) {
+			ckpt.tools.push({
+				id: toolCallId,
+				name: toolName,
+				target: describeToolTarget(toolName, args),
+				status: "running",
+				summary: "running…",
+				output: "",
+				startedAt: Date.now(),
+				expanded: false,
+			});
+		}
+		return ckpt;
+	}
+
+	onToolEnd(
+		toolCallId: string,
+		toolName: string,
+		result: unknown,
+		isError: boolean,
+	): Checkpoint {
+		const ckpt = this.ensureActiveTurn();
+		if (toolName === "checkpoint") return ckpt;
+		const rec = ckpt.tools.find((t) => t.id === toolCallId);
+		const now = Date.now();
+		const resObj = result && typeof result === "object" ? (result as Record<string, unknown>) : {};
+		const parsed = extractTextFromContent(resObj.content);
+
+		if (rec) {
+			rec.status = isError ? "error" : "ok";
+			rec.durationMs = Math.max(1, now - rec.startedAt);
+			rec.output = parsed.text;
+			const firstLine = parsed.text.split("\n").find((l) => l.trim().length > 0) ?? "done";
+			const short = firstLine.length > 36 ? `${firstLine.slice(0, 33)}…` : firstLine;
+			rec.summary = `${short} · ${rec.durationMs}ms`;
+		}
+
+		const saved = this.toolArgsById.get(toolCallId);
+		if (saved && !isError) {
+			const diff = buildDiffFromToolCall(saved.name, saved.args, resObj.details);
+			if (diff) {
+				mergeDiff(ckpt.diffs, diff);
+				if (rec) {
+					rec.summary = `+${diff.added} -${diff.removed} · ${rec.durationMs ?? 1}ms`;
+				}
+			}
+		}
+		return ckpt;
+	}
+
+	onAgentEnd(): void {
+		if (this.activeTurn) {
+			this.activeTurn.streaming = false;
+		}
+	}
+
+	/**
+	 * Called by the model's lightweight `checkpoint` tool.
+	 * Upgrades the active turn checkpoint with a clean commit-style title & summary
+	 * (or creates a new milestone checkpoint if the active turn already has a distinct explicit checkpoint).
+	 */
+	recordExplicitCheckpoint(title: string, summary?: string, pin?: boolean): Checkpoint {
+		const cleanTitle = title.trim().slice(0, 80) || "Milestone checkpoint";
+		const cleanSummary = summary?.trim();
+
+		if (this.activeTurn && !this.activeTurn.explicitTitle) {
+			this.activeTurn.title = cleanTitle;
+			this.activeTurn.explicitTitle = true;
+			if (cleanSummary) this.activeTurn.summary = cleanSummary;
+			if (pin !== undefined) this.activeTurn.pinned = pin;
+			return this.activeTurn;
+		}
+
+		const index = this.checkpoints.length + 1;
+		const ckpt: Checkpoint = {
+			id: formatCheckpointId(index),
+			index,
+			title: cleanTitle,
+			summary: cleanSummary,
+			explicitTitle: true,
+			pinned: pin ?? false,
+			streaming: false,
+			createdAt: Date.now(),
+			userPrompt: this.activeTurn?.userPrompt ?? "",
+			assistantText: cleanSummary ?? "",
+			thinkingText: "",
+			tools: [],
+			diffs: [],
+		};
+		this.checkpoints.push(ckpt);
+		return ckpt;
+	}
+
+	private ensureActiveTurn(): Checkpoint {
+		if (this.activeTurn) return this.activeTurn;
+		const latest = this.checkpoints.at(-1);
+		if (latest && latest.streaming) {
+			this.activeTurn = latest;
+			return latest;
+		}
+		return this.onUserPrompt("");
+	}
+}
