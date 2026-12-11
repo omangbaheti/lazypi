@@ -170,17 +170,27 @@ function stripPreviewFences(preview: string): string[] {
 	return lines.slice(start, end);
 }
 
+function firstNonEmptyTrimmed(text: string): string | undefined {
+	let start = 0;
+	const len = text.length;
+	while (start < len) {
+		const nl = text.indexOf("\n", start);
+		const end = nl === -1 ? len : nl;
+		const trimmed = text.slice(start, end).trim();
+		if (trimmed.length > 0) return trimmed;
+		if (nl === -1) break;
+		start = nl + 1;
+	}
+	return undefined;
+}
+
 export function formatAskUserResult(
 	args: Record<string, unknown> | undefined,
 	details: unknown,
 	fallbackText: string,
 	isError: boolean,
 ): FormattedAskUserResult {
-	const firstLine =
-		fallbackText
-			.split("\n")
-			.find((l) => l.trim().length > 0)
-			?.trim() ?? "done";
+	const firstLine = firstNonEmptyTrimmed(fallbackText) ?? "done";
 
 	const parsed = isQuestionnaireDetails(details) ? details : undefined;
 	if (isError || parsed?.error) {

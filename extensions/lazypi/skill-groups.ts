@@ -1,6 +1,28 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
+
+/** Read at most `maxBytes` from the start of a UTF-8 file without loading huge files into memory. */
+export function readFileHead(filePath: string, maxBytes: number): string | undefined {
+	if (!filePath || !existsSync(filePath)) return undefined;
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, "r");
+		const buf = Buffer.allocUnsafe(maxBytes);
+		const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+		return buf.subarray(0, bytesRead).toString("utf8");
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore close errors
+			}
+		}
+	}
+}
 
 /**
  * 12 distinct terminal-native ANSI foreground colors.
@@ -64,16 +86,12 @@ function readSkillLockSources(paths: string[]): Map<string, string> {
 }
 
 function readFrontmatterGroup(filePath: string): string | undefined {
-	if (!filePath || !existsSync(filePath)) return undefined;
-	try {
-		const raw = readFileSync(filePath, "utf8").slice(0, 1500);
-		const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-		if (!fm) return undefined;
-		const m = fm[1]!.match(/^(?:group|category|pack)\s*:\s*["']?([a-zA-Z0-9._-]+)["']?/m);
-		return m?.[1]?.trim().toLowerCase();
-	} catch {
-		return undefined;
-	}
+	const raw = readFileHead(filePath, 2048);
+	if (!raw) return undefined;
+	const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+	if (!fm) return undefined;
+	const m = fm[1]!.match(/^(?:group|category|pack)\s*:\s*["']?([a-zA-Z0-9._-]+)["']?/m);
+	return m?.[1]?.trim().toLowerCase();
 }
 
 function cleanPackageGroupName(source: string): string {
@@ -192,12 +210,12 @@ export function assignGroupColors(groups: Iterable<string>): Map<string, string>
 /**
  * Resolves an extensible group name + distinct ANSI color for every skill.
  * Priority:
- * 1. Explicit frontmatter `group:` / `category:` / `pack:` in SKILL.md
- * 2. User override in `lazypi.json` (`skillGroups`)
+ * 1. User override in `lazypi.json` (`skillGroups`)
+ * 2. Explicit frontmatter `group:` / `category:` / `pack:` in SKILL.md
  * 3. `.skill-lock.json` source repo (global `~/.agents/.skill-lock.json` or project `.agents/.skill-lock.json`)
  * 4. Pi package name (`scope === "package"`)
- * 5. Router skill pack discovery (`ask-<pack>`, `<pack>-root`)
- * 6. Nested directory group (`skills/<group>/<skill>/SKILL.md`)
+ * 5. Nested directory group (`skills/<group>/<skill>/SKILL.md`)
+ * 6. Router skill pack discovery (`ask-<pack>`, `<pack>-root`)
  * 7. Project scope / domain fallback (`project`, `ui-skills`, `writing`, `tooling`, `local`)
  */
 export function resolveSkillGroups(

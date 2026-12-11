@@ -15,6 +15,7 @@ import {
 	readSupiSkillStates,
 	resolveEffectiveSkillState,
 	writeSupiSkillState,
+	writeSupiSkillStatesBatch,
 } from "./supi-skills-store.ts";
 import type {
 	ManagedPlugin,
@@ -191,11 +192,21 @@ export class ExtensionsManager {
 		enabledPlugins: number;
 		totalPlugins: number;
 	} {
+		let enabledSkills = 0;
+		let modelDisabledSkills = 0;
+		for (const s of this.skills) {
+			if (s.state === "enabled") enabledSkills++;
+			else if (s.state === "model-disabled") modelDisabledSkills++;
+		}
+		let enabledPlugins = 0;
+		for (const p of this.plugins) {
+			if (p.enabled) enabledPlugins++;
+		}
 		return {
-			enabledSkills: this.skills.filter((s) => s.state === "enabled").length,
-			modelDisabledSkills: this.skills.filter((s) => s.state === "model-disabled").length,
+			enabledSkills,
+			modelDisabledSkills,
 			totalSkills: this.skills.length,
-			enabledPlugins: this.plugins.filter((p) => p.enabled).length,
+			enabledPlugins,
 			totalPlugins: this.plugins.length,
 		};
 	}
@@ -208,13 +219,13 @@ export class ExtensionsManager {
 	 */
 	applyPromptSkillStates<
 		T extends { name: string; disableModelInvocation?: boolean },
-	>(skills: readonly T[]): T[] {
+	>(skills: readonly T[], cwd = this.lastCwd): T[] {
 		const globalStates = readSupiSkillStates("global", {
-			cwd: this.lastCwd,
+			cwd,
 			agentDir: this.lastAgentDir,
 		});
 		const projectStates = readSupiSkillStates("project", {
-			cwd: this.lastCwd,
+			cwd,
 			agentDir: this.lastAgentDir,
 		});
 		const result: T[] = [];
@@ -492,10 +503,12 @@ export class ExtensionsManager {
 		}
 
 		const nextTools = base.filter((t) => !blockedTools.has(t));
+		const included = new Set(nextTools);
 		for (const plugin of this.plugins) {
 			if (plugin.enabled) {
 				for (const t of plugin.tools) {
-					if (!nextTools.includes(t) && !blockedTools.has(t)) {
+					if (!included.has(t) && !blockedTools.has(t)) {
+						included.add(t);
 						nextTools.push(t);
 					}
 				}
@@ -627,13 +640,17 @@ export class ExtensionsManager {
 		const targetState: SkillInvocationState = enabled ? "enabled" : "disabled";
 		const targetMap =
 			this.skillScope === "project" ? this.projectSkillStates : this.globalSkillStates;
+		const updates: Array<readonly [string, SkillInvocationState]> = [];
 		for (const s of this.skills) {
 			targetMap.set(s.name, targetState);
 			if (this.skillScope === "global") {
 				if (enabled) this.disabledSkills.delete(s.name);
 				else this.disabledSkills.add(s.name);
 			}
-			writeSupiSkillState(s.name, targetState, this.skillScope, {
+			updates.push([s.name, targetState]);
+		}
+		if (updates.length > 0) {
+			writeSupiSkillStatesBatch(updates, this.skillScope, {
 				cwd: this.lastCwd,
 				agentDir: this.lastAgentDir,
 			});

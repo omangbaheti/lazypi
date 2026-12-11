@@ -18,6 +18,54 @@ export const CHECKPOINT_ENTRY_TYPE = "lazypi:checkpoint";
 export const PIN_ENTRY_TYPE = "lazypi:pin";
 export const UI_ENTRY_TYPE = "lazypi:ui";
 
+const MAX_DIFF_LINES_PER_EDIT = 400;
+
+/** O(line-length) scan for the first non-whitespace line without splitting the full string. */
+export function firstNonEmptyLine(text: string): string | undefined {
+	let start = 0;
+	const len = text.length;
+	while (start < len) {
+		const nl = text.indexOf("\n", start);
+		const end = nl === -1 ? len : nl;
+		const trimmed = text.slice(start, end).trim();
+		if (trimmed.length > 0) return trimmed;
+		if (nl === -1) break;
+		start = nl + 1;
+	}
+	return undefined;
+}
+
+/** O(line-length) reverse scan for the last non-whitespace line without splitting the full string. */
+export function lastNonEmptyLine(text: string): string | undefined {
+	let end = text.length;
+	while (end > 0) {
+		const nl = text.lastIndexOf("\n", end - 1);
+		const start = nl === -1 ? 0 : nl + 1;
+		const trimmed = text.slice(start, end).trim();
+		if (trimmed.length > 0) return trimmed;
+		if (nl === -1) break;
+		end = nl;
+	}
+	return undefined;
+}
+
+export function extractPlainMessageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (
+			block &&
+			typeof block === "object" &&
+			(block as { type?: unknown }).type === "text" &&
+			typeof (block as { text?: unknown }).text === "string"
+		) {
+			parts.push((block as { text: string }).text);
+		}
+	}
+	return parts.join("\n");
+}
+
 function formatCheckpointId(index: number): string {
 	return `c${String(index).padStart(2, "0")}`;
 }
@@ -80,7 +128,6 @@ export function describeToolTarget(name: string, args: Record<string, unknown>):
 	if (typeof args.command === "string") return args.command.replace(/\s+/g, " ").slice(0, 80);
 	if (typeof args.query === "string") return args.query;
 	if (typeof args.title === "string") return args.title;
-	if (lower === "checkpoint" && typeof args.title === "string") return args.title;
 	const firstVal = Object.values(args).find((v) => typeof v === "string");
 	return typeof firstVal === "string" ? firstVal.replace(/\s+/g, " ").slice(0, 72) : name;
 }
@@ -206,21 +253,34 @@ export function parseUnifiedDiff(path: string, diffText: string): FileDiffRecord
 	let added = 0;
 	let removed = 0;
 	let lineNo = 1;
+	let truncatedCount = 0;
+
+	const pushLine = (entry: DiffHunkLine) => {
+		if (lines.length < MAX_DIFF_LINES_PER_EDIT) {
+			lines.push(entry);
+		} else {
+			truncatedCount++;
+		}
+	};
 
 	for (const raw of diffText.split("\n")) {
 		if (raw.startsWith("@@")) {
 			const match = raw.match(/\+(\d+)/);
 			if (match) lineNo = Number.parseInt(match[1] ?? "1", 10);
-			lines.push({ kind: "hunk", text: raw });
+			pushLine({ kind: "hunk", text: raw });
 		} else if (raw.startsWith("+") && !raw.startsWith("+++")) {
 			added++;
-			lines.push({ kind: "add", lineNo: lineNo++, text: raw });
+			pushLine({ kind: "add", lineNo: lineNo++, text: raw });
 		} else if (raw.startsWith("-") && !raw.startsWith("---")) {
 			removed++;
-			lines.push({ kind: "del", lineNo, text: raw });
+			pushLine({ kind: "del", lineNo, text: raw });
 		} else if (raw.trim().length > 0 && !raw.startsWith("---") && !raw.startsWith("+++")) {
-			lines.push({ kind: "ctx", lineNo: lineNo++, text: raw });
+			pushLine({ kind: "ctx", lineNo: lineNo++, text: raw });
 		}
+	}
+
+	if (truncatedCount > 0) {
+		lines.push({ kind: "ctx", text: `  … ${truncatedCount} more diff lines` });
 	}
 
 	return { path, added, removed, lines };
@@ -245,6 +305,7 @@ function mergeDiff(diffs: FileDiffRecord[], incoming: FileDiffRecord): void {
  */
 export class CheckpointStore {
 	private checkpoints: Checkpoint[] = [];
+	private checkpointsById = new Map<string, Checkpoint>();
 	private activeTurn: Checkpoint | null = null;
 	private committedAssistantText = "";
 	private committedThinkingText = "";
@@ -252,29 +313,51 @@ export class CheckpointStore {
 	private streamingThinkingText = "";
 	private toolArgsById = new Map<string, { name: string; args: Record<string, unknown> }>();
 
+	private pushCheckpoint(ckpt: Checkpoint): void {
+		this.checkpoints.push(ckpt);
+		this.checkpointsById.set(ckpt.id, ckpt);
+	}
+
 	getAll(): Checkpoint[] {
 		return this.checkpoints;
 	}
 
 	/** Most recent first — matching lazygit's Commits rail order */
 	getFiltered(filter: CheckpointFilter): Checkpoint[] {
-		const newestFirst = [...this.checkpoints].reverse();
-		if (filter === "code") {
-			return newestFirst.filter((c) => c.diffs.length > 0);
+		const out: Checkpoint[] = [];
+		for (let i = this.checkpoints.length - 1; i >= 0; i--) {
+			const c = this.checkpoints[i]!;
+			if (filter === "code" && c.diffs.length === 0) continue;
+			if (filter === "pinned" && !c.pinned) continue;
+			out.push(c);
 		}
-		if (filter === "pinned") {
-			return newestFirst.filter((c) => c.pinned);
-		}
-		return newestFirst;
+		return out;
 	}
 
 	getById(id: string | undefined): Checkpoint | undefined {
 		if (!id) return undefined;
-		return this.checkpoints.find((c) => c.id === id);
+		return this.checkpointsById.get(id);
 	}
 
 	getLatest(): Checkpoint | undefined {
 		return this.checkpoints.at(-1);
+	}
+
+	getTotalCostUsd(): number {
+		let total = 0;
+		for (const ckpt of this.checkpoints) {
+			if (ckpt.costUsd) total += ckpt.costUsd;
+		}
+		return total;
+	}
+
+	/** Counts unique changed file paths across all checkpoints without cloning diff records or line arrays. */
+	collectSessionDiffPaths(cwd: string | undefined, target: Set<string>): void {
+		for (const ckpt of this.checkpoints) {
+			for (const d of ckpt.diffs) {
+				target.add(normalizeDiffPath(d.path, cwd));
+			}
+		}
 	}
 
 	getTotalDiffStats(): { added: number; removed: number; files: number } {
@@ -343,6 +426,7 @@ export class CheckpointStore {
 	 */
 	loadFromSessionEntries(entries: readonly Record<string, unknown>[]): void {
 		this.checkpoints = [];
+		this.checkpointsById.clear();
 		this.activeTurn = null;
 		this.committedAssistantText = "";
 		this.committedThinkingText = "";
@@ -373,7 +457,7 @@ export class CheckpointStore {
 				tools: [],
 				diffs: [],
 			};
-			this.checkpoints.push(current);
+			this.pushCheckpoint(current);
 			return current;
 		};
 
@@ -473,7 +557,7 @@ export class CheckpointStore {
 						} else {
 							bound.record.status = isError ? "error" : "ok";
 							bound.record.output = outText;
-							const firstLine = outText.split("\n").find((l) => l.trim().length > 0) ?? "done";
+							const firstLine = firstNonEmptyLine(outText) ?? "done";
 							bound.record.summary =
 								firstLine.length > 40 ? `${firstLine.slice(0, 37)}…` : firstLine;
 
@@ -550,7 +634,7 @@ export class CheckpointStore {
 			tools: [],
 			diffs: [],
 		};
-		this.checkpoints.push(ckpt);
+		this.pushCheckpoint(ckpt);
 		this.activeTurn = ckpt;
 		return ckpt;
 	}
@@ -756,11 +840,7 @@ export class CheckpointStore {
 		const parsed = extractTextFromContent(resObj.content);
 		if (parsed.text) {
 			rec.output = parsed.text;
-			const lastLine =
-				parsed.text
-					.split("\n")
-					.filter((l) => l.trim().length > 0)
-					.at(-1) ?? "running…";
+			const lastLine = lastNonEmptyLine(parsed.text) ?? "running…";
 			const short = lastLine.length > 36 ? `${lastLine.slice(0, 33)}…` : lastLine;
 			rec.summary = `… ${short}`;
 		}
@@ -799,7 +879,7 @@ export class CheckpointStore {
 			} else {
 				rec.status = isError ? "error" : "ok";
 				rec.output = parsed.text;
-				const firstLine = parsed.text.split("\n").find((l) => l.trim().length > 0) ?? "done";
+				const firstLine = firstNonEmptyLine(parsed.text) ?? "done";
 				const short = firstLine.length > 36 ? `${firstLine.slice(0, 33)}…` : firstLine;
 				rec.summary = `${short} · ${rec.durationMs}ms`;
 			}
@@ -873,7 +953,7 @@ export class CheckpointStore {
 			tools: [],
 			diffs: [],
 		};
-		this.checkpoints.push(ckpt);
+		this.pushCheckpoint(ckpt);
 		return ckpt;
 	}
 

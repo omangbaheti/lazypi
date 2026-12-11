@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { promisify } from "node:util";
 import type { DiffFileStatus, DiffHunkLine, FileDiffRecord, GitSummary } from "./types.ts";
@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 const MAX_GIT_BUFFER = 8 * 1024 * 1024;
 const MAX_LINES_PER_FILE = 300;
 const MAX_UNTRACKED_BYTES = 128 * 1024;
+const UNTRACKED_READ_CONCURRENCY = 16;
 
 export function emptyGitSummary(): GitSummary {
 	return {
@@ -213,9 +214,12 @@ async function buildUntrackedFileDiff(
 	fullPath: string,
 	displayPath: string,
 ): Promise<FileDiffRecord> {
+	let fh: Awaited<ReturnType<typeof open>> | undefined;
 	try {
-		const buf = await readFile(fullPath);
-		if (buf.length === 0) {
+		fh = await open(fullPath, "r");
+		const st = await fh.stat();
+		const totalSize = st.size;
+		if (totalSize === 0) {
 			return {
 				path: displayPath,
 				status: "?",
@@ -225,22 +229,28 @@ async function buildUntrackedFileDiff(
 				lines: [{ kind: "hunk", text: `@@ new untracked file ${displayPath} (empty) @@` }],
 			};
 		}
+		// Read at most MAX_UNTRACKED_BYTES so huge untracked binaries/artifacts never OOM
+		const toRead = Math.min(totalSize, MAX_UNTRACKED_BYTES);
+		const buf = Buffer.allocUnsafe(toRead);
+		const { bytesRead } = await fh.read(buf, 0, toRead, 0);
+		const slice = buf.subarray(0, bytesRead);
+
 		// Check first 4KB for NUL bytes to detect binary files
-		const sampleLen = Math.min(buf.length, 4096);
+		const sampleLen = Math.min(slice.length, 4096);
 		for (let i = 0; i < sampleLen; i++) {
-			if (buf[i] === 0) {
+			if (slice[i] === 0) {
 				return {
 					path: displayPath,
 					status: "?",
 					source: "git",
 					added: 0,
 					removed: 0,
-					lines: [{ kind: "ctx", text: `  (untracked binary file, ${buf.length} bytes)` }],
+					lines: [{ kind: "ctx", text: `  (untracked binary file, ${totalSize} bytes)` }],
 				};
 			}
 		}
 
-		const text = buf.subarray(0, MAX_UNTRACKED_BYTES).toString("utf8");
+		const text = slice.toString("utf8");
 		const allLines = text.split("\n");
 		// Don't double-count trailing newline
 		if (allLines.length > 1 && allLines.at(-1) === "") {
@@ -258,12 +268,12 @@ async function buildUntrackedFileDiff(
 				text: `+${l}`,
 			})),
 		];
-		if (allLines.length > preview.length || buf.length > MAX_UNTRACKED_BYTES) {
+		if (allLines.length > preview.length || totalSize > MAX_UNTRACKED_BYTES) {
 			const remaining = Math.max(0, allLines.length - preview.length);
 			lines.push({
 				kind: "ctx",
 				text:
-					buf.length > MAX_UNTRACKED_BYTES
+					totalSize > MAX_UNTRACKED_BYTES
 						? "  … file truncated (exceeds 128KB preview)"
 						: `  … ${remaining} more lines`,
 			});
@@ -285,7 +295,28 @@ async function buildUntrackedFileDiff(
 			removed: 0,
 			lines: [{ kind: "ctx", text: "  (untracked file)" }],
 		};
+	} finally {
+		await fh?.close().catch(() => {});
 	}
+}
+
+async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+	if (items.length === 0) return [];
+	const results = new Array<R>(items.length);
+	let nextIdx = 0;
+	const runWorker = async () => {
+		while (nextIdx < items.length) {
+			const idx = nextIdx++;
+			results[idx] = await worker(items[idx]!);
+		}
+	};
+	const workerCount = Math.min(concurrency, items.length);
+	await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+	return results;
 }
 
 export async function readGitSummary(cwd: string): Promise<GitSummary> {
@@ -366,10 +397,10 @@ export async function readGitSummary(cwd: string): Promise<GitSummary> {
 		const orderedDiffs: FileDiffRecord[] = [];
 		const seen = new Set<string>();
 		const untrackedEntries = statusEntries.filter((e) => e.status === "?");
-		const untrackedDiffs = await Promise.all(
-			untrackedEntries.map((e) =>
-				buildUntrackedFileDiff(join(repoRoot, e.gitPath), toDisplayPath(e.gitPath)),
-			),
+		const untrackedDiffs = await mapWithConcurrency(
+			untrackedEntries,
+			UNTRACKED_READ_CONCURRENCY,
+			(e) => buildUntrackedFileDiff(join(repoRoot, e.gitPath), toDisplayPath(e.gitPath)),
 		);
 		const untrackedByPath = new Map<string, FileDiffRecord>();
 		for (const ud of untrackedDiffs) {

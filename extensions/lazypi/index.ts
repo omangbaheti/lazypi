@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import {
+	copyToClipboard,
 	CustomEditor,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -10,6 +11,7 @@ import {
 	type EditorComponent,
 	type OverlayHandle,
 	type TUI,
+	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
@@ -24,10 +26,17 @@ import {
 	CheckpointStore,
 	PIN_ENTRY_TYPE,
 	UI_ENTRY_TYPE,
+	extractPlainMessageText,
 } from "./checkpoints.ts";
 import { ExtensionsManager } from "./extensions-manager.ts";
-import { FuzzyCommandEngine } from "./fuzzy-commands.ts";
+import { FuzzyCommandEngine, THINKING_LEVELS } from "./fuzzy-commands.ts";
 import { emptyGitSummary, readGitSummary } from "./git.ts";
+import {
+	DISABLE_SGR_MOUSE,
+	ENABLE_SGR_MOUSE,
+	parseTerminalMouseSequences,
+	TerminalMouseBridge,
+} from "./mouse.ts";
 import { loadLazyPiConfig, saveLazyPiConfig } from "./persistence.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
 import type {
@@ -125,6 +134,90 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let autocompleteInstalled = false;
 	let editorHookInstalled = false;
 	let inputGuardInstalled = false;
+	let mainScreenMouseEnabled = false;
+	const mouseBridge = new TerminalMouseBridge();
+
+	const isAltScreenTui = (tui: TUI | undefined): boolean =>
+		Boolean(tui && (tui as unknown as { mode?: string }).mode === "fullscreen");
+
+	const reapplyMainScreenMouse = () => {
+		if (!mainScreenMouseEnabled || !overlayTui || isAltScreenTui(overlayTui)) return;
+		try {
+			overlayTui.terminal?.write?.(ENABLE_SGR_MOUSE);
+		} catch {
+			// ignore
+		}
+	};
+
+	const disableMainScreenMouse = () => {
+		if (!mainScreenMouseEnabled) return;
+		mainScreenMouseEnabled = false;
+		mouseBridge.reset();
+		try {
+			overlayTui?.terminal?.write?.(DISABLE_SGR_MOUSE);
+		} catch {
+			// ignore write errors during shutdown
+		}
+		process.off("exit", disableMainScreenMouse);
+		process.off("SIGCONT", reapplyMainScreenMouse);
+	};
+
+	const enableMainScreenMouse = () => {
+		if (mainScreenMouseEnabled || !overlayTui || isAltScreenTui(overlayTui)) return;
+		if (typeof overlayTui.terminal?.write !== "function") return;
+		try {
+			overlayTui.terminal.write(ENABLE_SGR_MOUSE);
+			mainScreenMouseEnabled = true;
+			process.off("exit", disableMainScreenMouse);
+			process.on("exit", disableMainScreenMouse);
+			process.off("SIGCONT", reapplyMainScreenMouse);
+			process.on("SIGCONT", reapplyMainScreenMouse);
+		} catch {
+			// ignore
+		}
+	};
+
+	const dispatchMainScreenMouseEvent = (event: TuiMouseEvent): boolean => {
+		if (!overlayTui || !view) return false;
+		const tuiAny = overlayTui as unknown as {
+			renderedOverlayLayouts?: Array<{
+				entry: { component: Component; hidden?: boolean };
+				row: number;
+				col: number;
+				width: number;
+				height: number;
+			}>;
+		};
+		const layouts = tuiAny.renderedOverlayLayouts;
+		if (Array.isArray(layouts)) {
+			for (let i = layouts.length - 1; i >= 0; i--) {
+				const layout = layouts[i];
+				if (!layout?.entry || layout.entry.hidden) continue;
+				if (
+					event.screenX < layout.col ||
+					event.screenX >= layout.col + layout.width ||
+					event.screenY < layout.row ||
+					event.screenY >= layout.row + layout.height
+				) {
+					continue;
+				}
+				const localEvent: TuiMouseEvent = {
+					...event,
+					x: event.screenX - layout.col,
+					y: event.screenY - layout.row,
+					width: layout.width,
+					height: layout.height,
+				};
+				const res = layout.entry.component.handleMouse?.(localEvent);
+				if (res) {
+					return Boolean(res.render ?? (res.focus || event.type === "click" || event.type === "drag" || event.type === "wheel"));
+				}
+				return false;
+			}
+		}
+		const res = view.handleMouse(event);
+		return Boolean(res?.render);
+	};
 
 	const resolveEditorContainer = (): { children: Component[] } | undefined => {
 		if (editorContainer) return editorContainer;
@@ -186,9 +279,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 	};
 
 	const getBottomOverlayHeight = (): number => {
-		const height = measureBottomOverlayHeight();
+		const otherOverlay = hasOtherVisibleOverlay();
+		const height = otherOverlay ? measureBottomOverlayHeight() : 0;
 		lastDockedOverlayHeight = height;
-		if ((hasOtherVisibleOverlay() || height > 0) && !dockSyncScheduled) {
+		if ((otherOverlay || height > 0) && !dockSyncScheduled) {
 			dockSyncScheduled = true;
 			queueMicrotask(() => {
 				dockSyncScheduled = false;
@@ -202,6 +296,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	};
 	let mountTimer: ReturnType<typeof setTimeout> | undefined;
 	let gitRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let gitRefreshSeq = 0;
 	let streamRenderTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastStreamRenderAt = 0;
 
@@ -234,7 +329,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 	const refreshGitNow = async (ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
 		if (!target) return;
-		gitSummary = await readGitSummary(target.cwd);
+		if (gitRefreshTimer) {
+			clearTimeout(gitRefreshTimer);
+			gitRefreshTimer = undefined;
+		}
+		const seq = ++gitRefreshSeq;
+		const nextGit = await readGitSummary(target.cwd);
+		if (seq !== gitRefreshSeq) return;
+		gitSummary = nextGit;
 		overlayTui?.requestRender();
 	};
 
@@ -292,10 +394,17 @@ export default function lazypi(pi: ExtensionAPI): void {
 	const refreshAll = async (ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
 		if (!target) return;
+		if (gitRefreshTimer) {
+			clearTimeout(gitRefreshTimer);
+			gitRefreshTimer = undefined;
+		}
+		const seq = ++gitRefreshSeq;
 		await Promise.all([
 			extensions.refresh(target),
 			readGitSummary(target.cwd).then((g) => {
-				gitSummary = g;
+				if (seq === gitRefreshSeq) {
+					gitSummary = g;
+				}
 			}),
 		]);
 		overlayTui?.requestRender();
@@ -394,9 +503,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 		// 3. Direct /thinking <level>
 		if (text.startsWith("/thinking ")) {
 			const lvl = text.slice("/thinking ".length).trim().toLowerCase();
-			const allowed = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
-			if ((allowed as readonly string[]).includes(lvl)) {
-				pi.setThinkingLevel(lvl as (typeof allowed)[number]);
+			if ((THINKING_LEVELS as readonly string[]).includes(lvl)) {
+				pi.setThinkingLevel(lvl as (typeof THINKING_LEVELS)[number]);
 				view?.showToast(`Thinking → ${lvl}`);
 				return;
 			}
@@ -446,6 +554,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			.custom<void>(
 				(tui, theme, _keybindings, _done) => {
 					overlayTui = tui;
+					enableMainScreenMouse();
 					view = new LazyPiWorkspaceView({
 						tui,
 						theme,
@@ -504,6 +613,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 							onRequestExit: () => {
 								lastCtx?.shutdown();
 							},
+							onCopyText: async (text) => {
+								await copyToClipboard(text);
+								return true;
+							},
 							getActiveSubmenu: () => getActiveSubmenu(),
 							getBottomOverlayHeight: () => getBottomOverlayHeight(),
 							onSubmenuClosed: () => {
@@ -520,9 +633,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 									usage && typeof usage.percent === "number"
 										? `${Math.round(usage.percent)}%`
 										: "—";
-								const totalCost = checkpoints
-									.getAll()
-									.reduce((acc, item) => acc + (item.costUsd ?? 0), 0);
+								const totalCost = checkpoints.getTotalCostUsd();
 								return {
 									cwd: c?.cwd ?? process.cwd(),
 									cwdLabel: formatCwdLabel(c?.cwd ?? process.cwd()),
@@ -557,9 +668,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 				},
 			)
 			.finally(() => {
+				disableMainScreenMouse();
+				view?.dispose?.();
 				overlayMounted = false;
 				overlayHandle = undefined;
 				overlayTui = undefined;
+				editorContainer = undefined;
 				view = undefined;
 			});
 	};
@@ -723,7 +837,36 @@ export default function lazypi(pi: ExtensionAPI): void {
 		//    stealing focus from an open Pi submenu (/settings, /model, etc.) or extension overlay!
 		if (ctx.hasUI && ctx.mode === "tui" && !inputGuardInstalled) {
 			inputGuardInstalled = true;
-			ctx.ui.onTerminalInput?.(() => {
+			ctx.ui.onTerminalInput?.((data) => {
+				// In Pi's default regular (TuiMainScreen) mode, Pi does not enable or parse SGR mouse
+				// sequences itself. LazyPi enables SGR mouse tracking while mounted and routes mouse
+				// wheel, clicks, and panel-scoped drag-selections directly through handleMouse().
+				if (
+					overlayTui &&
+					view &&
+					overlayHandle &&
+					!overlayHandle.isHidden() &&
+					!isAltScreenTui(overlayTui)
+				) {
+					const parsed = parseTerminalMouseSequences(data);
+					if (parsed.events.length > 0) {
+						const cols = overlayTui.terminal?.columns ?? 120;
+						const rows = overlayTui.terminal?.rows ?? 36;
+						let needsRender = false;
+						for (const raw of parsed.events) {
+							for (const ev of mouseBridge.translate(raw, cols, rows)) {
+								if (dispatchMainScreenMouseEvent(ev)) {
+									needsRender = true;
+								}
+							}
+						}
+						if (needsRender) {
+							overlayTui.requestRender();
+						}
+						return { consume: true };
+					}
+				}
+
 				if (
 					overlayHandle &&
 					!overlayHandle.isHidden() &&
@@ -789,12 +932,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 		await refreshAll(ctx);
 	});
 
-	pi.on("before_agent_start", async (event) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (ctx) lastCtx = ctx;
 		// Live SuPi-compatible skill state enforcement (global <- project):
 		// enabled -> model auto-invocation on; model-disabled -> manual /skill only; disabled -> removed
 		if (Array.isArray(event.systemPromptOptions?.skills)) {
 			event.systemPromptOptions.skills = extensions.applyPromptSkillStates(
 				event.systemPromptOptions.skills,
+				ctx?.cwd,
 			);
 		}
 		extensions.clearPendingChanges();
@@ -813,29 +958,13 @@ export default function lazypi(pi: ExtensionAPI): void {
 		checkpoints.onAgentEnd();
 		flushStreamRender();
 		updateZenStatusBar(ctx);
-		void readGitSummary(ctx.cwd).then((g) => {
-			gitSummary = g;
-			overlayTui?.requestRender();
-		});
+		void refreshGitNow(ctx);
 	});
 
 	pi.on("message_start", async (event) => {
 		const msg = event.message as unknown as Record<string, unknown>;
 		if (msg?.role === "user") {
-			const content = msg.content;
-			const text =
-				typeof content === "string"
-					? content
-					: Array.isArray(content)
-						? content
-								.map((b) =>
-									b && typeof b === "object" && (b as { type?: string }).type === "text"
-										? String((b as { text?: string }).text ?? "")
-										: "",
-								)
-								.join("\n")
-						: "";
-			checkpoints.onUserPrompt(text);
+			checkpoints.onUserPrompt(extractPlainMessageText(msg.content));
 			view?.onNewTurnStarted();
 			updateZenStatusBar();
 		} else if (msg?.role === "assistant") {
@@ -954,9 +1083,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
+		disableMainScreenMouse();
 		unsubAskPrompt?.();
 		unsubAskBlocked?.();
 		askUser.clear();
+		view?.dispose?.();
+		gitRefreshSeq++;
 		if (mountTimer) {
 			clearTimeout(mountTimer);
 			mountTimer = undefined;
@@ -973,6 +1105,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 			overlayHandle.hide();
 			overlayHandle = undefined;
 		}
+		editorContainer = undefined;
+		capturedEditor = undefined;
 		overlayMounted = false;
 	});
 }

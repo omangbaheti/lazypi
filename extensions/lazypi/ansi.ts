@@ -43,18 +43,29 @@ export const PALETTE = {
 } as const;
 
 export function paint(text: string, ...codes: string[]): string {
-	const active = codes.filter(Boolean);
-	if (active.length === 0) return text;
-	return `${active.join("")}${text}${RESET}`;
+	let prefix = "";
+	for (let i = 0; i < codes.length; i++) {
+		const c = codes[i];
+		if (c) prefix += c;
+	}
+	return prefix ? `${prefix}${text}${RESET}` : text;
 }
 
 export function padRight(text: string, width: number, bgCode = ""): string {
 	if (width <= 0) return "";
-	const clipped = truncateToWidth(text, width, "");
-	const w = visibleWidth(clipped);
-	const spaces = " ".repeat(Math.max(0, width - w));
-	if (!bgCode) return `${clipped}${spaces}`;
-	return `${bgCode}${clipped}${bgCode}${spaces}${RESET}`;
+	if (!text) {
+		const spaces = " ".repeat(width);
+		return bgCode ? `${bgCode}${spaces}${RESET}` : spaces;
+	}
+	let fitted = text;
+	let w = visibleWidth(text);
+	if (w > width) {
+		fitted = truncateToWidth(text, width, "");
+		w = visibleWidth(fitted);
+	}
+	const spaces = w < width ? " ".repeat(width - w) : "";
+	if (!bgCode) return spaces ? `${fitted}${spaces}` : fitted;
+	return `${bgCode}${fitted}${bgCode}${spaces}${RESET}`;
 }
 
 export function fillRow(
@@ -64,18 +75,23 @@ export function fillRow(
 	bgCode = "",
 ): string {
 	if (width <= 0) return "";
-	const rightW = visibleWidth(right);
+	const rightW = right ? visibleWidth(right) : 0;
 	if (rightW >= width) {
 		return padRight(truncateToWidth(right, width, ""), width, bgCode);
 	}
 	const maxLeft = Math.max(0, width - rightW - (rightW > 0 ? 1 : 0));
-	const clippedLeft = truncateToWidth(left, maxLeft, maxLeft > 1 ? "…" : "");
-	const leftW = visibleWidth(clippedLeft);
-	const gap = Math.max(0, width - leftW - rightW);
-	if (!bgCode) {
-		return `${clippedLeft}${" ".repeat(gap)}${right}`;
+	let clippedLeft = left;
+	let leftW = left ? visibleWidth(left) : 0;
+	if (leftW > maxLeft) {
+		clippedLeft = truncateToWidth(left, maxLeft, maxLeft > 1 ? "…" : "");
+		leftW = visibleWidth(clippedLeft);
 	}
-	return `${bgCode}${clippedLeft}${bgCode}${" ".repeat(gap)}${bgCode}${right}${RESET}`;
+	const gap = Math.max(0, width - leftW - rightW);
+	const gapStr = gap > 0 ? " ".repeat(gap) : "";
+	if (!bgCode) {
+		return `${clippedLeft}${gapStr}${right}`;
+	}
+	return `${bgCode}${clippedLeft}${bgCode}${gapStr}${bgCode}${right}${RESET}`;
 }
 
 export function wrapPlain(text: string, width: number): string[] {
@@ -105,7 +121,6 @@ export interface BoxFrameOptions {
 	height: number;
 	focused: boolean;
 	collapsed?: boolean;
-	bgCode?: string;
 	borderColor?: string;
 	titleColor?: string;
 	lines: string[];
@@ -152,13 +167,21 @@ export function renderBoxPane(opts: BoxFrameOptions): string[] {
 
 	const result: string[] = [topLine];
 	const bodyHeight = Math.max(0, opts.height - 2);
+	const blankRow = `${borderFg}│${RESET}${" ".repeat(innerW)}${borderFg}│${RESET}`;
 	for (let i = 0; i < bodyHeight; i++) {
-		const raw = opts.lines[i] ?? "";
-		const fitted = truncateToWidth(raw, innerW, "");
-		const pad = " ".repeat(Math.max(0, innerW - visibleWidth(fitted)));
-		result.push(
-			`${borderFg}│${RESET}${fitted}${RESET}${pad}${borderFg}│${RESET}`,
-		);
+		const raw = opts.lines[i];
+		if (!raw) {
+			result.push(blankRow);
+			continue;
+		}
+		let fitted = raw;
+		let w = visibleWidth(raw);
+		if (w > innerW) {
+			fitted = truncateToWidth(raw, innerW, "");
+			w = visibleWidth(fitted);
+		}
+		const pad = w < innerW ? " ".repeat(innerW - w) : "";
+		result.push(`${borderFg}│${RESET}${fitted}${RESET}${pad}${borderFg}│${RESET}`);
 	}
 
 	let bottomLine: string;

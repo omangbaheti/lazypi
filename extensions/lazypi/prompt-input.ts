@@ -3,8 +3,29 @@ import {
 	decodeKittyPrintable,
 	matchesKey,
 	truncateToWidth,
-	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { PALETTE, fillRow, paint, renderBoxPane } from "./ansi.ts";
+import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
+import type { Checkpoint, FuzzyCommandSuggestion } from "./types.ts";
+
+export const STREAM_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+
+export function formatStreamingBadge(
+	phase: Checkpoint["livePhase"] | undefined,
+	frameIndex: number,
+	compact = false,
+): string {
+	const spinner = STREAM_SPINNER_FRAMES[((frameIndex % STREAM_SPINNER_FRAMES.length) + STREAM_SPINNER_FRAMES.length) % STREAM_SPINNER_FRAMES.length]!;
+	const color = phase === "thinking" ? PALETTE.accent : phase === "tool" ? PALETTE.info : PALETTE.success;
+	const label =
+		phase === "thinking"
+			? "thinking"
+			: phase === "tool"
+				? "running tool"
+				: "streaming";
+	const suffix = compact ? "" : paint(" · Ctrl+C stop", PALETTE.inkMuted);
+	return `${paint(spinner, color, PALETTE.bold)} ${paint(label, color, PALETTE.bold)}${suffix}`;
+}
 
 const MODIFY_OTHER_KEYS_RE = /^\x1b\[27;(\d+);(\d+)~$/;
 const KITTY_RELEASE_RE = /^\x1b\[[0-9:]+;[0-9]+:3[u~]$/;
@@ -48,9 +69,6 @@ export function extractPrintableInput(data: string): string | undefined {
 	}
 	return undefined;
 }
-import { PALETTE, fillRow, paint, renderBoxPane } from "./ansi.ts";
-import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
-import type { FuzzyCommandSuggestion } from "./types.ts";
 
 export interface PromptSubmitEvent {
 	text: string;
@@ -351,6 +369,9 @@ export class PromptInput {
 		width: number;
 		focused: boolean;
 		streaming: boolean;
+		streamingPhase?: Checkpoint["livePhase"];
+		awaitingUserAnswer?: boolean;
+		spinnerFrame?: number;
 	}): string[] {
 		const width = Math.max(24, options.width);
 		const innerW = width - 2;
@@ -391,9 +412,15 @@ export class PromptInput {
 			}
 		}
 
+		const streamingRight =
+			options.streaming && !options.awaitingUserAnswer
+				? formatStreamingBadge(options.streamingPhase, options.spinnerFrame ?? 0, width < 68)
+				: undefined;
+
 		const inputRow = fillRow(` ${chevron}${inputDisplay}`, "", innerW);
 		return renderBoxPane({
 			title: "",
+			rightRich: streamingRight,
 			width,
 			height: 3,
 			focused: options.focused,

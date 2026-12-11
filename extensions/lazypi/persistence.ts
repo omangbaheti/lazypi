@@ -13,8 +13,8 @@ export const DEFAULT_LAZYPI_CONFIG: PersistedLazyPiConfig = {
 	disabledPlugins: [],
 };
 
-export function resolveAgentDir(): string {
-	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+export function resolveAgentDir(homeDir = homedir()): string {
+	return process.env.PI_CODING_AGENT_DIR || join(homeDir, ".pi", "agent");
 }
 
 export function resolveConfigPath(agentDir = resolveAgentDir()): string {

@@ -50,32 +50,36 @@ const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "quit", description: "Exit Pi" },
 ];
 
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+
+const KIND_BIAS: Record<FuzzyCommandSuggestion["kind"], number> = {
+	command: -10,
+	model: -12,
+	skill: -6,
+	thinking: -4,
+	prompt: -2,
+	checkpoint: 0,
+};
 
 interface IndexedEntry {
 	value: string;
 	label: string;
 	description: string;
 	kind: FuzzyCommandSuggestion["kind"];
-	/** Primary short key (e.g. model id or command name) for bonus scoring */
-	primaryKey: string;
-	/** Full searchable string */
-	searchText: string;
+	/** Pre-lowercased primary short key (e.g. model id or command name) for bonus scoring */
+	primaryLower: string;
+	/** Pre-lowercased display label */
+	labelLower: string;
+	/** Pre-lowercased full searchable string */
+	searchLower: string;
 }
 
-function scoreTokens(query: string, entry: IndexedEntry): number | null {
-	const cleanQuery = query.trim().toLowerCase();
-	if (!cleanQuery) return 0;
-
-	const tokens = cleanQuery.split(/[\s/:]+/).filter(Boolean);
-	if (tokens.length === 0) return 0;
-
+function scoreTokens(tokens: readonly string[], entry: IndexedEntry): number | null {
 	let totalScore = 0;
-	const primaryLower = entry.primaryKey.toLowerCase();
-	const labelLower = entry.label.toLowerCase();
-	const searchLower = entry.searchText.toLowerCase();
+	const { primaryLower, labelLower, searchLower } = entry;
 
-	for (const token of tokens) {
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!;
 		const primaryHit = fuzzyMatch(token, primaryLower);
 		const labelHit = fuzzyMatch(token, labelLower);
 		// Only match description on contiguous substring (prevents scattered noise like "neo" matching "cha[n]g[e]l[o]g")
@@ -108,15 +112,7 @@ function scoreTokens(query: string, entry: IndexedEntry): number | null {
 	}
 
 	// Slight tie-breaker preference: exact/short commands & direct models rank crisply
-	const kindBias: Record<FuzzyCommandSuggestion["kind"], number> = {
-		command: -10,
-		model: -12,
-		skill: -6,
-		thinking: -4,
-		prompt: -2,
-		checkpoint: 0,
-	};
-	return totalScore + kindBias[entry.kind] + entry.label.length * 0.05;
+	return totalScore + KIND_BIAS[entry.kind] + entry.label.length * 0.05;
 }
 
 export class FuzzyCommandEngine {
@@ -130,22 +126,37 @@ export class FuzzyCommandEngine {
 		const entries: IndexedEntry[] = [];
 		const seenValues = new Set<string>();
 
-		const push = (entry: IndexedEntry) => {
-			if (seenValues.has(entry.value)) return;
-			seenValues.add(entry.value);
-			entries.push(entry);
+		const push = (
+			value: string,
+			label: string,
+			description: string,
+			kind: FuzzyCommandSuggestion["kind"],
+			primaryKey: string,
+			searchText: string,
+		) => {
+			if (seenValues.has(value)) return;
+			seenValues.add(value);
+			entries.push({
+				value,
+				label,
+				description,
+				kind,
+				primaryLower: primaryKey.toLowerCase(),
+				labelLower: label.toLowerCase(),
+				searchLower: searchText.toLowerCase(),
+			});
 		};
 
 		// 1. Built-in commands
 		for (const cmd of BUILTIN_SLASH_COMMANDS) {
-			push({
-				value: `/${cmd.name}`,
-				label: `/${cmd.name}`,
-				description: cmd.description,
-				kind: "command",
-				primaryKey: cmd.name,
-				searchText: `${cmd.name} ${cmd.description}`,
-			});
+			push(
+				`/${cmd.name}`,
+				`/${cmd.name}`,
+				cmd.description,
+				"command",
+				cmd.name,
+				`${cmd.name} ${cmd.description}`,
+			);
 		}
 
 		// 2. Dynamic Pi commands (extensions, prompts, skills)
@@ -158,14 +169,14 @@ export class FuzzyCommandEngine {
 					? "prompt"
 					: "command";
 			const shortKey = isSkill ? cleanName.slice("skill:".length) : cleanName;
-			push({
-				value: `/${cleanName}`,
-				label: `/${cleanName}`,
-				description: cmd.description ?? (isSkill ? "skill" : "command"),
+			push(
+				`/${cleanName}`,
+				`/${cleanName}`,
+				cmd.description ?? (isSkill ? "skill" : "command"),
 				kind,
-				primaryKey: shortKey,
-				searchText: `${cleanName} ${shortKey} ${cmd.description ?? ""}`,
-			});
+				shortKey,
+				`${cleanName} ${shortKey} ${cmd.description ?? ""}`,
+			);
 		}
 
 		// 3. Direct fuzzy /model <id> entries — so typing "/neo" surfaces "/model gemini-4-neon"
@@ -179,26 +190,26 @@ export class FuzzyCommandEngine {
 			const modelArg = ambiguous ? `${m.provider}/${m.id}` : m.id;
 			const value = `/model ${modelArg}`;
 			const desc = m.name && m.name !== m.id ? `${m.provider} · ${m.name}` : m.provider;
-			push({
+			push(
 				value,
-				label: `/model ${modelArg}`,
-				description: desc,
-				kind: "model",
-				primaryKey: m.id,
-				searchText: `model ${m.id} ${m.name ?? ""} ${m.provider}`,
-			});
+				value,
+				desc,
+				"model",
+				m.id,
+				`model ${m.id} ${m.name ?? ""} ${m.provider}`,
+			);
 		}
 
 		// 4. Direct /thinking <level> shortcuts
 		for (const level of THINKING_LEVELS) {
-			push({
-				value: `/thinking ${level}`,
-				label: `/thinking ${level}`,
-				description: `Set thinking level to ${level}`,
-				kind: "thinking",
-				primaryKey: `thinking ${level}`,
-				searchText: `thinking ${level} reasoning`,
-			});
+			push(
+				`/thinking ${level}`,
+				`/thinking ${level}`,
+				`Set thinking level to ${level}`,
+				"thinking",
+				`thinking ${level}`,
+				`thinking ${level} reasoning`,
+			);
 		}
 
 		return entries;
@@ -210,10 +221,21 @@ export class FuzzyCommandEngine {
 	 */
 	searchSlash(rawInput: string, limit = 10): FuzzyCommandSuggestion[] {
 		if (!rawInput.startsWith("/")) return [];
-		const query = rawInput.slice(1);
+		const cleanQuery = rawInput.slice(1).trim().toLowerCase();
 		const entries = this.buildEntries();
 
-		if (!query.trim()) {
+		if (!cleanQuery) {
+			return entries.slice(0, limit).map((e, i) => ({
+				value: e.value,
+				label: e.label,
+				description: e.description,
+				kind: e.kind,
+				score: i,
+			}));
+		}
+
+		const tokens = cleanQuery.split(/[\s/:]+/).filter(Boolean);
+		if (tokens.length === 0) {
 			return entries.slice(0, limit).map((e, i) => ({
 				value: e.value,
 				label: e.label,
@@ -225,7 +247,7 @@ export class FuzzyCommandEngine {
 
 		const scored: FuzzyCommandSuggestion[] = [];
 		for (const entry of entries) {
-			const score = scoreTokens(query, entry);
+			const score = scoreTokens(tokens, entry);
 			if (score !== null) {
 				scored.push({
 					value: entry.value,

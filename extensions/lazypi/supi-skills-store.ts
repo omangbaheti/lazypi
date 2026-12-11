@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { resolveAgentDir } from "./persistence.ts";
 import type {
 	SkillConfigScope,
 	SkillInvocationState,
@@ -25,10 +25,7 @@ export function getSupiConfigPath(
 	if (scope === "project") {
 		return join(options.cwd, ".pi", "supi", "config.json");
 	}
-	const agentDir =
-		options.agentDir ??
-		process.env.PI_CODING_AGENT_DIR ??
-		join(options.homeDir ?? homedir(), ".pi", "agent");
+	const agentDir = options.agentDir ?? resolveAgentDir(options.homeDir);
 	return join(agentDir, "supi", "config.json");
 }
 
@@ -97,13 +94,40 @@ export function readSupiSkillStates(
 	return result;
 }
 
-/**
- * Persists (or unsets when `state === undefined`) a skill state in SuPi v2 format
- * without clobbering any other sections or entries in `supi/config.json`.
- */
-export function writeSupiSkillState(
+function applySkillStateToSection(
+	section: Record<string, unknown>,
 	name: string,
 	state: SkillInvocationState | undefined,
+): void {
+	if (state === undefined) {
+		delete section[name];
+		return;
+	}
+	const prevRec =
+		section[name] && typeof section[name] === "object" && !Array.isArray(section[name])
+			? { ...(section[name] as Record<string, unknown>) }
+			: {};
+
+	if (state === "enabled") {
+		prevRec[MODEL_INVOCATION_KEY] = "enabled";
+		delete prevRec[FULL_DISABLED_KEY];
+	} else if (state === "model-disabled") {
+		prevRec[MODEL_INVOCATION_KEY] = "disabled";
+		delete prevRec[FULL_DISABLED_KEY];
+	} else {
+		// Full disable: set modelInvocation="disabled" (valid for supi-skills!) + disabled=true
+		prevRec[MODEL_INVOCATION_KEY] = "disabled";
+		prevRec[FULL_DISABLED_KEY] = true;
+	}
+	section[name] = prevRec;
+}
+
+/**
+ * Persists multiple skill state updates in a single atomic read-modify-write cycle
+ * without clobbering any other sections or entries in `supi/config.json`.
+ */
+export function writeSupiSkillStatesBatch(
+	updates: Iterable<readonly [string, SkillInvocationState | undefined]>,
 	scope: SkillConfigScope,
 	options: SupiPathsOptions,
 ): boolean {
@@ -116,28 +140,8 @@ export function writeSupiSkillState(
 
 	existingSection[SCHEMA_VERSION_KEY] = SCHEMA_VERSION;
 
-	if (state === undefined) {
-		delete existingSection[name];
-	} else {
-		const prevRec =
-			existingSection[name] &&
-			typeof existingSection[name] === "object" &&
-			!Array.isArray(existingSection[name])
-				? { ...(existingSection[name] as Record<string, unknown>) }
-				: {};
-
-		if (state === "enabled") {
-			prevRec[MODEL_INVOCATION_KEY] = "enabled";
-			delete prevRec[FULL_DISABLED_KEY];
-		} else if (state === "model-disabled") {
-			prevRec[MODEL_INVOCATION_KEY] = "disabled";
-			delete prevRec[FULL_DISABLED_KEY];
-		} else {
-			// Full disable: set modelInvocation="disabled" (valid for supi-skills!) + disabled=true
-			prevRec[MODEL_INVOCATION_KEY] = "disabled";
-			prevRec[FULL_DISABLED_KEY] = true;
-		}
-		existingSection[name] = prevRec;
+	for (const [name, state] of updates) {
+		applySkillStateToSection(existingSection, name, state);
 	}
 
 	const nextRoot = { ...root, skills: existingSection };
@@ -148,6 +152,19 @@ export function writeSupiSkillState(
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Persists (or unsets when `state === undefined`) a skill state in SuPi v2 format
+ * without clobbering any other sections or entries in `supi/config.json`.
+ */
+export function writeSupiSkillState(
+	name: string,
+	state: SkillInvocationState | undefined,
+	scope: SkillConfigScope,
+	options: SupiPathsOptions,
+): boolean {
+	return writeSupiSkillStatesBatch([[name, state]], scope, options);
 }
 
 export function cycleSkillState(current: SkillInvocationState): SkillInvocationState {

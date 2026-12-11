@@ -4,9 +4,24 @@ import { PALETTE, paint } from "./ansi.ts";
 
 // Strip only forced RGB/256 background sequences so custom terminal backgrounds stay intact
 const FORCED_BG_RE = /\x1b\[48;(?:2;\d+;\d+;\d+|5;\d+)m/g;
+const FENCE_RE = /^\s*```/gm;
 
 function stripForcedBg(text: string): string {
-	return text.replace(FORCED_BG_RE, "");
+	return text.includes("\x1b[48;") ? text.replace(FORCED_BG_RE, "") : text;
+}
+
+/** Fast dual-32-bit FNV-1a content hash so equal-length edits never collide in the LRU cache. */
+function hashString64(text: string): string {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x9e3779b9;
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		h1 ^= c;
+		h1 = Math.imul(h1, 0x01000193);
+		h2 ^= c + (i & 0xff);
+		h2 = Math.imul(h2, 0x85ebca6b);
+	}
+	return `${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
 function buildFallbackMarkdownTheme(): MarkdownTheme {
@@ -73,11 +88,18 @@ export function buildPiMarkdownTheme(theme?: Theme): MarkdownTheme {
 
 /**
  * Renders markdown into color-coded ANSI lines matching Pi / open-tui,
- * with a small LRU cache so continuous scrolling stays 60fps.
+ * with a true LRU cache for completed messages plus a separate single-slot
+ * streaming cache so live token updates never evict completed checkpoints.
  */
+interface CachedMarkdown {
+	source: string;
+	lines: string[];
+}
+
 export class TranscriptMarkdownRenderer {
 	private mdTheme: MarkdownTheme;
-	private cache = new Map<string, string[]>();
+	private cache = new Map<string, CachedMarkdown>();
+	private streamingCache: { key: string; source: string; lines: string[] } | undefined;
 	private readonly maxEntries = 80;
 
 	constructor(theme?: Theme) {
@@ -87,35 +109,57 @@ export class TranscriptMarkdownRenderer {
 	setTheme(theme?: Theme): void {
 		this.mdTheme = buildPiMarkdownTheme(theme);
 		this.cache.clear();
+		this.streamingCache = undefined;
 	}
 
 	render(markdownText: string, width: number, paddingX = 2, streaming = false): string[] {
 		const safeW = Math.max(12, width);
 		// Auto-close an in-progress fenced code block while streaming so syntax highlighting works live
 		let prepared = markdownText;
-		if (streaming) {
-			const fences = prepared.match(/^\s*```/gm);
+		if (streaming && prepared.includes("```")) {
+			const fences = prepared.match(FENCE_RE);
 			if (fences && fences.length % 2 === 1) {
 				prepared = `${prepared}\n\`\`\``;
 			}
 		}
-		const key = `${safeW}:${paddingX}:${streaming ? 1 : 0}:${prepared.length}:${prepared.slice(0, 64)}:${prepared.slice(-64)}`;
-		const cached = this.cache.get(key);
-		if (cached) return cached;
+		const key = `${safeW}:${paddingX}:${prepared.length}:${hashString64(prepared)}`;
+
+		if (streaming) {
+			if (
+				this.streamingCache &&
+				this.streamingCache.key === key &&
+				this.streamingCache.source === prepared
+			) {
+				return this.streamingCache.lines;
+			}
+		} else {
+			const cached = this.cache.get(key);
+			if (cached && cached.source === prepared) {
+				// True LRU: promote hit to most-recently-used position
+				this.cache.delete(key);
+				this.cache.set(key, cached);
+				return cached.lines;
+			}
+		}
 
 		let lines: string[];
 		try {
 			const md = new Markdown(prepared, paddingX, 0, this.mdTheme);
 			lines = md.render(safeW).map(stripForcedBg);
 		} catch {
-			lines = prepared.split("\n").map((l) => `${" ".repeat(paddingX)}${l}`);
+			const pad = " ".repeat(paddingX);
+			lines = prepared.split("\n").map((l) => `${pad}${l}`);
 		}
 
-		if (this.cache.size >= this.maxEntries) {
-			const firstKey = this.cache.keys().next().value;
-			if (firstKey !== undefined) this.cache.delete(firstKey);
+		if (streaming) {
+			this.streamingCache = { key, source: prepared, lines };
+		} else {
+			if (this.cache.size >= this.maxEntries) {
+				const oldestKey = this.cache.keys().next().value;
+				if (oldestKey !== undefined) this.cache.delete(oldestKey);
+			}
+			this.cache.set(key, { source: prepared, lines });
 		}
-		this.cache.set(key, lines);
 		return lines;
 	}
 }
