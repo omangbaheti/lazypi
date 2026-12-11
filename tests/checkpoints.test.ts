@@ -4,6 +4,7 @@ import {
 	CHECKPOINT_ENTRY_TYPE,
 	CheckpointStore,
 	PIN_ENTRY_TYPE,
+	resolveCheckpointForkEntryId,
 } from "../extensions/lazypi/checkpoints.ts";
 
 test("reconstructs full checkpoints, diffs, tool calls, explicit titles, and pins from session replay", () => {
@@ -180,4 +181,25 @@ test("multi-step streaming accumulates assistant messages across tool calls and 
 
 	assert.equal(ckpt.streaming, false);
 	assert.equal(ckpt.assistantText, "Inspecting files first.\n\nFixed the streaming bug!");
+});
+
+
+test("tracks checkpoint entry IDs and resolves fork target entry IDs per turn", () => {
+	const entries = [
+		{ id: "e1", type: "message", timestamp: 1000, message: { role: "user", content: "Turn 1" } },
+		{ id: "e2", type: "message", timestamp: 2000, message: { role: "assistant", content: [{ type: "text", text: "Reply 1" }] } },
+		{ id: "e3", type: "message", timestamp: 3000, message: { role: "user", content: "Turn 2" } },
+		{ id: "e4", type: "message", timestamp: 4000, message: { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } }] } },
+		{ id: "e5", type: "message", timestamp: 5000, message: { role: "toolResult", toolCallId: "tc1", content: [{ type: "text", text: "ok" }] } },
+		{ id: "e6", type: "message", timestamp: 6000, message: { role: "assistant", content: [{ type: "text", text: "Reply 2" }] } },
+	];
+	const store = new CheckpointStore();
+	store.loadFromSessionEntries(entries);
+	assert.equal(store.getById("c01")?.firstEntryId, "e1");
+	assert.equal(store.getById("c01")?.tailEntryId, "e2");
+	assert.equal(store.getById("c02")?.firstEntryId, "e3");
+	assert.equal(store.getById("c02")?.tailEntryId, "e6");
+	assert.equal(resolveCheckpointForkEntryId(entries, 1), "e2");
+	assert.equal(resolveCheckpointForkEntryId(entries, 2), "e6");
+	assert.equal(resolveCheckpointForkEntryId(entries, 3), undefined);
 });

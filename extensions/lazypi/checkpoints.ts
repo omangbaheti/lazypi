@@ -132,6 +132,39 @@ export function describeToolTarget(name: string, args: Record<string, unknown>):
 	return typeof firstVal === "string" ? firstVal.replace(/\s+/g, " ").slice(0, 72) : name;
 }
 
+/**
+ * Resolve the last persisted Pi SessionEntry ID belonging to the given 1-based checkpoint index.
+ * Matches loadFromSessionEntries turn grouping so live turns resolve identically to replayed turns.
+ */
+export function resolveCheckpointForkEntryId(
+	entries: readonly Record<string, unknown>[],
+	checkpointIndex: number,
+): string | undefined {
+	if (checkpointIndex < 1) return undefined;
+	let turnIdx = 0;
+	let targetEntryId: string | undefined;
+	for (const raw of entries) {
+		const entryId = typeof raw.id === "string" ? raw.id : undefined;
+		if (!entryId) continue;
+		if (raw.type === "message" && raw.message && typeof raw.message === "object") {
+			const role = (raw.message as Record<string, unknown>).role;
+			if (role === "user") {
+				turnIdx++;
+				if (turnIdx > checkpointIndex) break;
+				if (turnIdx === checkpointIndex) targetEntryId = entryId;
+			} else if (role === "assistant") {
+				if (turnIdx === 0) turnIdx = 1;
+				if (turnIdx === checkpointIndex) targetEntryId = entryId;
+			} else if (role === "toolResult" && turnIdx === checkpointIndex) {
+				targetEntryId = entryId;
+			}
+		} else if (turnIdx === checkpointIndex && raw.type === "custom") {
+			targetEntryId = entryId;
+		}
+	}
+	return targetEntryId;
+}
+
 export function isEditLikeTool(name: string): boolean {
 	const lower = name.toLowerCase();
 	return (
@@ -324,6 +357,7 @@ export class CheckpointStore {
 
 	/** Ascending chronological order (c01, c02, ...) matching transcript order */
 	getFiltered(filter: CheckpointFilter): Checkpoint[] {
+		if (filter === "forks") return [];
 		const out: Checkpoint[] = [];
 		for (let i = 0; i < this.checkpoints.length; i++) {
 			const c = this.checkpoints[i]!;
@@ -440,14 +474,19 @@ export class CheckpointStore {
 		let current: Checkpoint | null = null;
 		const toolById = new Map<string, { ckpt: Checkpoint; record: ToolCallRecord }>();
 
-		const ensureCurrent = (createdAt: number, prompt = ""): Checkpoint => {
-			if (current) return current;
+		const ensureCurrent = (createdAt: number, prompt = "", entryId?: string): Checkpoint => {
+			if (current) {
+				if (entryId) current.tailEntryId = entryId;
+				return current;
+			}
 			const index = this.checkpoints.length + 1;
 			current = {
 				id: formatCheckpointId(index),
 				index,
 				title: prompt ? summarizePromptTitle(prompt) : `Turn ${index}`,
 				explicitTitle: false,
+				firstEntryId: entryId,
+				tailEntryId: entryId,
 				pinned: false,
 				streaming: false,
 				createdAt,
@@ -463,6 +502,7 @@ export class CheckpointStore {
 
 		for (const raw of entries) {
 			const type = raw.type;
+			const entryId = typeof raw.id === "string" ? raw.id : undefined;
 			const ts =
 				typeof raw.timestamp === "string"
 					? Date.parse(raw.timestamp) || Date.now()
@@ -478,9 +518,9 @@ export class CheckpointStore {
 				if (role === "user") {
 					// Start a new turn checkpoint for each user prompt
 					current = null;
-					ensureCurrent(ts, parsed.text);
+					ensureCurrent(ts, parsed.text, entryId);
 				} else if (role === "assistant") {
-					const ckpt = ensureCurrent(ts);
+					const ckpt = ensureCurrent(ts, "", entryId);
 					if (parsed.text) {
 						ckpt.assistantText = ckpt.assistantText
 							? `${ckpt.assistantText}\n\n${parsed.text}`
@@ -535,6 +575,7 @@ export class CheckpointStore {
 						toolById.set(tc.id, { ckpt, record: rec });
 					}
 				} else if (role === "toolResult") {
+					if (current && entryId) current.tailEntryId = entryId;
 					const tcId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
 					const bound = toolById.get(tcId);
 					const outText = parsed.text;

@@ -89,12 +89,14 @@ test("lazypi registers checkpoint tool, /lazypi command, ctrl+\\ shortcut, live 
 			sessionManager: {
 				getBranch: () => [
 					{
+						id: "entry-u1",
 						type: "message",
 						timestamp: Date.now() - 10_000,
 						message: { role: "user", content: "Restored session prompt" },
 					},
 					{
 						type: "message",
+						id: "entry-a1",
 						timestamp: Date.now() - 8_000,
 						message: {
 							role: "assistant",
@@ -188,6 +190,41 @@ test("lazypi registers checkpoint tool, /lazypi command, ctrl+\\ shortcut, live 
 		assert.equal(overlayHiddenStates.at(-1), false, "alt+l must re-show LazyPi overlay");
 		const enabledCfg = JSON.parse(readFileSync(join(tempAgentDir, "lazypi.json"), "utf8"));
 		assert.equal(enabledCfg.autoOpen, true);
+
+		// /lazypi fork c01 my-fork invokes Pi's ctx.fork(entryId, { position: "at", withSession }) and sets session name
+		const forkCalls: Array<{ entryId: string; options: any }> = [];
+		const appendedNames: string[] = [];
+		const notifications: string[] = [];
+		const mockCmdCtx: any = {
+			...mockCtx,
+			async fork(entryId: string, options: any) {
+				forkCalls.push({ entryId, options });
+				await options?.withSession?.({
+					sessionManager: {
+						appendSessionInfo(name: string) {
+							appendedNames.push(name);
+							return "si-1";
+						},
+					},
+					ui: {
+						notify(msg: string) {
+							notifications.push(msg);
+						},
+					},
+				});
+				return { cancelled: false };
+			},
+		};
+		await commands.get("lazypi").handler("fork c01 experiment-alpha", mockCmdCtx);
+		assert.equal(forkCalls.length, 1);
+		assert.equal(forkCalls[0]!.entryId, "entry-a1");
+		assert.equal(forkCalls[0]!.options.position, "at");
+		assert.deepEqual(appendedNames, ["experiment-alpha"]);
+		assert.ok(notifications.some((n) => n.includes("experiment-alpha")));
+
+		// /lazypi forks switches [2] to Forks sub-tab
+		await commands.get("lazypi").handler("forks", mockCmdCtx);
+		assert.equal(mountedView.getCheckpointFilter(), "forks");
 	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

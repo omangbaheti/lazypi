@@ -1,7 +1,7 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { CheckpointFilter, ExtensionsTab, OutputTab } from "./types.ts";
 
-export const CHECKPOINT_FILTERS: readonly CheckpointFilter[] = ["all", "code", "pinned"];
+export const CHECKPOINT_FILTERS: readonly CheckpointFilter[] = ["all", "code", "pinned", "forks"];
 export const EXTENSIONS_TABS: readonly ExtensionsTab[] = ["skills", "plugins", "mcp"];
 export const OUTPUT_TABS: readonly OutputTab[] = ["transcript", "diff", "tools", "thinking", "raw"];
 

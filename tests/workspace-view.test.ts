@@ -1347,3 +1347,157 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 		view.dispose();
 	}
 });
+
+
+test("pressing n in [2] Checkpoints opens fork name modal and submits onForkCheckpoint", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("First checkpoint");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Done 1" }]);
+	checkpoints.onAgentEnd();
+	checkpoints.onUserPrompt("Second checkpoint");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Done 2" }]);
+	checkpoints.onAgentEnd();
+
+	const forks: Array<{ id: string; name: string }> = [];
+	const fuzzy = new FuzzyCommandEngine({
+		getCommands: () => [],
+		getModels: () => [],
+		getCheckpoints: () => checkpoints.getAll(),
+	});
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 120, rows: 30 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }),
+		} as any,
+		fuzzy,
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onForkCheckpoint(id, name) {
+				forks.push({ id, name });
+			},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 10%",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		view.focusPane("checkpoints");
+		view.handleInput("k"); // select c01
+		assert.equal(view.getSelectedCheckpointId(), "c01");
+
+		// Press n -> opens Fork modal
+		view.handleInput("n");
+		assert.equal(view.isForkModalOpen(), true);
+		const modalPlain = stripAnsi(view.render(120).join("\n"));
+		assert.ok(modalPlain.includes("Fork Checkpoint c01 (n)"));
+		assert.ok(modalPlain.includes("FROM") && modalPlain.includes("NAME"));
+
+		// Esc cancels without forking
+		view.handleInput("\x1b");
+		assert.equal(view.isForkModalOpen(), false);
+		assert.equal(forks.length, 0);
+
+		// Press n again, type custom conversation name, press Enter
+		view.handleInput("n");
+		for (const ch of "try-oauth") view.handleInput(ch);
+		const typedPlain = stripAnsi(view.render(120).join("\n"));
+		assert.ok(typedPlain.includes("try-oauth"));
+		view.handleInput("\r");
+
+		assert.equal(view.isForkModalOpen(), false);
+		assert.deepEqual(forks, [{ id: "c01", name: "try-oauth" }]);
+	} finally {
+		view.dispose();
+	}
+});
+
+
+test("Forks sub-tab in [2] renders fork tree, previews highlighted fork in [4], switches on Enter, and renames on r", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Current turn");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Current reply" }]);
+	checkpoints.onAgentEnd();
+
+	const forkCheckpoints = new CheckpointStore();
+	forkCheckpoints.onUserPrompt("Alt fork prompt");
+	forkCheckpoints.onAssistantEnd([{ type: "text", text: "Alt fork detailed reply" }]);
+	forkCheckpoints.onAgentEnd();
+
+	const forks = [
+		{ path: "/s/root.jsonl", id: "root", name: "root-session", createdMs: 1000, modifiedMs: 2000, messageCount: 2, firstMessage: "Current turn", depth: 0, prefix: "", isCurrent: true },
+		{ path: "/s/alt.jsonl", id: "alt", name: "alt-approach", explicitName: "alt-approach", parentSessionPath: "/s/root.jsonl", createdMs: 1500, modifiedMs: 3000, messageCount: 4, firstMessage: "Alt fork prompt", depth: 1, prefix: "└─ ", isCurrent: false },
+	];
+
+	const switched: string[] = [];
+	const renamed: Array<{ path: string; name: string; isCurrent: boolean }> = [];
+	const fuzzy = new FuzzyCommandEngine({ getCommands: () => [], getModels: () => [], getCheckpoints: () => checkpoints.getAll() });
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 130, rows: 32 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: { getSkills: () => [], getPlugins: () => [], getPendingChangeCount: () => 0, getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }) } as any,
+		fuzzy,
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			getForkTree: () => forks,
+			getForkPreviewCheckpoints: (p) => (p === "/s/alt.jsonl" ? forkCheckpoints.getAll() : []),
+			onSwitchFork: (p) => switched.push(p),
+			onRenameFork: (path, name, isCurrent) => renamed.push({ path, name, isCurrent }),
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({ cwdLabel: "~/repo", modelLabel: "gemini-4-neon", thinkingLevel: "high", contextLabel: "ctx 10%", costLabel: "$0.01", streaming: false, git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] } }),
+		},
+	});
+
+	try {
+		view.focusPane("checkpoints");
+		view.handleInput("[");
+		assert.equal(view.getCheckpointFilter(), "forks");
+
+		const initialPlain = stripAnsi(view.render(130).join("\n"));
+		assert.ok(initialPlain.includes("Forks"), "Forks tab should appear in [2]");
+		assert.ok(initialPlain.includes("root-session") && initialPlain.includes("alt-approach"));
+		assert.ok(initialPlain.includes("Current reply"), "Current fork renders live checkpoints");
+
+		view.handleInput("j");
+		const previewPlain = stripAnsi(view.render(130).join("\n"));
+		assert.equal(view.getForkCursor(), 1);
+		assert.ok(previewPlain.includes("⑂ FORK PREVIEW"));
+		assert.ok(previewPlain.includes("Alt fork detailed reply"));
+
+		view.handleInput("r");
+		assert.equal(view.isForkModalOpen(), true);
+		for (let i = 0; i < 12; i++) view.handleInput("\x7f");
+		for (const ch of "oauth-v2") view.handleInput(ch);
+		view.handleInput("\r");
+		assert.equal(view.isForkModalOpen(), false);
+		assert.deepEqual(renamed, [{ path: "/s/alt.jsonl", name: "oauth-v2", isCurrent: false }]);
+
+		view.handleInput("\r");
+		assert.deepEqual(switched, ["/s/alt.jsonl"]);
+	} finally {
+		view.dispose();
+	}
+});

@@ -30,6 +30,8 @@ const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "lazypi", description: "Open or control LazyPi TUI" },
 	{ name: "lazypi zen", description: "Toggle Zen mode (collapse sidebar to open-tui)" },
 	{ name: "lazypi raw", description: "View full untruncated raw transcript" },
+	{ name: "lazypi fork", description: "Fork active checkpoint into a new Pi session" },
+	{ name: "lazypi forks", description: "Open Forks tree tab in [2] Checkpoints" },
 	{ name: "lazypi off", description: "Disable LazyPi overlay and show native Pi TUI" },
 	{ name: "lazypi on", description: "Re-enable LazyPi overlay" },
 	{ name: "lazypi skills", description: "Focus Skills panel" },

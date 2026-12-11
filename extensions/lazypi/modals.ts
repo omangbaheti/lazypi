@@ -270,6 +270,82 @@ export function compositeQuickJumpModal(options: {
 	}
 }
 
+export function compositeForkModal(options: {
+	screen: string[];
+	totalWidth: number;
+	termHeight: number;
+	mode?: "create" | "rename";
+	checkpoint?: Checkpoint;
+	targetLabel?: string;
+	forkName: string;
+	hitRegions: HitRegion[];
+}): void {
+	const { screen, totalWidth, termHeight, mode = "create", checkpoint, targetLabel, forkName, hitRegions } = options;
+	const modalW = Math.min(totalWidth - 4, 72);
+	const innerW = modalW - 2;
+	const isRename = mode === "rename";
+	const defaultName = isRename
+		? targetLabel || "Renamed fork"
+		: checkpoint
+			? `Fork of ${checkpoint.title}`
+			: "Forked conversation";
+	const sourceLabel = isRename
+		? targetLabel || "Selected fork"
+		: checkpoint
+			? `${checkpoint.id} · ${checkpoint.title}`
+			: "Current conversation";
+
+	const rows: string[] = [
+		fillRow(
+			` ${paint(isRename ? "FORK" : "FROM", PALETTE.info, PALETTE.bold)}  ${paint(sourceLabel, PALETTE.ink)}`,
+			"",
+			innerW,
+		),
+		fillRow(
+			` ${paint("NAME", PALETTE.accent, PALETTE.bold)} ${paint("❯", PALETTE.accent)} ${paint(forkName || `type name (Enter → "${defaultName}")`, forkName ? PALETTE.ink : PALETTE.inkMuted)}`,
+			"",
+			innerW,
+		),
+		fillRow(
+			` ${paint(isRename ? "Updates session display name in Pi session history." : "Creates a new Pi session branched at this checkpoint.", PALETTE.inkMuted)}`,
+			"",
+			innerW,
+		),
+	];
+
+	const modalH = Math.min(termHeight - 4, rows.length + 2);
+	const startRow = Math.max(1, Math.floor((termHeight - modalH) / 2));
+	const startCol = Math.max(2, Math.floor((totalWidth - modalW) / 2));
+
+	const box = renderBoxPane({
+		title: isRename
+			? "Rename Fork (r)"
+			: checkpoint
+				? `Fork Checkpoint ${checkpoint.id} (n)`
+				: "Fork Conversation (n)",
+		rightLabel: isRename ? "Enter rename · Esc cancel" : "Enter fork · Esc cancel",
+		width: modalW,
+		height: modalH,
+		focused: true,
+		lines: rows,
+	});
+
+	hitRegions.push({
+		x: startCol,
+		y: startRow,
+		width: modalW,
+		height: modalH,
+		action: { type: "close_modal" },
+	});
+
+	for (let i = 0; i < box.length; i++) {
+		const r = startRow + i;
+		if (r >= 0 && r < screen.length) {
+			screen[r] = compositeTuiLine(screen[r]!, box[i]!, startCol, modalW, totalWidth);
+		}
+	}
+}
+
 export function compositeHelpModal(
 	screen: string[],
 	totalWidth: number,
@@ -286,7 +362,8 @@ export function compositeHelpModal(
 		`  ${paint("[ / ] · h / l · r", PALETTE.ink, PALETTE.bold)}${paint("Switch sub-tabs (r toggles Raw untruncated transcript)", PALETTE.inkMuted)}`,
 		`  ${paint("Shift+[ / ]     ", PALETTE.ink, PALETTE.bold)}${paint("Resize panel width (outer sidebar or Diff file list)", PALETTE.inkMuted)}`,
 		`  ${paint("Diff: Enter/Esc ", PALETTE.ink, PALETTE.bold)}${paint("j/k choose file · Enter focus diff · Esc back to files · s scope", PALETTE.inkMuted)}`,
-		`  ${paint("m · Ctrl+P      ", PALETTE.ink, PALETTE.bold)}${paint("Pin checkpoint ★ · Fuzzy quick-jump across checkpoints", PALETTE.inkMuted)}`,
+		`  ${paint("m · n · Ctrl+P  ", PALETTE.ink, PALETTE.bold)}${paint("Pin ★ · Fork checkpoint (n) · Quick-jump (Ctrl+P)", PALETTE.inkMuted)}`,
+		`  ${paint("Forks sub-tab   ", PALETTE.ink, PALETTE.bold)}${paint("j/k preview in [4] · Enter switch · r rename", PALETTE.inkMuted)}`,
 		"",
 		`  ${paint("COLLAPSIBLE PANELS & ZEN MODE", PALETTE.accent, PALETTE.bold)}`,
 		`  ${paint("b / Ctrl+B      ", PALETTE.ink, PALETTE.bold)}${paint("Collapse / expand [3] Skills, Plugins & MCP (auto-refreshes)", PALETTE.inkMuted)}`,

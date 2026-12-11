@@ -3,6 +3,7 @@ import {
 	copyToClipboard,
 	CustomEditor,
 	type ExtensionAPI,
+	type ExtensionCommandContext,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -27,9 +28,15 @@ import {
 	PIN_ENTRY_TYPE,
 	UI_ENTRY_TYPE,
 	extractPlainMessageText,
+	resolveCheckpointForkEntryId,
 } from "./checkpoints.ts";
 import { ExtensionsManager } from "./extensions-manager.ts";
 import { FuzzyCommandEngine, THINKING_LEVELS } from "./fuzzy-commands.ts";
+import {
+	listForkTreeForSession,
+	loadForkPreviewCheckpoints,
+	renameForkSession,
+} from "./forks.ts";
 import { emptyGitSummary, readGitSummary } from "./git.ts";
 import {
 	DISABLE_SGR_MOUSE,
@@ -40,7 +47,9 @@ import {
 import { loadLazyPiConfig, saveLazyPiConfig } from "./persistence.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
 import type {
+	Checkpoint,
 	ExtensionsTab,
+	ForkTreeNode,
 	GitSummary,
 	PersistedLazyPiConfig,
 	SessionCheckpointEntry,
@@ -131,6 +140,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let zenMode = config.zenMode;
 	let lazyPiEnabled = config.autoOpen;
 	let isStreaming = false;
+	let pendingForkRequest:
+		| { checkpointId: string; entryId: string; name: string }
+		| undefined;
+	let pendingSwitchSessionPath: string | undefined;
+	let forkTree: ForkTreeNode[] = [];
+	let forkRefreshSeq = 0;
 	let gitSummary: GitSummary = emptyGitSummary();
 	let capturedEditor: EditorComponent | undefined;
 	let editorContainer: { children: Component[] } | undefined;
@@ -398,6 +413,29 @@ export default function lazypi(pi: ExtensionAPI): void {
 		);
 	};
 
+	const refreshForks = async (ctx?: ExtensionContext) => {
+		const target = ctx ?? lastCtx;
+		if (!target) return;
+		const seq = ++forkRefreshSeq;
+		const sm = target.sessionManager as unknown as {
+			getSessionDir?: () => string;
+			getSessionFile?: () => string | undefined;
+			getSessionId?: () => string;
+			getSessionName?: () => string | undefined;
+		};
+		const nextTree = await listForkTreeForSession({
+			cwd: target.cwd,
+			sessionDir: sm?.getSessionDir?.(),
+			currentSessionFile: sm?.getSessionFile?.(),
+			currentSessionId: sm?.getSessionId?.(),
+			currentSessionName: sm?.getSessionName?.(),
+		});
+		if (seq === forkRefreshSeq) {
+			forkTree = nextTree;
+			overlayTui?.requestRender();
+		}
+	};
+
 	const refreshAll = async (ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
 		if (!target) return;
@@ -413,6 +451,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 					gitSummary = g;
 				}
 			}),
+			refreshForks(target),
 		]);
 		overlayTui?.requestRender();
 	};
@@ -516,9 +555,25 @@ export default function lazypi(pi: ExtensionAPI): void {
 		const text = event.text.trim();
 		if (!text) return;
 
-		// 1. Handle /lazypi subcommands directly
+		// 1. Handle /lazypi subcommands (route fork subcommands through Pi command context for ctx.fork)
 		if (text === "/lazypi" || text.startsWith("/lazypi ")) {
-			await runLazyPiCommand(text.slice("/lazypi".length).trim(), ctx);
+			const sub = text.slice("/lazypi".length).trim();
+			const subLower = sub.toLowerCase();
+			if (
+				subLower === "fork" ||
+				subLower.startsWith("fork ") ||
+				subLower === "fork-pending" ||
+				subLower === "switch-pending"
+			) {
+				if (capturedEditor?.onSubmit) {
+					capturedEditor.onSubmit(text);
+					overlayTui?.requestRender();
+					return;
+				}
+				pi.sendUserMessage(text, { expandPromptTemplates: true });
+				return;
+			}
+			await runLazyPiCommand(sub, ctx);
 			return;
 		}
 
@@ -635,6 +690,59 @@ export default function lazypi(pi: ExtensionAPI): void {
 								persistConfig(ratios);
 								appendUiEntry(ratios);
 							},
+							onForkCheckpoint: (checkpointId, name) => {
+								const ctx = lastCtx;
+								const ckpt = checkpoints.getById(checkpointId);
+								if (!ctx || !ckpt) {
+									view?.showToast("No checkpoint available to fork");
+									return;
+								}
+								const entryId = resolveForkEntryId(ctx, ckpt);
+								if (!entryId) {
+									view?.showToast("Cannot fork before first persisted message");
+									return;
+								}
+								pendingForkRequest = { checkpointId, entryId, name };
+								if (capturedEditor?.onSubmit) {
+									capturedEditor.onSubmit("/lazypi fork-pending");
+									return;
+								}
+								pi.sendUserMessage("/lazypi fork-pending", { expandPromptTemplates: true });
+							},
+							getForkTree: () => forkTree,
+							getForkPreviewCheckpoints: (sessionPath, modifiedMs) =>
+								loadForkPreviewCheckpoints(sessionPath, modifiedMs),
+							onRefreshForks: () => {
+								void refreshForks();
+							},
+							onSwitchFork: (sessionPath) => {
+								pendingSwitchSessionPath = sessionPath;
+								if (capturedEditor?.onSubmit) {
+									capturedEditor.onSubmit("/lazypi switch-pending");
+									return;
+								}
+								pi.sendUserMessage("/lazypi switch-pending", { expandPromptTemplates: true });
+							},
+							onRenameFork: (sessionPath, newName, isCurrent) => {
+								let ok = false;
+								if (isCurrent) {
+									const sm = lastCtx?.sessionManager as unknown as {
+										appendSessionInfo?: (name: string) => string;
+									};
+									if (typeof sm?.appendSessionInfo === "function") {
+										sm.appendSessionInfo(newName);
+										ok = true;
+									}
+								} else {
+									ok = renameForkSession(sessionPath, newName);
+								}
+								if (ok) {
+									view?.showToast(`Renamed fork → "${newName}"`);
+									void refreshForks();
+								} else {
+									view?.showToast("Could not rename fork");
+								}
+							},
 							onPinCheckpoint: (id, pinned) => {
 								const payload: SessionPinEntry = { id, pinned };
 								try {
@@ -718,8 +826,134 @@ export default function lazypi(pi: ExtensionAPI): void {
 			});
 	};
 
+	const resolveForkEntryId = (ctx: ExtensionContext, ckpt: Checkpoint): string | undefined => {
+		if (ckpt.tailEntryId && ctx.sessionManager.getEntry?.(ckpt.tailEntryId)) {
+			return ckpt.tailEntryId;
+		}
+		const entries = ctx.sessionManager.getBranch() as unknown as Array<Record<string, unknown>>;
+		return (
+			resolveCheckpointForkEntryId(entries, ckpt.index) ??
+			ckpt.firstEntryId ??
+			ctx.sessionManager.getLeafId?.() ??
+			undefined
+		);
+	};
+
+	const executeForkWithCommandContext = async (
+		ctx: ExtensionContext,
+		entryId: string,
+		forkName: string,
+		checkpointId: string,
+	) => {
+		const cmdCtx = ctx as Partial<ExtensionCommandContext>;
+		if (typeof cmdCtx.fork !== "function") {
+			view?.showToast("Fork requires an interactive Pi command context");
+			return;
+		}
+		const trimmedName = forkName.trim();
+		try {
+			const res = await cmdCtx.fork(entryId, {
+				position: "at",
+				withSession: async (newCtx) => {
+					if (trimmedName) {
+						const sm = newCtx.sessionManager as unknown as {
+							appendSessionInfo?: (name: string) => string;
+						};
+						sm?.appendSessionInfo?.(trimmedName);
+					}
+					newCtx.ui?.notify?.(
+						trimmedName
+							? `Forked ${checkpointId} → "${trimmedName}"`
+							: `Forked ${checkpointId} to new session`,
+						"info",
+					);
+				},
+			});
+			if (res.cancelled) {
+				view?.showToast("Fork cancelled");
+			}
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			view?.showToast(`Fork failed: ${msg}`);
+			ctx.ui?.notify?.(`Fork failed: ${msg}`, "error");
+		}
+	};
+
 	const runLazyPiCommand = async (rawArgs: string, ctx: ExtensionContext) => {
-		const arg = rawArgs.trim().toLowerCase();
+		const trimmedRaw = rawArgs.trim();
+		const arg = trimmedRaw.toLowerCase();
+		if (arg === "switch-pending") {
+			const targetPath = pendingSwitchSessionPath;
+			pendingSwitchSessionPath = undefined;
+			if (!targetPath) {
+				view?.showToast("No pending fork switch");
+				return;
+			}
+			const cmdCtx = ctx as Partial<ExtensionCommandContext>;
+			if (typeof cmdCtx.switchSession !== "function") {
+				view?.showToast("Switching forks requires an interactive Pi command context");
+				return;
+			}
+			try {
+				const res = await cmdCtx.switchSession(targetPath, {
+					withSession: async (newCtx) => {
+						const name = newCtx.sessionManager?.getSessionName?.();
+						newCtx.ui?.notify?.(
+							name ? `Switched to fork "${name}"` : "Switched fork",
+							"info",
+						);
+					},
+				});
+				if (res.cancelled) view?.showToast("Fork switch cancelled");
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				view?.showToast(`Switch failed: ${msg}`);
+				ctx.ui?.notify?.(`Switch failed: ${msg}`, "error");
+			}
+			return;
+		}
+		if (arg === "forks") {
+			setZenMode(false, ctx);
+			if (!overlayMounted) mountOverlay(ctx);
+			view?.focusPane("checkpoints");
+			view?.selectCheckpointFilter("forks");
+			await refreshForks(ctx);
+			return;
+		}
+		if (arg === "fork-pending") {
+			const req = pendingForkRequest;
+			pendingForkRequest = undefined;
+			if (!req) {
+				view?.showToast("No pending fork request");
+				return;
+			}
+			await executeForkWithCommandContext(ctx, req.entryId, req.name, req.checkpointId);
+			return;
+		}
+		if (arg === "fork" || arg.startsWith("fork ")) {
+			const rest = trimmedRaw.slice("fork".length).trim();
+			const ckptMatch = rest.match(/^(c\d{2,})(?:\s+(.*))?$/i);
+			const targetCkpt = ckptMatch
+				? checkpoints.getById(ckptMatch[1]!.toLowerCase())
+				: (checkpoints.getById(view?.getSelectedCheckpointId()) ?? checkpoints.getLatest());
+			if (!targetCkpt) {
+				view?.showToast("No checkpoint available to fork");
+				return;
+			}
+			const explicitName = ckptMatch ? (ckptMatch[2] ?? "").trim() : rest;
+			if (!explicitName && overlayMounted && view) {
+				setLazyPiEnabled(true, ctx);
+				view.openForkModal(targetCkpt.id);
+				return;
+			}
+			const entryId = resolveForkEntryId(ctx, targetCkpt);
+			if (!entryId) {
+				view?.showToast("Cannot fork before first persisted message");
+				return;
+			}
+			await executeForkWithCommandContext(ctx, entryId, explicitName || `Fork of ${targetCkpt.title}`, targetCkpt.id);
+			return;
+		}
 		if (arg === "off" || arg === "disable" || arg === "hide" || arg === "pi") {
 			setLazyPiEnabled(false, ctx);
 			return;
@@ -840,7 +1074,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	// ── Register /lazypi Command & Ctrl+\ Zen Shortcut ────────────────────────
 
 	pi.registerCommand("lazypi", {
-		description: "Open LazyPi TUI or run subcommand (on | off | zen | raw | skills | plugins | mcp | checkpoints | reload)",
+		description: "Open LazyPi TUI or run subcommand (on | off | zen | raw | fork | forks | skills | plugins | mcp | checkpoints | reload)",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			await runLazyPiCommand(args, ctx);

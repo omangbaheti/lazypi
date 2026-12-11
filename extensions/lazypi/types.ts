@@ -1,6 +1,6 @@
 export type PaneId = "session" | "checkpoints" | "extensions" | "output";
 export type InputFocus = PaneId | "prompt";
-export type CheckpointFilter = "all" | "code" | "pinned";
+export type CheckpointFilter = "all" | "code" | "pinned" | "forks";
 export type ExtensionsTab = "skills" | "plugins" | "mcp";
 export type McpExposureMode = "codemode" | "deferred" | "direct" | "hidden";
 export type SkillInvocationState = "enabled" | "model-disabled" | "disabled";
@@ -46,6 +46,8 @@ export interface Checkpoint {
 	title: string;
 	summary?: string;
 	explicitTitle: boolean; // true if set by the model's checkpoint tool
+	firstEntryId?: string;
+	tailEntryId?: string;
 	pinned: boolean;
 	streaming: boolean;
 	livePhase?: "thinking" | "text" | "tool" | "waiting_user";
@@ -117,6 +119,22 @@ export interface ManagedMcpServer {
 	connected: boolean;
 	tools: ManagedMcpTool[];
 	estimatedTokens: number;
+}
+
+export interface ForkTreeNode {
+	path: string;
+	id: string;
+	name: string;
+	explicitName?: string;
+	parentSessionPath?: string;
+	createdMs: number;
+	modifiedMs: number;
+	messageCount: number;
+	firstMessage: string;
+	depth: number;
+	prefix: string;
+	isCurrent: boolean;
+	isSynthetic?: boolean;
 }
 
 export interface GitSummary {
@@ -195,6 +213,7 @@ export interface HitRegion {
 		| { type: "toggle_ext_collapse" }
 		| { type: "select_ckpt_filter"; filter: CheckpointFilter }
 		| { type: "select_ckpt"; id: string }
+		| { type: "select_fork"; index: number; activate: boolean }
 		| { type: "select_ext_tab"; tab: ExtensionsTab }
 		| { type: "select_ext_row"; index: number; toggle: boolean }
 		| { type: "toggle_skill_scope" }

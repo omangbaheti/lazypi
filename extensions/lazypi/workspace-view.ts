@@ -13,6 +13,7 @@ import {
 import {
 	PALETTE,
 	fillRow,
+	formatRelativeAge,
 	joinColumns,
 	padRight,
 	paint,
@@ -47,6 +48,7 @@ import { TranscriptMarkdownRenderer } from "./markdown.ts";
 import {
 	type ActiveSubmenuBounds,
 	compositeAutocompletePopup,
+	compositeForkModal,
 	compositeHelpModal,
 	compositePiSubmenuModal,
 	compositeQuickJumpModal,
@@ -81,6 +83,7 @@ import type {
 	DiffScope,
 	ExtensionsTab,
 	FileDiffRecord,
+	ForkTreeNode,
 	GitSummary,
 	HitRegion,
 	InputFocus,
@@ -99,6 +102,12 @@ export interface WorkspaceCallbacks {
 	onOutputTabChange?(tab: OutputTab): void;
 	onLayoutResize?(ratios: { sidebarWidthRatio: number; diffFilesWidthRatio: number }): void;
 	onPinCheckpoint(id: string, pinned: boolean): void;
+	onForkCheckpoint?(checkpointId: string, name: string): void;
+	getForkTree?(): readonly ForkTreeNode[];
+	getForkPreviewCheckpoints?(sessionPath: string, modifiedMs: number): readonly Checkpoint[];
+	onSwitchFork?(sessionPath: string): void;
+	onRenameFork?(sessionPath: string, newName: string, isCurrent: boolean): void;
+	onRefreshForks?(): void;
 	onRefreshAll(): Promise<void> | void;
 	onReloadSession(): void;
 	onAbortStreaming(): void;
@@ -133,6 +142,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private readonly callbacks: WorkspaceCallbacks;
 	private readonly markdown: TranscriptMarkdownRenderer;
 	private readonly transcriptCache = new TranscriptSectionCache();
+	private readonly forkPreviewCache = new TranscriptSectionCache();
+	private lastForkPreviewKey = "";
 	readonly prompt: PromptInput;
 
 	private activeFocus: InputFocus = "checkpoints";
@@ -174,10 +185,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private sidebarWidthRatio: number;
 	private diffFilesWidthRatio: number;
 	private ckptScroll = 0;
+	private forkCursor = 0;
+	private forkScroll = 0;
 
 	private quickJumpOpen = false;
 	private quickJumpQuery = "";
 	private quickJumpIdx = 0;
+	private forkModalOpen = false;
+	private forkModalMode: "create" | "rename" = "create";
+	private forkModalCheckpointId: string | undefined;
+	private forkRenameTargetPath: string | undefined;
+	private forkRenameLabel: string | undefined;
+	private forkRenameIsCurrent = false;
+	private forkNameInput = "";
 	private helpOpen = false;
 	private wasSubmenuOpen = false;
 	private dockedOverlayHeight = 0;
@@ -365,6 +385,69 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return this.outputTab;
 	}
 
+	isForkModalOpen(): boolean {
+		return this.forkModalOpen;
+	}
+
+	getCheckpointFilter(): CheckpointFilter {
+		return this.ckptFilter;
+	}
+
+	getForkCursor(): number {
+		return this.forkCursor;
+	}
+
+	selectCheckpointFilter(filter: CheckpointFilter): void {
+		this.ckptFilter = filter;
+		if (filter === "forks") {
+			this.callbacks.onRefreshForks?.();
+			const forks = this.callbacks.getForkTree?.() ?? [];
+			const curIdx = forks.findIndex((f) => f.isCurrent);
+			if (curIdx >= 0) this.forkCursor = curIdx;
+			else this.forkCursor = Math.max(0, Math.min(this.forkCursor, Math.max(0, forks.length - 1)));
+		} else {
+			const nextFiltered = this.checkpoints.getFiltered(filter);
+			if (nextFiltered[0]) this.selectCheckpointById(nextFiltered[0].id);
+		}
+		this.tui.requestRender();
+	}
+
+	openForkModal(checkpointId?: string): void {
+		const target = checkpointId
+			? this.checkpoints.getById(checkpointId)
+			: this.syncSelectedCheckpoint();
+		if (!target) {
+			this.showToast("No checkpoint selected to fork");
+			return;
+		}
+		this.forkModalMode = "create";
+		this.forkModalCheckpointId = target.id;
+		this.forkRenameTargetPath = undefined;
+		this.forkRenameLabel = undefined;
+		this.forkNameInput = "";
+		this.forkModalOpen = true;
+		this.quickJumpOpen = false;
+		this.helpOpen = false;
+		this.tui.requestRender();
+	}
+
+	openRenameForkModal(node: ForkTreeNode): void {
+		if (node.isSynthetic || !node.path) {
+			this.showToast("Save at least one message before renaming");
+			return;
+		}
+		this.forkModalMode = "rename";
+		this.forkModalCheckpointId = undefined;
+		this.forkRenameTargetPath = node.path;
+		this.forkRenameLabel = node.name;
+		this.forkRenameIsCurrent = node.isCurrent;
+		this.forkNameInput = node.explicitName ?? "";
+		this.forkModalOpen = true;
+		this.quickJumpOpen = false;
+		this.helpOpen = false;
+		this.tui.requestRender();
+	}
+
 	getTranscriptCursor(): number {
 		return this.transcriptCursor;
 	}
@@ -543,7 +626,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 	}
 
+	private getActiveForkPreview():
+		| { node: ForkTreeNode; checkpoints: readonly Checkpoint[] }
+		| undefined {
+		if (this.ckptFilter !== "forks") return undefined;
+		const forks = this.callbacks.getForkTree?.() ?? [];
+		const node = forks[this.forkCursor];
+		if (!node || node.isCurrent) return undefined;
+		const key = `${node.path}:${node.modifiedMs}`;
+		if (this.lastForkPreviewKey !== key) {
+			this.lastForkPreviewKey = key;
+			this.forkPreviewCache.clear();
+		}
+		const checkpoints =
+			node.isSynthetic || !node.path
+				? []
+				: (this.callbacks.getForkPreviewCheckpoints?.(node.path, node.modifiedMs) ?? []);
+		return { node, checkpoints };
+	}
+
 	private syncCheckpointFromTranscriptScroll(): void {
+		if (this.ckptFilter === "forks" && this.getActiveForkPreview()) return;
 		if (!this.isTranscriptView() || this.transcriptAnchors.length === 0) return;
 		const maxIdx = Math.max(0, this.lastOutputTotalLines - 1);
 		if (
@@ -818,6 +921,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 
+		if (this.forkModalOpen) {
+			this.handleForkModalInput(data, ch);
+			return;
+		}
+
 		if (this.quickJumpOpen) {
 			this.handleQuickJumpInput(data, ch);
 			return;
@@ -1034,9 +1142,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private cycleActivePaneTab(delta: -1 | 1): void {
 		const pane = this.zenMode ? "output" : this.activeFocus;
 		if (pane === "checkpoints") {
-			this.ckptFilter = cycleItem(CHECKPOINT_FILTERS, this.ckptFilter, delta);
-			const nextFiltered = this.checkpoints.getFiltered(this.ckptFilter);
-			if (nextFiltered[0]) this.selectCheckpointById(nextFiltered[0].id);
+			this.selectCheckpointFilter(cycleItem(CHECKPOINT_FILTERS, this.ckptFilter, delta));
 			return;
 		}
 		if (pane === "extensions") {
@@ -1050,7 +1156,76 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 	}
 
+	private moveForkCursor(delta: number): void {
+		const forks = this.callbacks.getForkTree?.() ?? [];
+		if (forks.length === 0) return;
+		this.forkCursor = Math.max(0, Math.min(forks.length - 1, this.forkCursor + delta));
+		this.outputScroll = 0;
+		this.transcriptCursor = 0;
+	}
+
 	private handleCheckpointsKey(data: string, ch: string | undefined): void {
+		if (ch === "h" || ch === "l" || matchesKey(data, "left") || matchesKey(data, "right")) {
+			const delta = ch === "h" || matchesKey(data, "left") ? -1 : 1;
+			this.selectCheckpointFilter(cycleItem(CHECKPOINT_FILTERS, this.ckptFilter, delta));
+			return;
+		}
+		if (ch === "n") {
+			const cur = this.syncSelectedCheckpoint();
+			if (!cur) {
+				this.showToast("No checkpoint selected to fork");
+				return;
+			}
+			this.openForkModal(cur.id);
+			return;
+		}
+
+		if (this.ckptFilter === "forks") {
+			const forks = this.callbacks.getForkTree?.() ?? [];
+			if (ch === "j" || matchesKey(data, "down")) {
+				this.moveForkCursor(1);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "k" || matchesKey(data, "up")) {
+				this.moveForkCursor(-1);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "g") {
+				this.forkCursor = 0;
+				this.outputScroll = 0;
+				this.transcriptCursor = 0;
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "G") {
+				this.forkCursor = Math.max(0, forks.length - 1);
+				this.outputScroll = 0;
+				this.transcriptCursor = 0;
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "r") {
+				const node = forks[this.forkCursor];
+				if (node) this.openRenameForkModal(node);
+				return;
+			}
+			if (matchesKey(data, "enter")) {
+				const node = forks[this.forkCursor];
+				if (!node || node.isSynthetic || !node.path) {
+					this.showToast("No saved session file for this fork");
+					return;
+				}
+				if (node.isCurrent) {
+					this.showToast("Already on this session");
+					return;
+				}
+				this.callbacks.onSwitchFork?.(node.path);
+			}
+			return;
+		}
+
 		if (ch === "j" || matchesKey(data, "down")) {
 			this.jumpCheckpointDelta(1);
 			this.tui.requestRender();
@@ -1068,14 +1243,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.selectCheckpointById(target.id);
 				if (ch === "G") this.followLive = true;
 			}
-			this.tui.requestRender();
-			return;
-		}
-		if (ch === "h" || ch === "l" || matchesKey(data, "left") || matchesKey(data, "right")) {
-			const delta = ch === "h" || matchesKey(data, "left") ? -1 : 1;
-			this.ckptFilter = cycleItem(CHECKPOINT_FILTERS, this.ckptFilter, delta);
-			const nextFiltered = this.checkpoints.getFiltered(this.ckptFilter);
-			if (nextFiltered[0]) this.selectCheckpointById(nextFiltered[0].id);
 			this.tui.requestRender();
 			return;
 		}
@@ -1537,6 +1704,59 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 	}
 
+	private handleForkModalInput(data: string, ch: string | undefined): void {
+		if (matchesKey(data, "escape")) {
+			this.forkModalOpen = false;
+			this.forkNameInput = "";
+			this.forkModalCheckpointId = undefined;
+			this.forkRenameTargetPath = undefined;
+			this.forkRenameLabel = undefined;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "enter")) {
+			const rawName = this.forkNameInput.trim();
+			if (this.forkModalMode === "rename") {
+				const targetPath = this.forkRenameTargetPath;
+				const isCurrent = this.forkRenameIsCurrent;
+				const fallback = this.forkRenameLabel || "Renamed fork";
+				this.forkModalOpen = false;
+				this.forkNameInput = "";
+				this.forkRenameTargetPath = undefined;
+				this.forkRenameLabel = undefined;
+				if (targetPath && (rawName || fallback)) {
+					this.callbacks.onRenameFork?.(targetPath, rawName || fallback, isCurrent);
+				}
+				this.tui.requestRender();
+				return;
+			}
+			const ckpt = this.checkpoints.getById(this.forkModalCheckpointId) ?? this.syncSelectedCheckpoint();
+			const finalName = rawName || (ckpt ? `Fork of ${ckpt.title}` : "Forked conversation");
+			this.forkModalOpen = false;
+			this.forkNameInput = "";
+			this.forkModalCheckpointId = undefined;
+			if (ckpt) {
+				this.callbacks.onForkCheckpoint?.(ckpt.id, finalName);
+			}
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "backspace") || data === "\x7f") {
+			this.forkNameInput = this.forkNameInput.slice(0, -1);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+u")) {
+			this.forkNameInput = "";
+			this.tui.requestRender();
+			return;
+		}
+		if (ch !== undefined) {
+			this.forkNameInput += ch;
+			this.tui.requestRender();
+		}
+	}
+
 	private handleQuickJumpInput(data: string, ch: string | undefined): void {
 		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+p")) {
 			this.quickJumpOpen = false;
@@ -1633,7 +1853,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			if (this.layoutMeta.narrow) {
 				const pane = this.activeFocus === "prompt" ? this.lastWorkspacePane : this.activeFocus;
 				if (pane === "checkpoints") {
-					this.jumpCheckpointDelta(delta > 0 ? 1 : -1);
+					if (this.ckptFilter === "forks") this.moveForkCursor(delta > 0 ? 1 : -1);
+					else this.jumpCheckpointDelta(delta > 0 ? 1 : -1);
 					return { handled: true, render: true };
 				}
 				if (pane === "extensions") {
@@ -1658,7 +1879,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return { handled: true, render: true };
 			}
 			if (event.y >= this.layoutMeta.ckptStartY && event.y < this.layoutMeta.ckptEndY) {
-				this.jumpCheckpointDelta(delta > 0 ? 1 : -1);
+				if (this.ckptFilter === "forks") this.moveForkCursor(delta > 0 ? 1 : -1);
+				else this.jumpCheckpointDelta(delta > 0 ? 1 : -1);
 				return { handled: true, render: true };
 			}
 			if (
@@ -1765,16 +1987,29 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.setExtensionsCollapsed(!this.extensionsCollapsed);
 				return;
 			case "select_ckpt_filter": {
-				this.ckptFilter = action.filter;
 				this.focusPane("checkpoints");
-				const nextList = this.checkpoints.getFiltered(this.ckptFilter);
-				if (nextList[0]) this.selectCheckpointById(nextList[0].id);
+				this.selectCheckpointFilter(action.filter);
 				return;
 			}
 			case "select_ckpt":
 				this.focusPane("checkpoints");
 				this.selectCheckpointById(action.id);
 				return;
+			case "select_fork": {
+				this.focusPane("checkpoints");
+				const forks = this.callbacks.getForkTree?.() ?? [];
+				const target = forks[action.index];
+				if (!target) return;
+				if ((action.activate || this.forkCursor === action.index) && !target.isCurrent && !target.isSynthetic && target.path) {
+					this.forkCursor = action.index;
+					this.callbacks.onSwitchFork?.(target.path);
+					return;
+				}
+				this.forkCursor = action.index;
+				this.outputScroll = 0;
+				this.transcriptCursor = 0;
+				return;
+			}
 			case "select_ext_tab":
 				this.selectExtensionsTab(action.tab);
 				return;
@@ -1877,6 +2112,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.focusPane("output");
 				return;
 			case "close_modal":
+				this.forkModalOpen = false;
 				this.quickJumpOpen = false;
 				this.helpOpen = false;
 				return;
@@ -2137,7 +2373,18 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				}
-				if (this.quickJumpOpen) {
+				if (this.forkModalOpen) {
+					compositeForkModal({
+						screen,
+						totalWidth: safeWidth,
+						termHeight,
+						mode: this.forkModalMode,
+						checkpoint: this.checkpoints.getById(this.forkModalCheckpointId),
+						targetLabel: this.forkRenameLabel,
+						forkName: this.forkNameInput,
+						hitRegions: this.hitRegions,
+					});
+				} else if (this.quickJumpOpen) {
 					compositeQuickJumpModal({
 						screen,
 						totalWidth: safeWidth,
@@ -2393,11 +2640,15 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			});
 		}
 		const ckptInnerW = width - 2;
-		const filtered = this.checkpoints.getFiltered(this.ckptFilter);
-		const activeIdx = Math.max(
-			0,
-			filtered.findIndex((c) => c.id === selectedCkpt?.id),
-		);
+		const isForksTab = this.ckptFilter === "forks";
+		const forks = isForksTab ? (this.callbacks.getForkTree?.() ?? []) : [];
+		const filtered = isForksTab ? [] : this.checkpoints.getFiltered(this.ckptFilter);
+		if (isForksTab) {
+			this.forkCursor = Math.max(0, Math.min(this.forkCursor, Math.max(0, forks.length - 1)));
+		}
+		const activeIdx = isForksTab
+			? this.forkCursor
+			: Math.max(0, filtered.findIndex((c) => c.id === selectedCkpt?.id));
 
 		const isFocused = this.activeFocus === "checkpoints";
 		const mkTab = (label: string, active: boolean) =>
@@ -2408,48 +2659,90 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const tAll = width >= 34 ? "Checkpoints" : "All";
 		const tCode = "Code";
 		const tPin = "Pin";
-		const sepRaw = " - ";
+		const tForks = "Forks";
+		const sepRaw = width >= 44 ? " - " : "·";
 		const sep = paint(sepRaw, PALETTE.border);
-		const titleRich = `${paint(prefix, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${mkTab(tAll, this.ckptFilter === "all")}${sep}${mkTab(tCode, this.ckptFilter === "code")}${sep}${mkTab(tPin, this.ckptFilter === "pinned")}`;
+		const titleRich =
+			`${paint(prefix, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ` +
+			`${mkTab(tAll, this.ckptFilter === "all")}${sep}` +
+			`${mkTab(tCode, this.ckptFilter === "code")}${sep}` +
+			`${mkTab(tPin, this.ckptFilter === "pinned")}${sep}` +
+			`${mkTab(tForks, this.ckptFilter === "forks")}`;
 
 		let tx = 3 + prefix.length + 1;
-		this.hitRegions.push({
-			x: tx,
-			y: startY,
-			width: tAll.length,
-			height: 1,
-			action: { type: "select_ckpt_filter", filter: "all" },
-		});
-		tx += tAll.length + sepRaw.length;
-		this.hitRegions.push({
-			x: tx,
-			y: startY,
-			width: tCode.length,
-			height: 1,
-			action: { type: "select_ckpt_filter", filter: "code" },
-		});
-		tx += tCode.length + sepRaw.length;
-		this.hitRegions.push({
-			x: tx,
-			y: startY,
-			width: tPin.length,
-			height: 1,
-			action: { type: "select_ckpt_filter", filter: "pinned" },
-		});
+		const filterPairs: Array<[string, CheckpointFilter]> = [
+			[tAll, "all"],
+			[tCode, "code"],
+			[tPin, "pinned"],
+			[tForks, "forks"],
+		];
+		for (const [lbl, flt] of filterPairs) {
+			this.hitRegions.push({
+				x: tx,
+				y: startY,
+				width: lbl.length,
+				height: 1,
+				action: { type: "select_ckpt_filter", filter: flt },
+			});
+			tx += lbl.length + sepRaw.length;
+		}
 
 		const ckptBody: string[] = [];
 		const visibleItems = Math.max(1, height - 2);
+		const listLen = isForksTab ? forks.length : filtered.length;
 
-		if (activeIdx < this.ckptScroll) this.ckptScroll = activeIdx;
-		if (activeIdx >= this.ckptScroll + visibleItems) {
-			this.ckptScroll = activeIdx - visibleItems + 1;
+		if (isForksTab) {
+			if (activeIdx < this.forkScroll) this.forkScroll = activeIdx;
+			if (activeIdx >= this.forkScroll + visibleItems) {
+				this.forkScroll = activeIdx - visibleItems + 1;
+			}
+			this.forkScroll = Math.max(0, Math.min(this.forkScroll, Math.max(0, listLen - visibleItems)));
+		} else {
+			if (activeIdx < this.ckptScroll) this.ckptScroll = activeIdx;
+			if (activeIdx >= this.ckptScroll + visibleItems) {
+				this.ckptScroll = activeIdx - visibleItems + 1;
+			}
+			this.ckptScroll = Math.max(0, Math.min(this.ckptScroll, Math.max(0, listLen - visibleItems)));
 		}
-		this.ckptScroll = Math.max(
-			0,
-			Math.min(this.ckptScroll, Math.max(0, filtered.length - visibleItems)),
-		);
 
-		if (filtered.length === 0) {
+		if (isForksTab) {
+			if (forks.length === 0) {
+				ckptBody.push(paint(" No forks yet · press n on a checkpoint", PALETTE.inkMuted));
+			} else {
+				for (let i = 0; i < visibleItems; i++) {
+					const realIdx = this.forkScroll + i;
+					const node = forks[realIdx];
+					if (!node) break;
+					const isSel = realIdx === this.forkCursor;
+					const activeDot = node.isCurrent ? "●" : " ";
+					const age = formatRelativeAge(node.modifiedMs);
+					const metaRight = ckptInnerW >= 28 ? `${node.messageCount}m · ${age}` : "";
+					if (isSel && isFocused) {
+						const left = ` ${activeDot} ${node.prefix}${node.name}`;
+						const row = metaRight ? fillRow(left, `${metaRight} `, ckptInnerW) : padRight(truncateToWidth(left, ckptInnerW, "…"), ckptInnerW);
+						ckptBody.push(`${PALETTE.inverse}${PALETTE.bold}${row}${PALETTE.reset}`);
+					} else if (isSel) {
+						const dotColored = node.isCurrent ? paint("●", PALETTE.success, PALETTE.bold) : " ";
+						const left = `${paint("▌", PALETTE.accent)}${dotColored} ${paint(node.prefix, PALETTE.border)}${paint(node.name, PALETTE.accent, PALETTE.bold)}`;
+						ckptBody.push(metaRight ? fillRow(left, paint(`${metaRight} `, PALETTE.inkMuted), ckptInnerW) : padRight(truncateToWidth(left, ckptInnerW, "…"), ckptInnerW));
+					} else {
+						const dotColored = node.isCurrent ? paint("●", PALETTE.success, PALETTE.bold) : " ";
+						const left = ` ${dotColored} ${paint(node.prefix, PALETTE.border)}${paint(node.name, node.isCurrent ? PALETTE.ink : PALETTE.inkMuted)}`;
+						ckptBody.push(metaRight ? fillRow(left, paint(`${metaRight} `, PALETTE.inkMuted), ckptInnerW) : padRight(truncateToWidth(left, ckptInnerW, "…"), ckptInnerW));
+					}
+					this.hitRegions.push({
+						x: 1,
+						y: startY + 1 + i,
+						width: ckptInnerW,
+						height: 1,
+						action: { type: "select_fork", index: realIdx, activate: false },
+					});
+				}
+				if (forks.length === 1 && ckptBody.length < visibleItems) {
+					ckptBody.push(paint(" Press n on a checkpoint to fork", PALETTE.inkMuted));
+				}
+			}
+		} else if (filtered.length === 0) {
 			ckptBody.push(paint(" No checkpoints yet", PALETTE.inkMuted));
 		} else {
 			for (let i = 0; i < visibleItems; i++) {
@@ -2491,7 +2784,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 		}
 
-		const counter = filtered.length > 0 ? `${activeIdx + 1} of ${filtered.length}` : undefined;
+		const counter = listLen > 0 ? `${activeIdx + 1} of ${listLen}` : undefined;
 		return renderBoxPane({
 			title: "[2] Checkpoints",
 			titleRich,
@@ -2673,18 +2966,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
 				: paint(label, PALETTE.inkMuted);
 
+		const forkPreview = this.getActiveForkPreview();
+		const effectiveCkpt = forkPreview ? forkPreview.checkpoints.at(-1) : selectedCkpt;
 		const isDiffTab = this.outputTab === "diff";
 		const allDiffFiles = isDiffTab
 			? getAllChangedFiles(this.checkpoints, meta.git, meta.cwd)
 			: undefined;
 		const ckptDiffFiles = isDiffTab
-			? getCheckpointDiffFiles(selectedCkpt, meta.cwd)
+			? getCheckpointDiffFiles(effectiveCkpt, meta.cwd)
 			: undefined;
 		const diffCount = isDiffTab
 			? (this.diffScope === "checkpoint" ? ckptDiffFiles!.length : allDiffFiles!.length)
-			: getActiveDiffCount(this.diffScope, this.checkpoints, selectedCkpt, meta.git, meta.cwd);
+			: getActiveDiffCount(this.diffScope, this.checkpoints, effectiveCkpt, meta.git, meta.cwd);
 
-		const toolCount = selectedCkpt?.tools.length ?? 0;
+		const toolCount = effectiveCkpt?.tools.length ?? 0;
 		const compactTabs = innerW < 56;
 		const tTrans = compactTabs ? "Chat" : "Transcript";
 		const tDiff = diffCount > 0 ? `Diff(${diffCount})` : "Diff";
@@ -2729,13 +3024,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			width: innerW,
 			height: viewportHeight,
 			meta,
-			selectedCkpt,
+			selectedCkpt: effectiveCkpt,
+			forkPreview,
 			precomputedDiffs: isDiffTab ? { allFiles: allDiffFiles!, ckptFiles: ckptDiffFiles! } : undefined,
 		});
 
 		const diffBottomTag =
 			isDiffTab && diffCount > 0 ? `${this.diffFileIdx + 1}/${diffCount} files` : undefined;
-		const ckptLabel = this.selectedCheckpointId ?? selectedCkpt?.id ?? "";
+		const ckptLabel = forkPreview
+			? `⑂ ${forkPreview.node.name}`
+			: (this.selectedCheckpointId ?? selectedCkpt?.id ?? "");
 		const cursorBottomTag =
 			this.isTranscriptView() && this.lastOutputTotalLines > 0
 				? `L${this.transcriptCursor + 1}/${this.lastOutputTotalLines}`
@@ -2772,12 +3070,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		height: number;
 		meta: SessionMeta;
 		selectedCkpt: Checkpoint | undefined;
+		forkPreview?: { node: ForkTreeNode; checkpoints: readonly Checkpoint[] };
 		precomputedDiffs?: {
 			allFiles: readonly FileDiffRecord[];
 			ckptFiles: readonly FileDiffRecord[];
 		};
 	}): string[] {
-		const { startX, startY, width, height, meta, selectedCkpt, precomputedDiffs } = options;
+		const { startX, startY, width, height, meta, selectedCkpt, forkPreview, precomputedDiffs } = options;
 
 		if (this.outputTab === "diff") {
 			this.transcriptAnchors = [];
@@ -2819,9 +3118,26 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.lastOutputViewportHeight = height;
 
 		const rawContentLines: TranscriptLine[] = [];
-		const allCheckpoints = this.checkpoints.getAll();
+		const allCheckpoints = forkPreview ? forkPreview.checkpoints : this.checkpoints.getAll();
+		const activeCache = forkPreview ? this.forkPreviewCache : this.transcriptCache;
+		const activeSelId = forkPreview ? selectedCkpt?.id : this.selectedCheckpointId;
 
-		if (allCheckpoints.length === 0) {
+		if (forkPreview) {
+			rawContentLines.push({
+				line: `  ${paint("⑂ FORK PREVIEW", PALETTE.accent, PALETTE.bold)}  ${paint(forkPreview.node.name, PALETTE.ink, PALETTE.bold)} ${paint(`(${forkPreview.node.messageCount}m · Enter switch · r rename)`, PALETTE.inkMuted)}`,
+			});
+			rawContentLines.push({
+				line: `  ${paint("─".repeat(Math.max(4, width - 4)), PALETTE.border)}`,
+			});
+		}
+
+		if (allCheckpoints.length === 0 && forkPreview) {
+			this.transcriptAnchors = [];
+			rawContentLines.push(
+				{ line: "" },
+				{ line: paint("  No messages recorded in this fork yet.", PALETTE.inkMuted) },
+			);
+		} else if (allCheckpoints.length === 0) {
 			this.transcriptAnchors = [];
 			rawContentLines.push(
 				{ line: "" },
@@ -2848,17 +3164,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				},
 			);
 		} else if (this.outputTab === "transcript") {
-			this.transcriptAnchors = this.transcriptCache.buildFullTranscriptLines(
+			this.transcriptAnchors = activeCache.buildFullTranscriptLines(
 				allCheckpoints,
-				this.selectedCheckpointId,
+				activeSelId,
 				width,
 				this.markdown,
 				rawContentLines,
 			);
 		} else if (this.outputTab === "raw") {
-			this.transcriptAnchors = this.transcriptCache.buildRawTranscriptLines(
+			this.transcriptAnchors = activeCache.buildRawTranscriptLines(
 				allCheckpoints,
-				this.selectedCheckpointId,
+				activeSelId,
 				width,
 				this.markdown,
 				rawContentLines,
@@ -3042,6 +3358,30 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 									k("b", "collapse"),
 									k("z", "zen"),
 								];
+		} else if (this.activeFocus === "checkpoints") {
+			items =
+				this.ckptFilter === "forks"
+					? width < 76
+						? [k("j/k", "preview"), k("Enter", "switch", true), k("r", "rename"), k("[/]", "tab")]
+						: [
+								k("j/k", "preview"),
+								k("Enter", "switch", true),
+								k("r", "rename"),
+								k("n", "new fork"),
+								k("[/]", "tab"),
+								k("z", "zen"),
+							]
+					: width < 76
+						? [k("j/k", "move"), k("n", "fork", true), k("m", "pin"), k("[/]", "filter")]
+						: [
+								k("i", "prompt", true),
+								k("j/k", "select"),
+								k("n", "fork", true),
+								k("m", "pin"),
+								k("[/]", "filter"),
+								k("Enter", "view"),
+								k("z", "zen"),
+							];
 		} else if (this.activeFocus === "output" && this.outputTab === "diff") {
 			items =
 				this.diffSubFocus === "diff"
