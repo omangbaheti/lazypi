@@ -1,0 +1,29 @@
+{
+  "name": "lazypi",
+  "version": "0.1.0",
+  "description": "Lazygit-inspired TUI frontend plugin for Pi with pseudo-commit checkpoints, collapsible skills & plugins manager, Zen mode, fuzzy slash commands, and vim + mouse navigation.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "tui",
+    "lazygit"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/lazypi/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --import ./tests/register-pi-host.mjs --test tests/*.test.ts",
+    "typecheck": "npx --no-install tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}
