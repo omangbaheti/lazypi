@@ -1,0 +1,178 @@
+export type PaneId = "session" | "checkpoints" | "extensions" | "output";
+export type InputFocus = PaneId | "prompt";
+export type CheckpointFilter = "all" | "code" | "pinned";
+export type ExtensionsTab = "skills" | "plugins";
+export type SkillInvocationState = "enabled" | "model-disabled" | "disabled";
+export type SkillConfigScope = "project" | "global";
+export type SkillStateSource = "project" | "global" | "default";
+export type SkillSortMode = "alpha" | "group";
+export type OutputTab = "transcript" | "diff" | "tools" | "thinking";
+export type DiffFileStatus = "M" | "A" | "D" | "R" | "?";
+export type DiffScope = "all" | "checkpoint";
+
+export interface DiffHunkLine {
+	kind: "ctx" | "add" | "del" | "hunk";
+	lineNo?: number;
+	text: string;
+}
+
+export interface FileDiffRecord {
+	path: string;
+	status?: DiffFileStatus;
+	source?: "git" | "checkpoint";
+	checkpointId?: string;
+	added: number;
+	removed: number;
+	lines: DiffHunkLine[];
+}
+
+export interface ToolCallRecord {
+	id: string;
+	name: string;
+	target: string;
+	status: "running" | "ok" | "error";
+	summary: string;
+	output: string;
+	startedAt: number;
+	durationMs?: number;
+	expanded: boolean;
+}
+
+export interface Checkpoint {
+	id: string; // e.g. "c01", "c02"
+	index: number;
+	title: string;
+	summary?: string;
+	explicitTitle: boolean; // true if set by the model's checkpoint tool
+	pinned: boolean;
+	streaming: boolean;
+	createdAt: number;
+	userPrompt: string;
+	assistantText: string;
+	thinkingText: string;
+	tools: ToolCallRecord[];
+	diffs: FileDiffRecord[];
+	tokensUsed?: number;
+	costUsd?: number;
+}
+
+export interface ManagedSkill {
+	name: string;
+	description: string;
+	scope: "global" | "project" | "package" | "runtime";
+	source: string;
+	filePath: string;
+	group: string;
+	groupColor: string;
+	state: SkillInvocationState;
+	stateSource: SkillStateSource;
+	sourceDefaultDisabled: boolean;
+	globalState?: SkillInvocationState;
+	projectState?: SkillInvocationState;
+	enabled: boolean;
+	canPersistToSettings: boolean;
+}
+
+export interface ManagedPlugin {
+	id: string; // canonical source string or extension id
+	name: string;
+	type: "npm" | "git" | "local" | "builtin";
+	version: string;
+	scope: "user" | "project" | "runtime";
+	description: string;
+	tools: string[];
+	estimatedTokens: number;
+	enabled: boolean;
+	isSelf: boolean; // true for lazypi itself (protected from self-disable)
+	requiresReloadForUi: boolean;
+}
+
+export interface GitSummary {
+	branch: string;
+	dirty: boolean;
+	added: number;
+	removed: number;
+	modifiedFiles: number;
+	diffs?: FileDiffRecord[];
+}
+
+export interface PersistedLazyPiConfig {
+	version: 1;
+	autoOpen: boolean;
+	zenMode: boolean;
+	extensionsCollapsed: boolean;
+	extensionsTab: ExtensionsTab;
+	skillScope?: SkillConfigScope;
+	skillSort?: SkillSortMode;
+	skillGroups?: Record<string, string>;
+	sidebarWidthRatio?: number;
+	diffFilesWidthRatio?: number;
+	disabledSkills: string[];
+	disabledPlugins: string[];
+}
+
+export interface SessionCheckpointEntry {
+	id: string;
+	title: string;
+	summary?: string;
+	pinned?: boolean;
+	createdAt: number;
+}
+
+export interface SessionPinEntry {
+	id: string;
+	pinned: boolean;
+}
+
+export interface SessionUiStateEntry {
+	zenMode?: boolean;
+	extensionsCollapsed?: boolean;
+	extensionsTab?: ExtensionsTab;
+	selectedCheckpointId?: string;
+	outputTab?: OutputTab;
+	sidebarWidthRatio?: number;
+	diffFilesWidthRatio?: number;
+}
+
+export interface FuzzyCommandSuggestion {
+	/** Exact string to insert/run when accepted (e.g. "/model gemini-4-neon") */
+	value: string;
+	/** Primary display label */
+	label: string;
+	/** Short right-hand metadata (provider, kind, description) */
+	description: string;
+	/** Category badge */
+	kind: "command" | "model" | "thinking" | "skill" | "prompt" | "checkpoint";
+	/** Lower = better */
+	score: number;
+}
+
+export interface HitRegion {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	action:
+		| { type: "focus_pane"; pane: PaneId }
+		| { type: "focus_prompt" }
+		| { type: "toggle_zen" }
+		| { type: "toggle_ext_collapse" }
+		| { type: "select_ckpt_filter"; filter: CheckpointFilter }
+		| { type: "select_ckpt"; id: string }
+		| { type: "select_ext_tab"; tab: ExtensionsTab }
+		| { type: "select_ext_row"; index: number; toggle: boolean }
+		| { type: "toggle_skill_scope" }
+		| { type: "toggle_skill_sort" }
+		| { type: "select_output_tab"; tab: OutputTab }
+		| { type: "select_diff_scope"; scope: DiffScope }
+		| { type: "select_diff_file"; index: number }
+		| { type: "focus_diff_subpane"; subpane: "files" | "diff" }
+		| { type: "toggle_tool"; checkpointId: string; toolIndex: number }
+		| { type: "jump_delta"; delta: -1 | 1 }
+		| { type: "snap_live" }
+		| { type: "accept_autocomplete"; index: number }
+		| { type: "accept_quickjump"; id: string }
+		| { type: "close_modal" }
+		| { type: "open_help" }
+		| { type: "open_quickjump" };
+}

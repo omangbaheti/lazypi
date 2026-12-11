@@ -1,0 +1,89 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { PersistedLazyPiConfig } from "./types.ts";
+
+export const DEFAULT_LAZYPI_CONFIG: PersistedLazyPiConfig = {
+	version: 1,
+	autoOpen: true,
+	zenMode: false,
+	extensionsCollapsed: false,
+	extensionsTab: "skills",
+	disabledSkills: [],
+	disabledPlugins: [],
+};
+
+export function resolveAgentDir(): string {
+	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+}
+
+export function resolveConfigPath(agentDir = resolveAgentDir()): string {
+	return join(agentDir, "lazypi.json");
+}
+
+export function loadLazyPiConfig(configPath = resolveConfigPath()): PersistedLazyPiConfig {
+	if (!existsSync(configPath)) {
+		return structuredClone(DEFAULT_LAZYPI_CONFIG);
+	}
+	try {
+		const raw = JSON.parse(readFileSync(configPath, "utf8")) as Partial<PersistedLazyPiConfig>;
+		return {
+			version: 1,
+			autoOpen: typeof raw.autoOpen === "boolean" ? raw.autoOpen : DEFAULT_LAZYPI_CONFIG.autoOpen,
+			zenMode: typeof raw.zenMode === "boolean" ? raw.zenMode : DEFAULT_LAZYPI_CONFIG.zenMode,
+			extensionsCollapsed:
+				typeof raw.extensionsCollapsed === "boolean"
+					? raw.extensionsCollapsed
+					: DEFAULT_LAZYPI_CONFIG.extensionsCollapsed,
+			extensionsTab:
+				raw.extensionsTab === "plugins" || raw.extensionsTab === "skills"
+					? raw.extensionsTab
+					: DEFAULT_LAZYPI_CONFIG.extensionsTab,
+			skillScope:
+				raw.skillScope === "global" || raw.skillScope === "project"
+					? raw.skillScope
+					: "project",
+			skillSort:
+				raw.skillSort === "alpha" || raw.skillSort === "group"
+					? raw.skillSort
+					: "group",
+			skillGroups:
+				raw.skillGroups && typeof raw.skillGroups === "object" && !Array.isArray(raw.skillGroups)
+					? Object.fromEntries(
+							Object.entries(raw.skillGroups).filter(
+								(e): e is [string, string] => typeof e[1] === "string" && e[1].trim().length > 0,
+							),
+						)
+					: undefined,
+			sidebarWidthRatio:
+				typeof raw.sidebarWidthRatio === "number" && Number.isFinite(raw.sidebarWidthRatio)
+					? Math.max(0.18, Math.min(0.62, raw.sidebarWidthRatio))
+					: undefined,
+			diffFilesWidthRatio:
+				typeof raw.diffFilesWidthRatio === "number" && Number.isFinite(raw.diffFilesWidthRatio)
+					? Math.max(0.18, Math.min(0.65, raw.diffFilesWidthRatio))
+					: undefined,
+			disabledSkills: Array.isArray(raw.disabledSkills)
+				? raw.disabledSkills.filter((v): v is string => typeof v === "string")
+				: [],
+			disabledPlugins: Array.isArray(raw.disabledPlugins)
+				? raw.disabledPlugins.filter((v): v is string => typeof v === "string")
+				: [],
+		};
+	} catch {
+		return structuredClone(DEFAULT_LAZYPI_CONFIG);
+	}
+}
+
+export function saveLazyPiConfig(
+	config: PersistedLazyPiConfig,
+	configPath = resolveConfigPath(),
+): boolean {
+	try {
+		mkdirSync(dirname(configPath), { recursive: true });
+		writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+		return true;
+	} catch {
+		return false;
+	}
+}
