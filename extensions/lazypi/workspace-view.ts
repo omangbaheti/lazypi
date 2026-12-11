@@ -22,6 +22,7 @@ import {
 	renderBoxPane,
 	wrapPlain,
 } from "./ansi.ts";
+import { isAskUserQuestionTool } from "./ask-user-question.ts";
 import type { CheckpointStore } from "./checkpoints.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
 import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
@@ -65,6 +66,7 @@ export interface WorkspaceCallbacks {
 	onRequestExit?(): void;
 	getActiveSubmenu?(): { component: Component; title: string } | undefined;
 	onSubmenuClosed?(): void;
+	getBottomOverlayHeight?(): number;
 	getSessionMeta(): {
 		cwd?: string;
 		cwdLabel: string;
@@ -73,6 +75,9 @@ export interface WorkspaceCallbacks {
 		contextLabel: string;
 		costLabel: string;
 		streaming: boolean;
+		awaitingUserAnswer?: boolean;
+		askUserHeaders?: string[];
+		askUserCount?: number;
 		git: GitSummary;
 	};
 }
@@ -131,6 +136,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private quickJumpIdx = 0;
 	private helpOpen = false;
 	private wasSubmenuOpen = false;
+	private dockedOverlayHeight = 0;
 	private activeSubmenuModal:
 		| {
 				innerX: number;
@@ -1427,6 +1433,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	// ── Mouse Support (Click + Scroll Wheel) ──────────────────────────────────
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (
+			this.dockedOverlayHeight > 0 &&
+			event.y >= Math.max(0, this.layoutMeta.height - this.dockedOverlayHeight)
+		) {
+			return undefined;
+		}
 		// While a Pi submenu (/settings, /model, /resume, etc.) is rendered inside LazyPi's modal,
 		// forward mouse events directly to the submenu and prevent clicks from leaking underneath.
 		if (this.activeSubmenuModal) {
@@ -1663,12 +1675,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const counts = this.extensions.getCounts();
 
 		const narrow = safeWidth < 76;
-		const showStatusStrip = termHeight >= 18;
-		const promptHeight = 3; // clean unbroken ╭─╮ │ ❯ │ ╰─╯
+		const rawDockHeight = Math.max(
+			0,
+			Math.floor(this.callbacks.getBottomOverlayHeight?.() ?? 0),
+		);
+		const dockedAboveOverlay = rawDockHeight > 0 && termHeight - rawDockHeight >= 7;
+		this.dockedOverlayHeight = dockedAboveOverlay ? rawDockHeight : 0;
+
+		const showStatusStrip = dockedAboveOverlay || termHeight >= 18;
+		const promptHeight = dockedAboveOverlay ? 0 : 3; // clean unbroken ╭─╮ │ ❯ │ ╰─╯
 		const statusHeight = showStatusStrip ? 1 : 0;
-		const footerHeight = 1;
+		const footerHeight = dockedAboveOverlay ? 0 : 1;
 		// No redundant top header bar — [1] Status and [4] Output start flush at row 0 like lazygit!
-		const mainHeight = Math.max(5, termHeight - promptHeight - statusHeight - footerHeight);
+		const availableHeight = dockedAboveOverlay ? termHeight - rawDockHeight : termHeight;
+		const mainHeight = Math.max(5, availableHeight - promptHeight - statusHeight - footerHeight);
 
 		let workspaceLines: string[];
 		if (this.zenMode) {
@@ -1741,22 +1761,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			workspaceLines = joinColumns(leftLines, rightLines, leftWidth, rightWidth, 1);
 		}
 
-		// Clean persistent bottom prompt box (unbroken borders!)
+		// Clean persistent bottom prompt box (unbroken borders!) — yielded while a stacked
+		// bottom overlay (such as rpiv-ask-user-question) owns the bottom dock.
 		const promptStartY = mainHeight;
-		const promptLines = this.prompt.renderPromptBox({
-			width: safeWidth,
-			focused: this.activeFocus === "prompt",
-			streaming: meta.streaming,
-		});
-		this.hitRegions.push({
-			x: 0,
-			y: promptStartY,
-			width: safeWidth,
-			height: promptLines.length,
-			action: { type: "focus_prompt" },
-		});
+		const promptLines = dockedAboveOverlay
+			? []
+			: this.prompt.renderPromptBox({
+					width: safeWidth,
+					focused: this.activeFocus === "prompt",
+					streaming: meta.streaming,
+				});
+		if (!dockedAboveOverlay) {
+			this.hitRegions.push({
+				x: 0,
+				y: promptStartY,
+				width: safeWidth,
+				height: promptLines.length,
+				action: { type: "focus_prompt" },
+			});
+		}
 
-		// Clean separate status line underneath prompt box
+		// Clean separate status line underneath prompt box (or directly above a docked overlay)
 		const bottomMetaLines: string[] = [];
 		if (showStatusStrip) {
 			const statusY = promptStartY + promptLines.length;
@@ -1768,47 +1793,62 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.toastMessage && Date.now() < this.toastUntil
 					? ` · ${paint(this.toastMessage, PALETTE.accent, PALETTE.bold)}`
 					: "";
-			const liveDot = meta.streaming ? ` ${paint("● streaming", PALETTE.success, PALETTE.bold)}` : "";
-			const leftMeta =
-				safeWidth < 96
+			const askHeaders =
+				meta.askUserHeaders && meta.askUserHeaders.length > 0
+					? ` (${meta.askUserHeaders.join(" · ")})`
+					: "";
+			const liveDot = meta.awaitingUserAnswer
+				? ` ${paint(`● awaiting answer${askHeaders}`, PALETTE.accent, PALETTE.bold)}`
+				: meta.streaming
+					? ` ${paint("● streaming", PALETTE.success, PALETTE.bold)}`
+					: "";
+			const leftMeta = dockedAboveOverlay && meta.awaitingUserAnswer
+				? `${paint("? Ask User Question", PALETTE.accent, PALETTE.bold)}${askHeaders ? paint(askHeaders, PALETTE.ink) : ""}${toast}`
+				: safeWidth < 96
 					? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${pendingTag}`, PALETTE.inkMuted)}${liveDot}${toast}`
 					: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${pendingTag}`, PALETTE.inkMuted)}${liveDot}${toast}`;
 			const zenBtn = paint(this.zenMode ? "[z Sidebar]" : "[z Zen]", PALETTE.accent);
-			const rightMeta =
-				safeWidth < 88
+			const rightMeta = dockedAboveOverlay
+				? paint("scroll above · Ctrl+] collapse · Esc cancel", PALETTE.inkMuted)
+				: safeWidth < 88
 					? `${paint(`${meta.modelLabel} · ${meta.contextLabel}`, PALETTE.ink)}  ${zenBtn}`
 					: `${paint(`${meta.modelLabel} (${meta.thinkingLevel}) · ${meta.contextLabel} · ${meta.costLabel}`, PALETTE.ink)}  ${zenBtn}`;
-			const zenW = visibleWidth(zenBtn);
-			this.hitRegions.push({
-				x: Math.max(0, safeWidth - zenW - 1),
-				y: statusY,
-				width: zenW,
-				height: 1,
-				action: { type: "toggle_zen" },
-			});
+			if (!dockedAboveOverlay) {
+				const zenW = visibleWidth(zenBtn);
+				this.hitRegions.push({
+					x: Math.max(0, safeWidth - zenW - 1),
+					y: statusY,
+					width: zenW,
+					height: 1,
+					action: { type: "toggle_zen" },
+				});
+			}
 			bottomMetaLines.push(fillRow(` ${leftMeta}`, `${rightMeta} `, safeWidth));
 		}
 
 		// Concise lazygit-style single-line keybind bar
-		const footerY = promptStartY + promptLines.length + bottomMetaLines.length;
-		const { left: navLeft, right: navRight } = this.buildNavInstructions(
-			safeWidth,
-			footerY,
-			selectedCkpt?.id,
-		);
-		const footerLine = fillRow(` ${navLeft}`, `${navRight} `, safeWidth);
+		const footerLines: string[] = [];
+		if (!dockedAboveOverlay) {
+			const footerY = promptStartY + promptLines.length + bottomMetaLines.length;
+			const { left: navLeft, right: navRight } = this.buildNavInstructions(
+				safeWidth,
+				footerY,
+				selectedCkpt?.id,
+			);
+			footerLines.push(fillRow(` ${navLeft}`, `${navRight} `, safeWidth));
+		}
 
 		const screen = [
 			...workspaceLines.slice(0, mainHeight),
 			...promptLines,
 			...bottomMetaLines,
-			footerLine,
+			...footerLines,
 		];
 		while (screen.length < termHeight) {
 			screen.push(padRight("", safeWidth));
 		}
 
-		const activeSubmenu = this.callbacks.getActiveSubmenu?.();
+		const activeSubmenu = dockedAboveOverlay ? undefined : this.callbacks.getActiveSubmenu?.();
 		if (activeSubmenu) {
 			this.wasSubmenuOpen = true;
 			this.compositePiSubmenuModal(screen, safeWidth, termHeight, activeSubmenu);
@@ -1818,13 +1858,15 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.wasSubmenuOpen = false;
 				this.callbacks.onSubmenuClosed?.();
 			}
-			if (this.activeFocus === "prompt" && this.prompt.hasSuggestions()) {
-				this.compositeAutocompletePopup(screen, safeWidth, promptStartY);
-			}
-			if (this.quickJumpOpen) {
-				this.compositeQuickJumpModal(screen, safeWidth, termHeight);
-			} else if (this.helpOpen) {
-				this.compositeHelpModal(screen, safeWidth, termHeight);
+			if (!dockedAboveOverlay) {
+				if (this.activeFocus === "prompt" && this.prompt.hasSuggestions()) {
+					this.compositeAutocompletePopup(screen, safeWidth, promptStartY);
+				}
+				if (this.quickJumpOpen) {
+					this.compositeQuickJumpModal(screen, safeWidth, termHeight);
+				} else if (this.helpOpen) {
+					this.compositeHelpModal(screen, safeWidth, termHeight);
+				}
 			}
 		}
 
@@ -3070,11 +3112,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const idPaint = isCurrent
 			? paint(`${glyph}${ckpt.id}`, PALETTE.accent, PALETTE.bold)
 			: paint(`${glyph}${ckpt.id}`, PALETTE.info, PALETTE.bold);
-		out.push({
-			line: `  ${idPaint}  ${paint(ckpt.title, isCurrent ? PALETTE.accent : PALETTE.ink, PALETTE.bold)}`,
-			checkpointId: ckpt.id,
-		});
-
 		const metaParts: string[] = [];
 		if (dAdd > 0 || dDel > 0) {
 			metaParts.push(`${paint(`+${dAdd}`, PALETTE.success)} ${paint(`-${dDel}`, PALETTE.danger)}`);
@@ -3090,13 +3127,28 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			);
 		}
 		metaParts.push(paint(formatRelativeAge(ckpt.createdAt), PALETTE.inkMuted));
-		out.push({ line: `  ${metaParts.join(paint(" · ", PALETTE.border))}`, checkpointId: ckpt.id });
+		const metaLine = metaParts.join(paint(" · ", PALETTE.border));
+		const hasPrompt = ckpt.userPrompt.trim().length > 0;
+		const showHeaderTitle = ckpt.explicitTitle || !hasPrompt;
+
+		if (showHeaderTitle) {
+			out.push({
+				line: `  ${idPaint}  ${paint(ckpt.title, isCurrent ? PALETTE.accent : PALETTE.ink, PALETTE.bold)}`,
+				checkpointId: ckpt.id,
+			});
+			out.push({ line: `  ${metaLine}`, checkpointId: ckpt.id });
+		} else {
+			out.push({
+				line: `  ${idPaint}  ${metaLine}`,
+				checkpointId: ckpt.id,
+			});
+		}
 		out.push({
 			line: `  ${paint("─".repeat(Math.max(4, width - 4)), isCurrent ? PALETTE.accent : PALETTE.border)}`,
 			checkpointId: ckpt.id,
 		});
 
-		if (ckpt.userPrompt) {
+		if (hasPrompt) {
 			const wrappedPrompt = wrapPlain(ckpt.userPrompt, Math.max(10, width - 6));
 			for (let i = 0; i < Math.min(6, wrappedPrompt.length); i++) {
 				const bar = paint("  ▎", PALETTE.accent, PALETTE.bold);
@@ -3142,6 +3194,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						checkpointId: ckpt.id,
 					});
 				}
+			} else if (phase === "waiting_user") {
+				out.push({
+					line: `  ${paint("◆ Waiting for your answer…", PALETTE.accent, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
 			} else if (phase === "tool") {
 				out.push({
 					line: `  ${paint("◆ Running tool…", PALETTE.info, PALETTE.bold)}`,
@@ -3168,21 +3225,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const statusColor =
 					tool.status === "error"
 						? PALETTE.danger
-						: tool.status === "running"
-							? PALETTE.accent
-							: PALETTE.success;
+						: tool.status === "cancelled"
+							? PALETTE.inkMuted
+							: tool.status === "running"
+								? PALETTE.accent
+								: PALETTE.success;
 				const lowerName = tool.name.toLowerCase();
+				const isAsk = isAskUserQuestionTool(lowerName);
+				const displayName = isAsk ? "Ask" : tool.name;
 				const toolNameColor =
-					lowerName === "bash"
-						? "\x1b[35m" // magenta for shell commands
-						: lowerName.includes("edit") || lowerName.includes("write")
-							? PALETTE.accent // yellow/amber for file edits
-							: lowerName === "read"
-								? PALETTE.info // cyan for reads
-								: "\x1b[34m"; // blue for search/other tools
+					isAsk
+						? PALETTE.accent
+						: lowerName === "bash"
+							? "\x1b[35m" // magenta for shell commands
+							: lowerName.includes("edit") || lowerName.includes("write")
+								? PALETTE.accent // yellow/amber for file edits
+								: lowerName === "read"
+									? PALETTE.info // cyan for reads
+									: "\x1b[34m"; // blue for search/other tools
 				out.push({
 					line: fillRow(
-						`  ${paint(caret, PALETTE.inkMuted)} ${paint(tool.name, toolNameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
+						`  ${paint(caret, PALETTE.inkMuted)} ${paint(displayName, toolNameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
 						`${paint(tool.summary, statusColor)}  `,
 						width,
 					),
@@ -3232,12 +3295,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const statusColor =
 				tool.status === "error"
 					? PALETTE.danger
-					: tool.status === "running"
-						? PALETTE.accent
-						: PALETTE.success;
+					: tool.status === "cancelled"
+						? PALETTE.inkMuted
+						: tool.status === "running"
+							? PALETTE.accent
+							: PALETTE.success;
+			const isAsk = isAskUserQuestionTool(tool.name);
+			const displayName = isAsk ? "Ask" : tool.name;
+			const nameColor = isAsk ? PALETTE.accent : PALETTE.info;
 			out.push({
 				line: fillRow(
-					`  ${paint(tool.expanded ? "▾" : "▸", PALETTE.inkMuted)} ${paint(tool.name, PALETTE.info, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
+					`  ${paint(tool.expanded ? "▾" : "▸", PALETTE.inkMuted)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
 					`${paint(tool.summary, statusColor)}  `,
 					width,
 				),

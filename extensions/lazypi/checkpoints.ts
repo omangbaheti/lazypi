@@ -1,3 +1,8 @@
+import {
+	describeAskUserTarget,
+	formatAskUserResult,
+	isAskUserQuestionTool,
+} from "./ask-user-question.ts";
 import { normalizeDiffPath } from "./git.ts";
 import type {
 	Checkpoint,
@@ -69,6 +74,7 @@ function extractTextFromContent(content: unknown): {
 
 export function describeToolTarget(name: string, args: Record<string, unknown>): string {
 	const lower = name.toLowerCase();
+	if (isAskUserQuestionTool(lower)) return describeAskUserTarget(args);
 	if (typeof args.path === "string") return args.path;
 	if (typeof args.Path === "string") return args.Path;
 	if (typeof args.command === "string") return args.command.replace(/\s+/g, " ").slice(0, 80);
@@ -449,18 +455,34 @@ export class CheckpointStore {
 					const outText = parsed.text;
 					const isError = msg.isError === true;
 					if (bound) {
-						bound.record.status = isError ? "error" : "ok";
-						bound.record.output = outText;
-						const firstLine = outText.split("\n").find((l) => l.trim().length > 0) ?? "done";
-						bound.record.summary =
-							firstLine.length > 40 ? `${firstLine.slice(0, 37)}…` : firstLine;
-
 						const savedArgs = this.toolArgsById.get(tcId);
-						if (savedArgs) {
-							const diff = buildDiffFromToolCall(savedArgs.name, savedArgs.args, msg.details);
-							if (diff) {
-								mergeDiff(bound.ckpt.diffs, diff);
-								bound.record.summary = `+${diff.added} -${diff.removed}`;
+						if (savedArgs && isAskUserQuestionTool(savedArgs.name)) {
+							const formatted = formatAskUserResult(
+								savedArgs.args,
+								msg.details,
+								outText,
+								isError,
+							);
+							bound.record.status = isError
+								? "error"
+								: formatted.cancelled
+									? "cancelled"
+									: "ok";
+							bound.record.output = formatted.output;
+							bound.record.summary = formatted.summary;
+						} else {
+							bound.record.status = isError ? "error" : "ok";
+							bound.record.output = outText;
+							const firstLine = outText.split("\n").find((l) => l.trim().length > 0) ?? "done";
+							bound.record.summary =
+								firstLine.length > 40 ? `${firstLine.slice(0, 37)}…` : firstLine;
+
+							if (savedArgs) {
+								const diff = buildDiffFromToolCall(savedArgs.name, savedArgs.args, msg.details);
+								if (diff) {
+									mergeDiff(bound.ckpt.diffs, diff);
+									bound.record.summary = `+${diff.added} -${diff.removed}`;
+								}
 							}
 						}
 					}
@@ -681,10 +703,12 @@ export class CheckpointStore {
 	onToolStart(toolCallId: string, toolName: string, args: Record<string, unknown>): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		if (toolName === "checkpoint") return ckpt;
+		const isAsk = isAskUserQuestionTool(toolName);
 		ckpt.streaming = true;
-		ckpt.livePhase = "tool";
+		ckpt.livePhase = isAsk ? "waiting_user" : "tool";
 		this.toolArgsById.set(toolCallId, { name: toolName, args });
 		const target = describeToolTarget(toolName, args);
+		const initialSummary = isAsk ? "awaiting answer…" : "running…";
 		const existing = ckpt.tools.find((t) => t.id === toolCallId);
 		if (!existing) {
 			ckpt.tools.push({
@@ -692,7 +716,7 @@ export class CheckpointStore {
 				name: toolName,
 				target,
 				status: "running",
-				summary: "running…",
+				summary: initialSummary,
 				output: "",
 				startedAt: Date.now(),
 				expanded: false,
@@ -700,9 +724,24 @@ export class CheckpointStore {
 		} else {
 			existing.target = target;
 			existing.status = "running";
-			existing.summary = "running…";
+			existing.summary = initialSummary;
 		}
 		return ckpt;
+	}
+
+	onAskUserPrompt(toolCallId: string, target: string): void {
+		const ckpt = this.activeTurn;
+		if (!ckpt) return;
+		ckpt.livePhase = "waiting_user";
+		const rec = ckpt.tools.find((t) => t.id === toolCallId);
+		if (rec) {
+			if (target && target !== "questionnaire") {
+				rec.target = target;
+			}
+			if (rec.status === "running") {
+				rec.summary = "awaiting answer…";
+			}
+		}
 	}
 
 	onToolUpdate(toolCallId: string, toolName: string, partialResult: unknown): Checkpoint {
@@ -741,17 +780,32 @@ export class CheckpointStore {
 		const resObj = result && typeof result === "object" ? (result as Record<string, unknown>) : {};
 		const parsed = extractTextFromContent(resObj.content);
 
+		const saved = this.toolArgsById.get(toolCallId);
 		if (rec) {
-			rec.status = isError ? "error" : "ok";
 			rec.durationMs = Math.max(1, now - rec.startedAt);
-			rec.output = parsed.text;
-			const firstLine = parsed.text.split("\n").find((l) => l.trim().length > 0) ?? "done";
-			const short = firstLine.length > 36 ? `${firstLine.slice(0, 33)}…` : firstLine;
-			rec.summary = `${short} · ${rec.durationMs}ms`;
+			if (isAskUserQuestionTool(toolName)) {
+				const formatted = formatAskUserResult(
+					saved?.args,
+					resObj.details,
+					parsed.text,
+					isError,
+				);
+				rec.status = isError ? "error" : formatted.cancelled ? "cancelled" : "ok";
+				rec.output = formatted.output;
+				rec.summary = formatted.summary;
+				if (ckpt.livePhase === "waiting_user") {
+					ckpt.livePhase = "tool";
+				}
+			} else {
+				rec.status = isError ? "error" : "ok";
+				rec.output = parsed.text;
+				const firstLine = parsed.text.split("\n").find((l) => l.trim().length > 0) ?? "done";
+				const short = firstLine.length > 36 ? `${firstLine.slice(0, 33)}…` : firstLine;
+				rec.summary = `${short} · ${rec.durationMs}ms`;
+			}
 		}
 
-		const saved = this.toolArgsById.get(toolCallId);
-		if (saved && !isError) {
+		if (saved && !isError && !isAskUserQuestionTool(toolName)) {
 			const diff = buildDiffFromToolCall(saved.name, saved.args, resObj.details);
 			if (diff) {
 				mergeDiff(ckpt.diffs, diff);

@@ -13,6 +13,13 @@ import {
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+	ASK_USER_BLOCKED_EVENT,
+	ASK_USER_PROMPT_EVENT,
+	AskUserQuestionTracker,
+	describeAskUserTarget,
+	isAskUserQuestionTool,
+} from "./ask-user-question.ts";
+import {
 	CHECKPOINT_ENTRY_TYPE,
 	CheckpointStore,
 	PIN_ENTRY_TYPE,
@@ -92,6 +99,7 @@ function formatCwdLabel(cwd: string): string {
 export default function lazypi(pi: ExtensionAPI): void {
 	let config: PersistedLazyPiConfig = loadLazyPiConfig();
 	const checkpoints = new CheckpointStore();
+	const askUser = new AskUserQuestionTracker();
 	const extensions = new ExtensionsManager(pi, config, (patch) => {
 		config = {
 			...config,
@@ -126,6 +134,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	};
 
 	const getActiveSubmenu = (): { component: Component; title: string } | undefined => {
+		if (askUser.isBlocked() && hasOtherVisibleOverlay()) return undefined;
 		const container = resolveEditorContainer();
 		if (!container) return undefined;
 		const active = container.children.find((c) => c !== capturedEditor);
@@ -144,6 +153,52 @@ export default function lazypi(pi: ExtensionAPI): void {
 		const stack = tuiAny.overlayStack;
 		if (!Array.isArray(stack)) return false;
 		return stack.some((entry) => entry.component !== view && !entry.hidden);
+	};
+
+	let lastDockedOverlayHeight = 0;
+	let dockSyncScheduled = false;
+
+	const measureBottomOverlayHeight = (): number => {
+		if (!overlayTui || !hasOtherVisibleOverlay()) return 0;
+		const termHeight = overlayTui.terminal?.rows ?? 0;
+		if (termHeight <= 0) return 0;
+		const tuiAny = overlayTui as unknown as {
+			renderedOverlayLayouts?: Array<{
+				entry: { component: unknown; hidden?: boolean };
+				row: number;
+				col: number;
+				width: number;
+				height: number;
+			}>;
+		};
+		const layouts = tuiAny.renderedOverlayLayouts;
+		if (!Array.isArray(layouts)) return 0;
+		let reserved = 0;
+		for (const layout of layouts) {
+			if (!layout?.entry || layout.entry.component === view || layout.entry.hidden) continue;
+			if (layout.height <= 0 || layout.height >= termHeight) continue;
+			// Bottom-anchored overlays (e.g. rpiv-ask-user-question) sit flush at the bottom edge
+			if (layout.row + layout.height >= termHeight - 1) {
+				reserved = Math.max(reserved, layout.height);
+			}
+		}
+		return reserved;
+	};
+
+	const getBottomOverlayHeight = (): number => {
+		const height = measureBottomOverlayHeight();
+		lastDockedOverlayHeight = height;
+		if ((hasOtherVisibleOverlay() || height > 0) && !dockSyncScheduled) {
+			dockSyncScheduled = true;
+			queueMicrotask(() => {
+				dockSyncScheduled = false;
+				const nextHeight = measureBottomOverlayHeight();
+				if (nextHeight !== lastDockedOverlayHeight) {
+					overlayTui?.requestRender();
+				}
+			});
+		}
+		return height;
 	};
 	let mountTimer: ReturnType<typeof setTimeout> | undefined;
 	let gitRefreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -252,7 +307,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		// submenus render directly inside LazyPi's framed modal, and higher extension overlays
 		// stack natively on top of LazyPi).
 		overlayHandle.setHidden(false);
-		if (!getActiveSubmenu() && !hasOtherVisibleOverlay()) {
+		if (!getActiveSubmenu() && !hasOtherVisibleOverlay() && !askUser.isBlocked()) {
 			overlayHandle.focus();
 		}
 		overlayTui?.requestRender();
@@ -450,9 +505,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 								lastCtx?.shutdown();
 							},
 							getActiveSubmenu: () => getActiveSubmenu(),
+							getBottomOverlayHeight: () => getBottomOverlayHeight(),
 							onSubmenuClosed: () => {
 								lastSubmenuCommand = "";
-								if (overlayHandle && !hasOtherVisibleOverlay()) {
+								if (overlayHandle && !hasOtherVisibleOverlay() && !askUser.isBlocked()) {
 									overlayHandle.focus();
 								}
 								void refreshAll();
@@ -475,6 +531,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 									contextLabel: `ctx ${pct}`,
 									costLabel: `$${totalCost.toFixed(2)}`,
 									streaming: isStreaming,
+									awaitingUserAnswer: askUser.isBlocked(),
+									askUserHeaders: askUser.getActiveHeaders(),
+									askUserCount: askUser.getActivePrompts().length,
 									git: gitSummary,
 								};
 							},
@@ -670,7 +729,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 					!overlayHandle.isHidden() &&
 					!overlayHandle.isFocused() &&
 					!getActiveSubmenu() &&
-					!hasOtherVisibleOverlay()
+					!hasOtherVisibleOverlay() &&
+					!askUser.isBlocked()
 				) {
 					const tuiAny = overlayTui as unknown as {
 						getFocusedComponent?: () => unknown;
@@ -749,6 +809,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("agent_end", async (_event, ctx) => {
 		lastCtx = ctx;
 		isStreaming = false;
+		askUser.clear();
 		checkpoints.onAgentEnd();
 		flushStreamRender();
 		updateZenStatusBar(ctx);
@@ -809,14 +870,37 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 	});
 
+	// ── @juicesharp/rpiv-ask-user-question Event Bus Integration ────────────────
+
+	const unsubAskPrompt = pi.events?.on?.(ASK_USER_PROMPT_EVENT, (payload) => {
+		const prompt = askUser.onPrompt(payload);
+		if (prompt) {
+			checkpoints.onAskUserPrompt(
+				prompt.toolCallId,
+				describeAskUserTarget(undefined, prompt),
+			);
+			flushStreamRender();
+		}
+	});
+
+	const unsubAskBlocked = pi.events?.on?.(ASK_USER_BLOCKED_EVENT, (payload) => {
+		const blocked = askUser.onBlocked(payload);
+		if (!blocked && overlayHandle && !getActiveSubmenu() && !hasOtherVisibleOverlay()) {
+			overlayHandle.focus();
+		}
+		overlayTui?.requestRender();
+	});
+
 	pi.on("tool_execution_start", async (event) => {
-		checkpoints.onToolStart(
-			event.toolCallId,
-			event.toolName,
-			(event.args && typeof event.args === "object"
+		const args = (
+			event.args && typeof event.args === "object"
 				? (event.args as Record<string, unknown>)
-				: {}) as Record<string, unknown>,
-		);
+				: {}
+		) as Record<string, unknown>;
+		if (isAskUserQuestionTool(event.toolName)) {
+			askUser.onToolStart(event.toolCallId, args);
+		}
+		checkpoints.onToolStart(event.toolCallId, event.toolName, args);
 		flushStreamRender();
 	});
 
@@ -827,6 +911,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	pi.on("tool_execution_end", async (event, ctx) => {
 		lastCtx = ctx;
+		if (isAskUserQuestionTool(event.toolName)) {
+			askUser.onToolEnd(event.toolCallId);
+		}
 		checkpoints.onToolEnd(event.toolCallId, event.toolName, event.result, event.isError);
 		flushStreamRender();
 		const lower = event.toolName.toLowerCase();
@@ -859,7 +946,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("ui_prompt_end", async () => {
-		if (overlayHandle && !getActiveSubmenu() && !hasOtherVisibleOverlay()) {
+		if (overlayHandle && !getActiveSubmenu() && !hasOtherVisibleOverlay() && !askUser.isBlocked()) {
 			overlayHandle.focus();
 		}
 		void refreshAll();
@@ -867,6 +954,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
+		unsubAskPrompt?.();
+		unsubAskBlocked?.();
+		askUser.clear();
 		if (mountTimer) {
 			clearTimeout(mountTimer);
 			mountTimer = undefined;

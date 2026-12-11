@@ -30,7 +30,7 @@ export interface ToolCallRecord {
 	id: string;
 	name: string;
 	target: string;
-	status: "running" | "ok" | "error";
+	status: "running" | "ok" | "error" | "cancelled";
 	summary: string;
 	output: string;
 	startedAt: number;
@@ -46,7 +46,7 @@ export interface Checkpoint {
 	explicitTitle: boolean; // true if set by the model's checkpoint tool
 	pinned: boolean;
 	streaming: boolean;
-	livePhase?: "thinking" | "text" | "tool";
+	livePhase?: "thinking" | "text" | "tool" | "waiting_user";
 	createdAt: number;
 	userPrompt: string;
 	assistantText: string;
