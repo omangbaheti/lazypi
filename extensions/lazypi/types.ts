@@ -1,7 +1,8 @@
 export type PaneId = "session" | "checkpoints" | "extensions" | "output";
 export type InputFocus = PaneId | "prompt";
 export type CheckpointFilter = "all" | "code" | "pinned";
-export type ExtensionsTab = "skills" | "plugins";
+export type ExtensionsTab = "skills" | "plugins" | "mcp";
+export type McpExposureMode = "codemode" | "deferred" | "direct" | "hidden";
 export type SkillInvocationState = "enabled" | "model-disabled" | "disabled";
 export type SkillConfigScope = "project" | "global";
 export type SkillStateSource = "project" | "global" | "default";
@@ -88,6 +89,35 @@ export interface ManagedPlugin {
 	requiresReloadForUi: boolean;
 }
 
+export interface ManagedMcpTool {
+	name: string; // short tool name as exposed by the server (e.g. "create_frame")
+	fullName: string; // Pi runtime tool name (e.g. "mcp__doop__create_frame")
+	serverName: string;
+	description: string;
+	enabled: boolean;
+	exposure: McpExposureMode;
+	explicitExposure?: McpExposureMode;
+	active: boolean;
+	estimatedTokens: number;
+	readOnly?: boolean;
+	destructive?: boolean;
+}
+
+export interface ManagedMcpServer {
+	name: string;
+	transport: "stdio" | "http" | "runtime";
+	endpoint: string;
+	description: string;
+	scope: "global" | "project" | "extension" | "runtime";
+	sourcePath?: string;
+	overridePath?: string;
+	enabled: boolean;
+	exposure: McpExposureMode;
+	connected: boolean;
+	tools: ManagedMcpTool[];
+	estimatedTokens: number;
+}
+
 export interface GitSummary {
 	branch: string;
 	dirty: boolean;
@@ -108,8 +138,11 @@ export interface PersistedLazyPiConfig {
 	skillGroups?: Record<string, string>;
 	sidebarWidthRatio?: number;
 	diffFilesWidthRatio?: number;
+	mcpScope?: SkillConfigScope;
 	disabledSkills: string[];
 	disabledPlugins: string[];
+	disabledMcpServers?: string[];
+	disabledMcpTools?: string[];
 }
 
 export interface SessionCheckpointEntry {
@@ -164,6 +197,8 @@ export interface HitRegion {
 		| { type: "select_ext_row"; index: number; toggle: boolean }
 		| { type: "toggle_skill_scope" }
 		| { type: "toggle_skill_sort" }
+		| { type: "toggle_mcp_scope" }
+		| { type: "select_mcp_tool"; serverName: string; toolIndex: number; toggle: boolean }
 		| { type: "focus_ext_inspector" }
 		| { type: "select_output_tab"; tab: OutputTab }
 		| { type: "select_diff_scope"; scope: DiffScope }

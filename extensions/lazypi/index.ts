@@ -114,8 +114,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 			...config,
 			disabledSkills: patch.disabledSkills,
 			disabledPlugins: patch.disabledPlugins,
+			disabledMcpServers: patch.disabledMcpServers,
+			disabledMcpTools: patch.disabledMcpTools,
 			skillScope: patch.skillScope,
 			skillSort: patch.skillSort,
+			mcpScope: patch.mcpScope,
 		};
 		saveLazyPiConfig(config);
 	});
@@ -696,6 +699,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 			view?.selectExtensionsTab("plugins");
 			return;
 		}
+		if (arg === "mcp") {
+			setZenMode(false, ctx);
+			if (!overlayMounted) mountOverlay(ctx);
+			view?.selectExtensionsTab("mcp");
+			return;
+		}
 		if (arg === "reload" || arg === "refresh") {
 			await refreshAll(ctx);
 			view?.showToast("Refreshed skills, plugins, git & checkpoints");
@@ -781,7 +790,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	// ── Register /lazypi Command & Ctrl+\ Zen Shortcut ────────────────────────
 
 	pi.registerCommand("lazypi", {
-		description: "Open LazyPi TUI or run subcommand (zen | skills | plugins | checkpoints | reload)",
+		description: "Open LazyPi TUI or run subcommand (zen | skills | plugins | mcp | checkpoints | reload)",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			await runLazyPiCommand(args, ctx);

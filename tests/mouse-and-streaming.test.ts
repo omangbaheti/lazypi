@@ -263,19 +263,28 @@ test("prompt bar displays animated streaming spinner that advances frames and st
 	});
 
 	try {
-		const frame0 = stripAnsi(view.render(120).slice(-5).join("\n"));
-		assert.ok(frame0.includes(STREAM_SPINNER_FRAMES[0]!), "prompt bar should render initial spinner frame");
-		assert.ok(frame0.includes("thinking"), "prompt bar should reflect live thinking phase");
+		const rendered0 = view.render(120).slice(-5).map(stripAnsi);
+		const promptTop0 = rendered0[0] ?? "";
+		const statusBelow0 = rendered0[3] ?? "";
+		assert.ok(promptTop0.includes(STREAM_SPINNER_FRAMES[0]!), "prompt top border should render initial spinner frame");
+		assert.ok(promptTop0.includes("▰") && promptTop0.includes("▱"), "prompt animation should include high-visibility wave bar");
+		assert.ok(promptTop0.indexOf(STREAM_SPINNER_FRAMES[0]!) < 10, "streaming animation should be on the left side of the prompt box");
+		assert.ok(promptTop0.includes("thinking"), "prompt bar should reflect live thinking phase");
+		assert.equal(
+			STREAM_SPINNER_FRAMES.some((f) => statusBelow0.includes(f)),
+			false,
+			"status bar below prompt box must not show a duplicate braille spinner",
+		);
 
 		// Wait >140ms so the 100ms animation timer advances at least once
 		await new Promise((r) => setTimeout(r, 150));
 		assert.ok(renders > 0, "streaming animation timer should trigger re-renders");
 
 		store.onAssistantUpdate([{ type: "text", text: "Hello!" }], { type: "text_delta", delta: "Hello!" });
-		const frameNext = stripAnsi(view.render(120).slice(-5).join("\n"));
-		assert.ok(frameNext.includes("streaming"), "prompt bar should switch label to streaming");
+		const promptTopNext = stripAnsi(view.render(120).slice(-5)[0] ?? "");
+		assert.ok(promptTopNext.includes("streaming"), "prompt bar should switch label to streaming");
 		assert.ok(
-			STREAM_SPINNER_FRAMES.some((f) => f !== STREAM_SPINNER_FRAMES[0] && frameNext.includes(f)),
+			STREAM_SPINNER_FRAMES.some((f) => f !== STREAM_SPINNER_FRAMES[0] && promptTopNext.includes(f)),
 			"spinner frame should have advanced",
 		);
 

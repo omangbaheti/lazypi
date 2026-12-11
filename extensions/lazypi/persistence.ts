@@ -36,13 +36,19 @@ export function loadLazyPiConfig(configPath = resolveConfigPath()): PersistedLaz
 					? raw.extensionsCollapsed
 					: DEFAULT_LAZYPI_CONFIG.extensionsCollapsed,
 			extensionsTab:
-				raw.extensionsTab === "plugins" || raw.extensionsTab === "skills"
+				raw.extensionsTab === "plugins" ||
+				raw.extensionsTab === "skills" ||
+				raw.extensionsTab === "mcp"
 					? raw.extensionsTab
 					: DEFAULT_LAZYPI_CONFIG.extensionsTab,
 			skillScope:
 				raw.skillScope === "global" || raw.skillScope === "project"
 					? raw.skillScope
 					: "project",
+			mcpScope:
+				raw.mcpScope === "global" || raw.mcpScope === "project"
+					? raw.mcpScope
+					: "global",
 			skillSort:
 				raw.skillSort === "alpha" || raw.skillSort === "group"
 					? raw.skillSort
@@ -68,6 +74,12 @@ export function loadLazyPiConfig(configPath = resolveConfigPath()): PersistedLaz
 				: [],
 			disabledPlugins: Array.isArray(raw.disabledPlugins)
 				? raw.disabledPlugins.filter((v): v is string => typeof v === "string")
+				: [],
+			disabledMcpServers: Array.isArray(raw.disabledMcpServers)
+				? raw.disabledMcpServers.filter((v): v is string => typeof v === "string")
+				: [],
+			disabledMcpTools: Array.isArray(raw.disabledMcpTools)
+				? raw.disabledMcpTools.filter((v): v is string => typeof v === "string")
 				: [],
 		};
 	} catch {

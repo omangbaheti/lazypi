@@ -31,6 +31,7 @@ const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "lazypi zen", description: "Toggle Zen mode (collapse sidebar to open-tui)" },
 	{ name: "lazypi skills", description: "Focus Skills panel" },
 	{ name: "lazypi plugins", description: "Focus Plugins panel" },
+	{ name: "lazypi mcp", description: "Focus MCP servers & tools panel" },
 	{ name: "lazypi reload", description: "Refresh skills, plugins, and checkpoints" },
 	{ name: "settings", description: "Open Pi settings" },
 	{ name: "reload", description: "Reload extensions, skills, prompts, and MCP servers" },

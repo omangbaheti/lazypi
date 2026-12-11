@@ -8,6 +8,18 @@ import {
 	loadSkills,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import {
+	cycleMcpExposure,
+	cycleMcpToolExposureOverride,
+	isMcpResourceToolName,
+	normalizeMcpExposure,
+	normalizeMcpNamespace,
+	parseMcpToolFullName,
+	readMcpConfigServers,
+	resolveMcpToolExposure,
+	writeMcpServerPatch,
+	writeMcpToolExposureBatch,
+} from "./mcp-store.ts";
 import { resolveSkillGroups } from "./skill-groups.ts";
 import {
 	cycleSkillState,
@@ -18,8 +30,11 @@ import {
 	writeSupiSkillStatesBatch,
 } from "./supi-skills-store.ts";
 import type {
+	ManagedMcpServer,
+	ManagedMcpTool,
 	ManagedPlugin,
 	ManagedSkill,
+	McpExposureMode,
 	PersistedLazyPiConfig,
 	SkillConfigScope,
 	SkillInvocationState,
@@ -99,17 +114,24 @@ function normalizePluginMatchKey(raw: string): string {
 export interface ExtensionsPersistPatch {
 	disabledSkills: string[];
 	disabledPlugins: string[];
+	disabledMcpServers: string[];
+	disabledMcpTools: string[];
 	skillScope: SkillConfigScope;
 	skillSort: SkillSortMode;
+	mcpScope: SkillConfigScope;
 }
 
 export class ExtensionsManager {
 	private skills: ManagedSkill[] = [];
 	private plugins: ManagedPlugin[] = [];
+	private mcpServers: ManagedMcpServer[] = [];
 	private disabledSkills: Set<string>;
 	private disabledPlugins: Set<string>;
+	private disabledMcpServers: Set<string>;
+	private disabledMcpTools: Set<string>;
 	private skillScope: SkillConfigScope;
 	private skillSort: SkillSortMode;
+	private mcpScope: SkillConfigScope;
 	private customSkillGroups: Record<string, string>;
 	private lastCwd: string = process.cwd();
 	private lastAgentDir: string = getAgentDir();
@@ -128,8 +150,11 @@ export class ExtensionsManager {
 		this.pi = pi;
 		this.disabledSkills = new Set(config.disabledSkills);
 		this.disabledPlugins = new Set(config.disabledPlugins);
+		this.disabledMcpServers = new Set(config.disabledMcpServers ?? []);
+		this.disabledMcpTools = new Set(config.disabledMcpTools ?? []);
 		this.skillScope = config.skillScope ?? "project";
 		this.skillSort = config.skillSort ?? "group";
+		this.mcpScope = config.mcpScope ?? "global";
 		this.customSkillGroups = { ...(config.skillGroups ?? {}) };
 		this.onPersist = onPersist;
 	}
@@ -142,12 +167,20 @@ export class ExtensionsManager {
 		return this.plugins;
 	}
 
+	getMcpServers(): ManagedMcpServer[] {
+		return this.mcpServers;
+	}
+
 	getSkillScope(): SkillConfigScope {
 		return this.skillScope;
 	}
 
 	getSkillSort(): SkillSortMode {
 		return this.skillSort;
+	}
+
+	getMcpScope(): SkillConfigScope {
+		return this.mcpScope;
 	}
 
 	setSkillScope(scope: SkillConfigScope): void {
@@ -161,6 +194,12 @@ export class ExtensionsManager {
 		if (this.skillSort === sort) return;
 		this.skillSort = sort;
 		this.sortSkillsInPlace();
+		this.persist();
+	}
+
+	setMcpScope(scope: SkillConfigScope): void {
+		if (this.mcpScope === scope) return;
+		this.mcpScope = scope;
 		this.persist();
 	}
 
@@ -191,6 +230,10 @@ export class ExtensionsManager {
 		totalSkills: number;
 		enabledPlugins: number;
 		totalPlugins: number;
+		enabledMcpServers: number;
+		totalMcpServers: number;
+		enabledMcpTools: number;
+		totalMcpTools: number;
 	} {
 		let enabledSkills = 0;
 		let modelDisabledSkills = 0;
@@ -202,12 +245,26 @@ export class ExtensionsManager {
 		for (const p of this.plugins) {
 			if (p.enabled) enabledPlugins++;
 		}
+		let enabledMcpServers = 0;
+		let enabledMcpTools = 0;
+		let totalMcpTools = 0;
+		for (const srv of this.mcpServers) {
+			if (srv.enabled) enabledMcpServers++;
+			for (const t of srv.tools) {
+				totalMcpTools++;
+				if (srv.enabled && t.enabled) enabledMcpTools++;
+			}
+		}
 		return {
 			enabledSkills,
 			modelDisabledSkills,
 			totalSkills: this.skills.length,
 			enabledPlugins,
 			totalPlugins: this.plugins.length,
+			enabledMcpServers,
+			totalMcpServers: this.mcpServers.length,
+			enabledMcpTools,
+			totalMcpTools,
 		};
 	}
 
@@ -450,8 +507,220 @@ export class ExtensionsManager {
 		this.plugins = Array.from(pluginsMap.values()).sort((a, b) =>
 			a.name.localeCompare(b.name),
 		);
+		this.mcpServers = this.discoverMcpServers(cwd, agentDir, allTools);
 
 		this.applyPluginToolFilters();
+	}
+
+	private discoverMcpServers(
+		cwd: string,
+		agentDir: string,
+		allTools: ReturnType<ExtensionAPI["getAllTools"]>,
+	): ManagedMcpServer[] {
+		const activeSet = new Set(this.pi.getActiveTools());
+		const serverMap = new Map<
+			string,
+			{
+				server: ManagedMcpServer;
+				toolExposure: Record<string, McpExposureMode>;
+			}
+		>();
+		const nameByNamespace = new Map<string, string>();
+
+		// 1. Configured MCP servers from ~/.pi/agent/mcp.json & <cwd>/.pi/mcp.json
+		for (const cfg of readMcpConfigServers({ cwd, agentDir })) {
+			const ns = normalizeMcpNamespace(cfg.name);
+			nameByNamespace.set(ns, cfg.name);
+			serverMap.set(cfg.name, {
+				server: {
+					name: cfg.name,
+					transport: cfg.transport,
+					endpoint: cfg.endpoint,
+					description: cfg.description,
+					scope: cfg.scope,
+					sourcePath: cfg.sourcePath,
+					overridePath: cfg.overridePath,
+					enabled: cfg.enabled,
+					exposure: cfg.exposure,
+					connected: false,
+					tools: [],
+					estimatedTokens: 0,
+				},
+				toolExposure: cfg.toolExposure,
+			});
+		}
+
+		// 2. Extension-registered MCP servers via pi.getMcpServers()
+		try {
+			const registered =
+				(this.pi as unknown as {
+					getMcpServers?: () => Array<{
+						name: string;
+						config?: {
+							url?: string;
+							command?: string;
+							args?: string[];
+							description?: string;
+							enabled?: boolean;
+							exposure?: string;
+							toolExposure?: Record<string, string>;
+						};
+					}>;
+				}).getMcpServers?.() ?? [];
+			for (const reg of registered) {
+				if (!reg?.name || serverMap.has(reg.name)) continue;
+				const cfg = reg.config ?? {};
+				const transport: ManagedMcpServer["transport"] = cfg.url ? "http" : "stdio";
+				const endpoint = cfg.url
+					? cfg.url
+					: [cfg.command ?? "", ...(cfg.args ?? [])].filter(Boolean).join(" ") || "(extension)";
+				const ns = normalizeMcpNamespace(reg.name);
+				nameByNamespace.set(ns, reg.name);
+				const toolExp: Record<string, McpExposureMode> = {};
+				if (cfg.toolExposure && typeof cfg.toolExposure === "object") {
+					for (const [k, v] of Object.entries(cfg.toolExposure)) {
+						toolExp[k] = normalizeMcpExposure(v);
+					}
+				}
+				const enabled =
+					cfg.enabled !== false && !this.disabledMcpServers.has(reg.name);
+				serverMap.set(reg.name, {
+					server: {
+						name: reg.name,
+						transport,
+						endpoint,
+						description: cfg.description ?? "Registered by Pi extension",
+						scope: "extension",
+						enabled,
+						exposure: normalizeMcpExposure(cfg.exposure),
+						connected: false,
+						tools: [],
+						estimatedTokens: 0,
+					},
+					toolExposure: toolExp,
+				});
+			}
+		} catch {
+			// ignore if host doesn't expose getMcpServers
+		}
+
+		// 3. Attach live runtime MCP tools from pi.getAllTools()
+		const seenToolsByServer = new Map<string, Set<string>>();
+		for (const tool of allTools) {
+			const parsed = parseMcpToolFullName(tool.name);
+			let serverName: string | undefined;
+			let shortName: string | undefined;
+
+			if (parsed) {
+				serverName = nameByNamespace.get(parsed.namespace) ?? parsed.namespace;
+				shortName = parsed.toolName;
+				if (!serverMap.has(serverName)) {
+					nameByNamespace.set(parsed.namespace, serverName);
+					serverMap.set(serverName, {
+						server: {
+							name: serverName,
+							transport: "runtime",
+							endpoint: tool.sourceInfo?.source ?? "runtime MCP",
+							description: "Runtime MCP server",
+							scope: "runtime",
+							enabled: !this.disabledMcpServers.has(serverName),
+							exposure: normalizeMcpExposure(tool.exposure),
+							connected: true,
+							tools: [],
+							estimatedTokens: 0,
+						},
+						toolExposure: {},
+					});
+				}
+			} else if (isMcpResourceToolName(tool.name)) {
+				serverName = "mcp-resources";
+				shortName = tool.name;
+				if (!serverMap.has(serverName)) {
+					serverMap.set(serverName, {
+						server: {
+							name: serverName,
+							transport: "runtime",
+							endpoint: "Pi built-in MCP resource tools",
+							description: "MCP resources listing & reading tools",
+							scope: "runtime",
+							enabled: !this.disabledMcpServers.has(serverName),
+							exposure: normalizeMcpExposure(tool.exposure),
+							connected: true,
+							tools: [],
+							estimatedTokens: 0,
+						},
+						toolExposure: {},
+					});
+				}
+			}
+
+			if (!serverName || !shortName) continue;
+			const entry = serverMap.get(serverName)!;
+			entry.server.connected = true;
+
+			const resolved = resolveMcpToolExposure(
+				shortName,
+				entry.server.exposure,
+				entry.toolExposure,
+			);
+			const runtimeExp = normalizeMcpExposure(tool.exposure, resolved.exposure);
+			const effectiveExp = resolved.explicit ?? runtimeExp;
+			const isDisabled =
+				effectiveExp === "hidden" || this.disabledMcpTools.has(tool.name);
+			const approxChars =
+				(tool.description?.length ?? 0) + JSON.stringify(tool.parameters ?? {}).length;
+			const tokens = Math.max(60, Math.round(approxChars / 4));
+			const annotations = (tool as { annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }).annotations;
+
+			const rec: ManagedMcpTool = {
+				name: shortName,
+				fullName: tool.name,
+				serverName,
+				description: tool.description || "MCP tool",
+				enabled: !isDisabled,
+				exposure: isDisabled ? "hidden" : effectiveExp,
+				explicitExposure: resolved.explicit,
+				active: activeSet.has(tool.name),
+				estimatedTokens: tokens,
+				readOnly: annotations?.readOnlyHint,
+				destructive: annotations?.destructiveHint,
+			};
+			entry.server.tools.push(rec);
+			entry.server.estimatedTokens += tokens;
+
+			let seen = seenToolsByServer.get(serverName);
+			if (!seen) {
+				seen = new Set<string>();
+				seenToolsByServer.set(serverName, seen);
+			}
+			seen.add(shortName);
+		}
+
+		// 4. Include configured toolExposure overrides even when the server is currently disconnected/disabled
+		for (const [serverName, entry] of serverMap) {
+			const seen = seenToolsByServer.get(serverName);
+			const ns = normalizeMcpNamespace(serverName);
+			for (const [toolPattern, exp] of Object.entries(entry.toolExposure)) {
+				if (seen?.has(toolPattern)) continue;
+				const fullName = `mcp__${ns}__${toolPattern.replace(/[^a-zA-Z0-9_*]/g, "_")}`;
+				entry.server.tools.push({
+					name: toolPattern,
+					fullName,
+					serverName,
+					description: "Configured toolExposure override (connect server to load schema)",
+					enabled: exp !== "hidden",
+					exposure: exp,
+					explicitExposure: exp,
+					active: false,
+					estimatedTokens: 0,
+				});
+			}
+			entry.server.tools.sort((a, b) => a.name.localeCompare(b.name));
+		}
+
+		return Array.from(serverMap.values())
+			.map((v) => v.server)
+			.sort((a, b) => a.name.localeCompare(b.name));
 	}
 
 	private reapplySkillStates(): void {
@@ -501,6 +770,16 @@ export class ExtensionsManager {
 				for (const t of plugin.tools) blockedTools.add(t);
 			}
 		}
+		for (const server of this.mcpServers) {
+			for (const t of server.tools) {
+				if (!server.enabled || !t.enabled || t.exposure === "hidden") {
+					blockedTools.add(t.fullName);
+				}
+			}
+		}
+		for (const disabledTool of this.disabledMcpTools) {
+			blockedTools.add(disabledTool);
+		}
 
 		const nextTools = base.filter((t) => !blockedTools.has(t));
 		const included = new Set(nextTools);
@@ -514,11 +793,32 @@ export class ExtensionsManager {
 				}
 			}
 		}
+		for (const server of this.mcpServers) {
+			if (server.enabled) {
+				for (const t of server.tools) {
+					if (
+						t.enabled &&
+						t.exposure === "direct" &&
+						!included.has(t.fullName) &&
+						!blockedTools.has(t.fullName)
+					) {
+						included.add(t.fullName);
+						nextTools.push(t.fullName);
+					}
+				}
+			}
+		}
 
 		try {
 			this.pi.setActiveTools(nextTools);
 		} catch {
 			// ignore if tool list cannot be mutated before session init
+		}
+		const activeAfter = new Set(nextTools);
+		for (const server of this.mcpServers) {
+			for (const t of server.tools) {
+				t.active = activeAfter.has(t.fullName);
+			}
 		}
 	}
 
@@ -676,12 +976,226 @@ export class ExtensionsManager {
 		this.persist();
 	}
 
+	private resolveMcpWriteScope(server: ManagedMcpServer): SkillConfigScope | undefined {
+		if (server.scope === "project") return "project";
+		if (server.scope === "global") return this.mcpScope;
+		return undefined;
+	}
+
+	toggleMcpServer(name: string): { ok: boolean; enabled: boolean; message: string } {
+		const server = this.mcpServers.find((s) => s.name === name);
+		if (!server) {
+			return { ok: false, enabled: false, message: `MCP server "${name}" not found` };
+		}
+
+		server.enabled = !server.enabled;
+		if (server.enabled) {
+			this.disabledMcpServers.delete(server.name);
+		} else {
+			this.disabledMcpServers.add(server.name);
+		}
+
+		const writeScope = this.resolveMcpWriteScope(server);
+		const saved = writeScope
+			? writeMcpServerPatch(server.name, { enabled: server.enabled }, writeScope, {
+					cwd: this.lastCwd,
+					agentDir: this.lastAgentDir,
+				})
+			: false;
+
+		this.pendingChanges++;
+		this.applyPluginToolFilters();
+		this.persist();
+
+		const suffix = saved
+			? `saved (${writeScope} mcp.json · /reload to ${server.enabled ? "connect" : "disconnect"})`
+			: "updated live";
+		return {
+			ok: true,
+			enabled: server.enabled,
+			message: `MCP ${server.name} ${server.enabled ? "enabled" : "disabled"} — ${suffix}`,
+		};
+	}
+
+	cycleMcpServerExposure(name: string): {
+		ok: boolean;
+		exposure: McpExposureMode;
+		message: string;
+	} {
+		const server = this.mcpServers.find((s) => s.name === name);
+		if (!server) {
+			return { ok: false, exposure: "hidden", message: `MCP server "${name}" not found` };
+		}
+
+		const nextExp = cycleMcpExposure(server.exposure);
+		server.exposure = nextExp;
+		for (const t of server.tools) {
+			if (t.explicitExposure === undefined) {
+				t.exposure = nextExp;
+				t.enabled = nextExp !== "hidden" && !this.disabledMcpTools.has(t.fullName);
+			}
+		}
+
+		const writeScope = this.resolveMcpWriteScope(server);
+		const saved = writeScope
+			? writeMcpServerPatch(server.name, { exposure: nextExp }, writeScope, {
+					cwd: this.lastCwd,
+					agentDir: this.lastAgentDir,
+				})
+			: false;
+
+		this.pendingChanges++;
+		this.applyPluginToolFilters();
+		this.persist();
+
+		return {
+			ok: true,
+			exposure: nextExp,
+			message: `MCP ${server.name} exposure → ${nextExp}${saved ? ` (${writeScope} mcp.json)` : ""}`,
+		};
+	}
+
+	toggleMcpTool(
+		serverName: string,
+		toolName: string,
+	): { ok: boolean; enabled: boolean; message: string } {
+		const server = this.mcpServers.find((s) => s.name === serverName);
+		const tool = server?.tools.find((t) => t.name === toolName || t.fullName === toolName);
+		if (!server || !tool) {
+			return { ok: false, enabled: false, message: `MCP tool "${toolName}" not found` };
+		}
+
+		const nextEnabled = !tool.enabled;
+		let nextOverride: McpExposureMode | undefined;
+		if (!nextEnabled) {
+			nextOverride = "hidden";
+			tool.enabled = false;
+			tool.explicitExposure = "hidden";
+			tool.exposure = "hidden";
+			this.disabledMcpTools.add(tool.fullName);
+		} else {
+			this.disabledMcpTools.delete(tool.fullName);
+			nextOverride = server.exposure === "hidden" ? "direct" : undefined;
+			tool.explicitExposure = nextOverride;
+			tool.exposure = nextOverride ?? server.exposure;
+			tool.enabled = true;
+		}
+
+		const writeScope = this.resolveMcpWriteScope(server);
+		const saved = writeScope
+			? writeMcpToolExposureBatch(server.name, [[tool.name, nextOverride]], writeScope, {
+					cwd: this.lastCwd,
+					agentDir: this.lastAgentDir,
+				})
+			: false;
+
+		this.pendingChanges++;
+		this.applyPluginToolFilters();
+		this.persist();
+
+		return {
+			ok: true,
+			enabled: tool.enabled,
+			message: `${tool.name} ${tool.enabled ? `enabled (${tool.exposure})` : "disabled"}${saved ? ` · ${writeScope} mcp.json` : ""}`,
+		};
+	}
+
+	cycleMcpToolExposure(
+		serverName: string,
+		toolName: string,
+	): { ok: boolean; exposure: McpExposureMode; message: string } {
+		const server = this.mcpServers.find((s) => s.name === serverName);
+		const tool = server?.tools.find((t) => t.name === toolName || t.fullName === toolName);
+		if (!server || !tool) {
+			return { ok: false, exposure: "hidden", message: `MCP tool "${toolName}" not found` };
+		}
+
+		const nextOverride = cycleMcpToolExposureOverride(tool.explicitExposure);
+		tool.explicitExposure = nextOverride;
+		tool.exposure = nextOverride ?? server.exposure;
+		tool.enabled = tool.exposure !== "hidden";
+		if (tool.enabled) this.disabledMcpTools.delete(tool.fullName);
+		else this.disabledMcpTools.add(tool.fullName);
+
+		const writeScope = this.resolveMcpWriteScope(server);
+		const saved = writeScope
+			? writeMcpToolExposureBatch(server.name, [[tool.name, nextOverride]], writeScope, {
+					cwd: this.lastCwd,
+					agentDir: this.lastAgentDir,
+				})
+			: false;
+
+		this.pendingChanges++;
+		this.applyPluginToolFilters();
+		this.persist();
+
+		const label = nextOverride ?? `inherit (${server.exposure})`;
+		return {
+			ok: true,
+			exposure: tool.exposure,
+			message: `${tool.name} → ${label}${saved ? ` · ${writeScope} mcp.json` : ""}`,
+		};
+	}
+
+	setAllMcpServers(enabled: boolean): void {
+		for (const server of this.mcpServers) {
+			server.enabled = enabled;
+			if (enabled) this.disabledMcpServers.delete(server.name);
+			else this.disabledMcpServers.add(server.name);
+			const writeScope = this.resolveMcpWriteScope(server);
+			if (writeScope) {
+				writeMcpServerPatch(server.name, { enabled }, writeScope, {
+					cwd: this.lastCwd,
+					agentDir: this.lastAgentDir,
+				});
+			}
+		}
+		this.pendingChanges++;
+		this.applyPluginToolFilters();
+		this.persist();
+	}
+
+	setAllMcpTools(serverName: string, enabled: boolean): void {
+		const server = this.mcpServers.find((s) => s.name === serverName);
+		if (!server) return;
+		const updates: Array<readonly [string, McpExposureMode | undefined]> = [];
+		for (const tool of server.tools) {
+			if (!enabled) {
+				tool.enabled = false;
+				tool.explicitExposure = "hidden";
+				tool.exposure = "hidden";
+				this.disabledMcpTools.add(tool.fullName);
+				updates.push([tool.name, "hidden"]);
+			} else {
+				this.disabledMcpTools.delete(tool.fullName);
+				const nextOverride = server.exposure === "hidden" ? "direct" : undefined;
+				tool.explicitExposure = nextOverride;
+				tool.exposure = nextOverride ?? server.exposure;
+				tool.enabled = true;
+				updates.push([tool.name, nextOverride]);
+			}
+		}
+		const writeScope = this.resolveMcpWriteScope(server);
+		if (writeScope && updates.length > 0) {
+			writeMcpToolExposureBatch(server.name, updates, writeScope, {
+				cwd: this.lastCwd,
+				agentDir: this.lastAgentDir,
+			});
+		}
+		this.pendingChanges++;
+		this.applyPluginToolFilters();
+		this.persist();
+	}
+
 	private persist(): void {
 		this.onPersist({
 			disabledSkills: Array.from(this.disabledSkills),
 			disabledPlugins: Array.from(this.disabledPlugins),
+			disabledMcpServers: Array.from(this.disabledMcpServers),
+			disabledMcpTools: Array.from(this.disabledMcpTools),
 			skillScope: this.skillScope,
 			skillSort: this.skillSort,
+			mcpScope: this.mcpScope,
 		});
 	}
 }

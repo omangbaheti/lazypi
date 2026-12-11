@@ -35,6 +35,7 @@ import {
 import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
 import {
 	CHECKPOINT_FILTERS,
+	EXTENSIONS_TABS,
 	OUTPUT_TABS,
 	cycleItem,
 	getResizeRepeats,
@@ -147,6 +148,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private extFilterQuery = "";
 	private extInspectorFocused = false;
 	private extInspectorScroll = 0;
+	private mcpToolCursor = 0;
 	private lastExtInspectorMaxScroll = 0;
 	private lastExtInspectorViewportHeight = 20;
 	private lastExtInspectorSkillKey = "";
@@ -624,6 +626,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return this.extensions.getSkillSort?.() ?? "alpha";
 	}
 
+	private getMcpScope(): SkillConfigScope {
+		return this.extensions.getMcpScope?.() ?? "global";
+	}
+
+	private toggleMcpScope(): void {
+		const next: SkillConfigScope = this.getMcpScope() === "project" ? "global" : "project";
+		this.extensions.setMcpScope?.(next);
+		this.showToast(
+			`MCP scope → ${next === "project" ? "Project (.pi/mcp.json)" : "Global (~/.pi/agent/mcp.json)"}`,
+		);
+	}
+
+	private getSelectedMcpServer() {
+		const items = this.getFilteredExtensions();
+		const target = items[this.extCursor];
+		if (!target) return undefined;
+		return (this.extensions.getMcpServers?.() ?? []).find((s) => s.name === target.id);
+	}
+
 	private toggleSkillScope(): void {
 		const next: SkillConfigScope = this.getSkillScope() === "project" ? "global" : "project";
 		this.extensions.setSkillScope?.(next);
@@ -658,6 +679,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				? this.extensions.cycleSkill(target.id)
 				: this.extensions.toggleSkill(target.id);
 			this.showToast(res.message);
+		} else if (this.extensionsTab === "mcp") {
+			const res = this.extensions.toggleMcpServer?.(target.id);
+			if (res) this.showToast(res.message);
 		} else {
 			const res = this.extensions.togglePlugin(target.id);
 			this.showToast(res.message);
@@ -898,6 +922,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.tui.requestRender();
 				return;
 			}
+			if (this.activeFocus === "extensions" && this.extensionsTab === "mcp") {
+				if (this.extInspectorFocused) {
+					const srv = this.getSelectedMcpServer();
+					const tool = srv?.tools[this.mcpToolCursor];
+					if (srv && tool) {
+						const res = this.extensions.toggleMcpTool?.(srv.name, tool.name);
+						if (res) this.showToast(res.message);
+					}
+				} else {
+					this.toggleExtensionAt(this.extCursor);
+				}
+				this.tui.requestRender();
+				return;
+			}
 			this.cycleFocusOrder(1);
 			return;
 		}
@@ -947,7 +985,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (pane === "extensions") {
-			const nextTab: ExtensionsTab = this.extensionsTab === "skills" ? "plugins" : "skills";
+			const nextTab = cycleItem(EXTENSIONS_TABS, this.extensionsTab, delta);
+			this.extInspectorFocused = false;
 			this.selectExtensionsTab(nextTab);
 			return;
 		}
@@ -1080,6 +1119,71 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 
+		if (this.extensionsTab === "mcp" && this.extInspectorFocused) {
+			const srv = this.getSelectedMcpServer();
+			const tools = srv?.tools ?? [];
+			if (matchesKey(data, "escape")) {
+				this.extInspectorFocused = false;
+				this.tui.requestRender();
+				return;
+			}
+			if (lowerJCount > 0) {
+				if (tools.length > 0) {
+					this.mcpToolCursor = Math.min(tools.length - 1, this.mcpToolCursor + lowerJCount);
+				}
+				this.tui.requestRender();
+				return;
+			}
+			if (lowerKCount > 0) {
+				this.mcpToolCursor = Math.max(0, this.mcpToolCursor - lowerKCount);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "g") {
+				this.mcpToolCursor = 0;
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "G") {
+				this.mcpToolCursor = Math.max(0, tools.length - 1);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === " " || matchesKey(data, "space") || matchesKey(data, "enter")) {
+				const tool = tools[this.mcpToolCursor];
+				if (srv && tool) {
+					const res = this.extensions.toggleMcpTool?.(srv.name, tool.name);
+					if (res) this.showToast(res.message);
+				}
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "e") {
+				const tool = tools[this.mcpToolCursor];
+				if (srv && tool) {
+					const res = this.extensions.cycleMcpToolExposure?.(srv.name, tool.name);
+					if (res) this.showToast(res.message);
+				}
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "t") {
+				this.toggleMcpScope();
+				return;
+			}
+			if (ch === "a" && srv) {
+				this.extensions.setAllMcpTools?.(srv.name, true);
+				this.showToast(`Enabled all tools on ${srv.name}`);
+				return;
+			}
+			if (ch === "n" && srv) {
+				this.extensions.setAllMcpTools?.(srv.name, false);
+				this.showToast(`Disabled all tools on ${srv.name}`);
+				return;
+			}
+			return;
+		}
+
 		const items = this.getFilteredExtensions();
 		if (lowerJCount > 0) {
 			if (items.length > 0) {
@@ -1104,13 +1208,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (ch === "h" || ch === "l" || matchesKey(data, "left") || matchesKey(data, "right")) {
-			const nextTab: ExtensionsTab = this.extensionsTab === "skills" ? "plugins" : "skills";
+			const delta: -1 | 1 = ch === "h" || matchesKey(data, "left") ? -1 : 1;
+			const nextTab = cycleItem(EXTENSIONS_TABS, this.extensionsTab, delta);
 			this.extInspectorFocused = false;
 			this.selectExtensionsTab(nextTab);
 			return;
 		}
 		if (matchesKey(data, "enter")) {
-			if (this.extensionsTab === "skills") {
+			if (this.extensionsTab === "skills" || this.extensionsTab === "mcp") {
 				this.extInspectorFocused = true;
 				this.tui.requestRender();
 				return;
@@ -1142,14 +1247,30 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return;
 			}
 		}
+		if (this.extensionsTab === "mcp") {
+			if (ch === "t") {
+				this.toggleMcpScope();
+				return;
+			}
+			if (ch === "e") {
+				const target = items[this.extCursor];
+				if (target) {
+					const res = this.extensions.cycleMcpServerExposure?.(target.id);
+					if (res) this.showToast(res.message);
+				}
+				return;
+			}
+		}
 		if (ch === "a") {
 			if (this.extensionsTab === "skills") this.extensions.setAllSkills(true);
+			else if (this.extensionsTab === "mcp") this.extensions.setAllMcpServers?.(true);
 			else this.extensions.setAllPlugins(true);
 			this.showToast(`Enabled all ${this.extensionsTab}`);
 			return;
 		}
 		if (ch === "n") {
 			if (this.extensionsTab === "skills") this.extensions.setAllSkills(false);
+			else if (this.extensionsTab === "mcp") this.extensions.setAllMcpServers?.(false);
 			else this.extensions.setAllPlugins(false);
 			this.showToast(`Disabled all ${this.extensionsTab}`);
 		}
@@ -1605,6 +1726,24 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.focusPane("extensions");
 				this.toggleSkillSort();
 				return;
+			case "toggle_mcp_scope":
+				this.focusPane("extensions");
+				this.toggleMcpScope();
+				return;
+			case "select_mcp_tool": {
+				this.focusPane("extensions");
+				this.extInspectorFocused = true;
+				this.mcpToolCursor = action.toolIndex;
+				const srv = (this.extensions.getMcpServers?.() ?? []).find(
+					(s) => s.name === action.serverName,
+				);
+				const tool = srv?.tools[action.toolIndex];
+				if (srv && tool && action.toggle) {
+					const res = this.extensions.toggleMcpTool?.(srv.name, tool.name);
+					if (res) this.showToast(res.message);
+				}
+				return;
+			}
 			case "select_output_tab":
 				this.focusPane("output");
 				this.setOutputTab(action.tab);
@@ -1822,13 +1961,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				meta.askUserHeaders && meta.askUserHeaders.length > 0
 					? ` (${meta.askUserHeaders.join(" · ")})`
 					: "";
-			const spinGlyph =
-				STREAM_SPINNER_FRAMES[this.streamSpinnerFrame % STREAM_SPINNER_FRAMES.length]!;
 			const liveDot = meta.awaitingUserAnswer
 				? ` ${paint(`● awaiting answer${askHeaders}`, PALETTE.accent, PALETTE.bold)}`
-				: meta.streaming
-					? ` ${paint(`${spinGlyph} ${livePhase === "thinking" ? "thinking" : livePhase === "tool" ? "tool" : "streaming"}`, PALETTE.success, PALETTE.bold)}`
-					: "";
+				: "";
 			const leftMeta =
 				dockedAboveOverlay && meta.awaitingUserAnswer
 					? `${paint("? Ask User Question", PALETTE.accent, PALETTE.bold)}${askHeaders ? paint(askHeaders, PALETTE.ink) : ""}${toast}`
@@ -2303,6 +2438,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			extFilterQuery: this.extFilterQuery,
 			scopeMode: this.getSkillScope(),
 			sortMode: this.getSkillSort(),
+			mcpScopeMode: this.getMcpScope(),
 			hitRegions: this.hitRegions,
 		});
 		this.extCursor = res.extCursor;
@@ -2385,6 +2521,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				});
 			}
 			const res = renderExtensionInspector({
+				startX,
+				startY,
 				width,
 				height,
 				extensions: this.extensions,
@@ -2394,15 +2532,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				extInspectorFocused: this.extInspectorFocused,
 				extInspectorScroll: this.extInspectorScroll,
 				lastExtInspectorSkillKey: this.lastExtInspectorSkillKey,
+				mcpToolCursor: this.mcpToolCursor,
 				activeScope: this.getSkillScope(),
+				mcpScope: this.getMcpScope(),
 				sortMode: this.getSkillSort(),
 				markdown: this.markdown,
 				skillContentCache: this.skillContentCache,
+				hitRegions: this.hitRegions,
 			});
 			this.extInspectorScroll = res.extInspectorScroll;
 			this.lastExtInspectorMaxScroll = res.lastExtInspectorMaxScroll;
 			this.lastExtInspectorViewportHeight = res.lastExtInspectorViewportHeight;
 			this.lastExtInspectorSkillKey = res.lastExtInspectorSkillKey;
+			this.mcpToolCursor = res.mcpToolCursor;
 			return res.lines;
 		}
 
@@ -2712,16 +2854,39 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 									k("/", "filter"),
 									k("[/]", "tab"),
 								]
-					: width < 76
-						? [k("i", "prompt", true), k("Enter", "toggle"), k("[/]", "tab"), k("b", "hide")]
-						: [
-								k("i", "prompt", true),
-								k("Enter", "toggle"),
-								k("[/]", "tab"),
-								k("/", "filter"),
-								k("b", "collapse"),
-								k("z", "zen"),
-							];
+					: this.extensionsTab === "mcp"
+						? this.extInspectorFocused
+							? width < 76
+								? [k("Esc", "servers", true), k("Space", "toggle"), k("e", "exp"), k("a/n", "all")]
+								: [
+										k("Esc", "back to [3]", true),
+										k("j/k", "tool"),
+										k("Space/Tab", "toggle tool"),
+										k("e", "exposure"),
+										k("a/n", "all/none"),
+										k("t", "scope"),
+									]
+							: width < 76
+								? [k("Space", "toggle", true), k("Enter", "tools"), k("e", "exp"), k("[/]", "tab")]
+								: [
+										k("Space/Tab", "toggle server", true),
+										k("Enter", "manage tools"),
+										k("e", "exposure"),
+										k("t", "scope"),
+										k("a/n", "all/none"),
+										k("/", "filter"),
+										k("[/]", "tab"),
+									]
+						: width < 76
+							? [k("i", "prompt", true), k("Enter", "toggle"), k("[/]", "tab"), k("b", "hide")]
+							: [
+									k("i", "prompt", true),
+									k("Enter", "toggle"),
+									k("[/]", "tab"),
+									k("/", "filter"),
+									k("b", "collapse"),
+									k("z", "zen"),
+								];
 		} else if (this.activeFocus === "output" && this.outputTab === "diff") {
 			items =
 				this.diffSubFocus === "diff"

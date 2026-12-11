@@ -10,21 +10,46 @@ import type { Checkpoint, FuzzyCommandSuggestion } from "./types.ts";
 
 export const STREAM_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 
+const STREAM_WAVE_POSITIONS = [
+	[0],
+	[0, 1],
+	[1, 2],
+	[2, 3],
+	[3, 4],
+	[4],
+	[3, 4],
+	[2, 3],
+	[1, 2],
+	[0, 1],
+] as const;
+
 export function formatStreamingBadge(
 	phase: Checkpoint["livePhase"] | undefined,
 	frameIndex: number,
 	compact = false,
 ): string {
-	const spinner = STREAM_SPINNER_FRAMES[((frameIndex % STREAM_SPINNER_FRAMES.length) + STREAM_SPINNER_FRAMES.length) % STREAM_SPINNER_FRAMES.length]!;
-	const color = phase === "thinking" ? PALETTE.accent : phase === "tool" ? PALETTE.info : PALETTE.success;
+	const safeIdx =
+		((frameIndex % STREAM_SPINNER_FRAMES.length) + STREAM_SPINNER_FRAMES.length) %
+		STREAM_SPINNER_FRAMES.length;
+	const spinner = STREAM_SPINNER_FRAMES[safeIdx]!;
+	const activeCells = STREAM_WAVE_POSITIONS[safeIdx % STREAM_WAVE_POSITIONS.length]!;
+	const color =
+		phase === "thinking" ? PALETTE.accent : phase === "tool" ? PALETTE.info : PALETTE.success;
 	const label =
 		phase === "thinking"
 			? "thinking"
 			: phase === "tool"
 				? "running tool"
 				: "streaming";
+
+	let wave = "";
+	for (let i = 0; i < 5; i++) {
+		wave += activeCells.includes(i as never)
+			? paint("▰", color, PALETTE.bold)
+			: paint("▱", PALETTE.inkMuted);
+	}
 	const suffix = compact ? "" : paint(" · Ctrl+C stop", PALETTE.inkMuted);
-	return `${paint(spinner, color, PALETTE.bold)} ${paint(label, color, PALETTE.bold)}${suffix}`;
+	return `${paint(spinner, color, PALETTE.bold)} ${wave} ${paint(label, color, PALETTE.bold)}${suffix}`;
 }
 
 const MODIFY_OTHER_KEYS_RE = /^\x1b\[27;(\d+);(\d+)~$/;
@@ -412,7 +437,7 @@ export class PromptInput {
 			}
 		}
 
-		const streamingRight =
+		const streamingLeft =
 			options.streaming && !options.awaitingUserAnswer
 				? formatStreamingBadge(options.streamingPhase, options.spinnerFrame ?? 0, width < 68)
 				: undefined;
@@ -420,7 +445,7 @@ export class PromptInput {
 		const inputRow = fillRow(` ${chevron}${inputDisplay}`, "", innerW);
 		return renderBoxPane({
 			title: "",
-			rightRich: streamingRight,
+			titleRich: streamingLeft,
 			width,
 			height: 3,
 			focused: options.focused,

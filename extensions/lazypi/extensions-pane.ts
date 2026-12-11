@@ -2,11 +2,13 @@ import { fuzzyMatch, truncateToWidth } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, padRight, paint, renderBoxPane, wrapPlain } from "./ansi.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
+import { formatMcpExposureShort } from "./mcp-store.ts";
 import { readFileHead } from "./skill-groups.ts";
 import { formatSkillStateLabel } from "./supi-skills-store.ts";
 import type {
 	ExtensionsTab,
 	HitRegion,
+	McpExposureMode,
 	SkillConfigScope,
 	SkillInvocationState,
 	SkillSortMode,
@@ -24,6 +26,10 @@ export interface FilteredExtensionItem {
 	groupColor?: string;
 	state?: SkillInvocationState;
 	stateSource?: SkillStateSource;
+	mcpConnected?: boolean;
+	mcpExposure?: McpExposureMode;
+	mcpToolCount?: number;
+	mcpEnabledToolCount?: number;
 }
 
 export function getFilteredExtensions(
@@ -61,6 +67,35 @@ export function getFilteredExtensions(
 			});
 		}
 		return filtered.sort((a, b) => a.name.localeCompare(b.name));
+	}
+	if (extensionsTab === "mcp") {
+		const servers = extensions.getMcpServers?.() ?? [];
+		const items: FilteredExtensionItem[] = servers.map((srv) => {
+			let enabledTools = 0;
+			for (const t of srv.tools) {
+				if (t.enabled) enabledTools++;
+			}
+			return {
+				id: srv.name,
+				name: srv.name,
+				scope: srv.scope,
+				enabled: srv.enabled,
+				description: srv.description || srv.endpoint,
+				mcpConnected: srv.connected,
+				mcpExposure: srv.exposure,
+				mcpToolCount: srv.tools.length,
+				mcpEnabledToolCount: enabledTools,
+			};
+		});
+		if (!q) return items;
+		return items.filter((item, idx) => {
+			const srv = servers[idx];
+			return (
+				fuzzyMatch(q, item.name.toLowerCase()).matches ||
+				item.description.toLowerCase().includes(q) ||
+				Boolean(srv?.tools.some((t) => t.name.toLowerCase().includes(q)))
+			);
+		});
 	}
 	const items: FilteredExtensionItem[] = extensions.getPlugins().map((p) => ({
 		id: p.id,
@@ -128,6 +163,7 @@ export function renderExtensionsPane(options: {
 	extFilterQuery: string;
 	scopeMode: SkillConfigScope;
 	sortMode: SkillSortMode;
+	mcpScopeMode?: SkillConfigScope;
 	hitRegions: HitRegion[];
 }): RenderExtensionsPaneResult {
 	const {
@@ -145,10 +181,13 @@ export function renderExtensionsPane(options: {
 		extFilterQuery,
 		scopeMode,
 		sortMode,
+		mcpScopeMode = "global",
 		hitRegions,
 	} = options;
-	const sLabel = "Skills";
-	const pLabel = "Plugins";
+	const compactTabs = width < 33;
+	const sLabel = compactTabs ? "Skl" : "Skills";
+	const pLabel = compactTabs ? "Plg" : "Plugins";
+	const mLabel = "MCP";
 
 	if (collapsible && extensionsCollapsed) {
 		hitRegions.push({
@@ -160,7 +199,7 @@ export function renderExtensionsPane(options: {
 		});
 		return {
 			lines: renderBoxPane({
-				title: `▸ [3] Skills - Plugins`,
+				title: `▸ [3] Skills - Plugins - MCP`,
 				rightLabel: `${counts.enabledSkills}/${counts.totalSkills} · b`,
 				width,
 				height: 1,
@@ -186,9 +225,13 @@ export function renderExtensionsPane(options: {
 			? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
 			: paint(label, PALETTE.inkMuted);
 	const prefix = "[3]";
-	const sepRaw = " - ";
+	const sepRaw = compactTabs ? "-" : " - ";
 	const sep = paint(sepRaw, PALETTE.border);
-	const titleRich = `${paint(prefix, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${mkExtTab(sLabel, extensionsTab === "skills")}${sep}${mkExtTab(pLabel, extensionsTab === "plugins")}`;
+	const titleRich =
+		`${paint(prefix, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ` +
+		`${mkExtTab(sLabel, extensionsTab === "skills")}${sep}` +
+		`${mkExtTab(pLabel, extensionsTab === "plugins")}${sep}` +
+		`${mkExtTab(mLabel, extensionsTab === "mcp")}`;
 
 	let tx = 3 + prefix.length + 1;
 	hitRegions.push({
@@ -205,6 +248,14 @@ export function renderExtensionsPane(options: {
 		width: pLabel.length,
 		height: 1,
 		action: { type: "select_ext_tab", tab: "plugins" },
+	});
+	tx += pLabel.length + sepRaw.length;
+	hitRegions.push({
+		x: tx,
+		y: startY,
+		width: mLabel.length,
+		height: 1,
+		action: { type: "select_ext_tab", tab: "mcp" },
 	});
 	if (collapsible) {
 		hitRegions.push({
@@ -248,6 +299,23 @@ export function renderExtensionsPane(options: {
 		rowOffsetY++;
 	}
 
+	// MCP scope (Global/Project mcp.json) compact clickable toolbar
+	if (extensionsTab === "mcp" && height >= 5) {
+		const scopeRaw = mcpScopeMode === "project" ? "Project" : "Global";
+		const enabledCount = extItems.filter((it) => it.enabled).length;
+		const leftBar = ` ${paint(scopeRaw, PALETTE.accent, PALETTE.bold)}${paint(" (t)", PALETTE.inkMuted)}`;
+		const rightBar = `${paint(`${enabledCount}/${extItems.length} on`, PALETTE.info)} `;
+		extBody.push(fillRow(leftBar, rightBar, extInnerW));
+		hitRegions.push({
+			x: 1,
+			y: startY + rowOffsetY,
+			width: Math.max(10, Math.floor(extInnerW / 2)),
+			height: 1,
+			action: { type: "toggle_mcp_scope" },
+		});
+		rowOffsetY++;
+	}
+
 	if (extFilterMode || extFilterQuery) {
 		const filterText = extFilterQuery || "filter…";
 		extBody.push(
@@ -263,7 +331,14 @@ export function renderExtensionsPane(options: {
 	const listSpace = Math.max(1, height - 2 - (rowOffsetY - 1));
 
 	if (extItems.length === 0) {
-		extBody.push(paint(" No matches", PALETTE.inkMuted));
+		extBody.push(
+			paint(
+				extensionsTab === "mcp" && !extFilterQuery
+					? " No MCP servers in mcp.json"
+					: " No matches",
+				PALETTE.inkMuted,
+			),
+		);
 	} else if (extensionsTab === "skills") {
 		type SkillDisplayRow =
 			| { kind: "header"; group: string; color: string; count: number }
@@ -390,6 +465,75 @@ export function renderExtensionsPane(options: {
 				action: { type: "select_ext_row", index: itemIdx, toggle: true },
 			});
 		}
+	} else if (extensionsTab === "mcp") {
+		if (extCursor < extScroll) extScroll = extCursor;
+		if (extCursor >= extScroll + listSpace) {
+			extScroll = extCursor - listSpace + 1;
+		}
+		extScroll = Math.max(0, Math.min(extScroll, Math.max(0, extItems.length - listSpace)));
+		for (let i = 0; i < listSpace; i++) {
+			const realIdx = extScroll + i;
+			const item = extItems[realIdx];
+			if (!item) break;
+			const isSelRow = realIdx === extCursor;
+			const isCur = isFocused && isSelRow;
+			const glyphPlain = !item.enabled ? "○" : item.mcpConnected ? "●" : "◐";
+			const toolCount = item.mcpToolCount ?? 0;
+			const enabledToolCount = item.mcpEnabledToolCount ?? 0;
+			const expTag = item.mcpExposure ? formatMcpExposureShort(item.mcpExposure) : "cm";
+			const rightPlain = !item.enabled
+				? "off "
+				: toolCount > 0
+					? `${enabledToolCount}/${toolCount}t·${expTag} `
+					: `${expTag} `;
+
+			if (isCur) {
+				const leftPlain = ` ${glyphPlain} ${item.name}`;
+				const fitted =
+					extInnerW >= 22
+						? fillRow(leftPlain, rightPlain, extInnerW)
+						: padRight(truncateToWidth(leftPlain, extInnerW, "…"), extInnerW);
+				extBody.push(`${PALETTE.inverse}${PALETTE.bold}${fitted}${PALETTE.reset}`);
+			} else {
+				const glyphStyled = !item.enabled
+					? paint(glyphPlain, PALETTE.danger)
+					: item.mcpConnected
+						? paint(glyphPlain, PALETTE.success, PALETTE.bold)
+						: paint(glyphPlain, PALETTE.accent);
+				const nameStyled = !item.enabled
+					? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
+					: isSelRow && extInspectorFocused
+						? paint(item.name, PALETTE.accent, PALETTE.bold)
+						: paint(item.name, PALETTE.ink);
+				const lead = isSelRow && extInspectorFocused ? paint("▌", PALETTE.accent) : " ";
+				const leftStyled = `${lead}${glyphStyled} ${nameStyled}`;
+				const rightStyled =
+					extInnerW >= 22
+						? paint(rightPlain, !item.enabled ? PALETTE.inkMuted : PALETTE.info)
+						: "";
+				extBody.push(
+					rightStyled
+						? fillRow(leftStyled, rightStyled, extInnerW)
+						: padRight(truncateToWidth(leftStyled, extInnerW, "…"), extInnerW),
+				);
+			}
+
+			const rowY = startY + rowOffsetY + i;
+			hitRegions.push({
+				x: 1,
+				y: rowY,
+				width: extInnerW,
+				height: 1,
+				action: { type: "select_ext_row", index: realIdx, toggle: false },
+			});
+			hitRegions.push({
+				x: 1,
+				y: rowY,
+				width: 4,
+				height: 1,
+				action: { type: "select_ext_row", index: realIdx, toggle: true },
+			});
+		}
 	} else {
 		if (extCursor < extScroll) extScroll = extCursor;
 		if (extCursor >= extScroll + listSpace) {
@@ -437,7 +581,7 @@ export function renderExtensionsPane(options: {
 	const counter = extItems.length > 0 ? `${extCursor + 1} of ${extItems.length}` : undefined;
 	return {
 		lines: renderBoxPane({
-			title: "[3] Skills - Plugins",
+			title: "[3] Skills - Plugins - MCP",
 			titleRich,
 			rightLabel: collapsible ? "b" : undefined,
 			bottomRight: counter ? paint(counter, isFocused ? PALETTE.accent : PALETTE.inkMuted) : undefined,
@@ -457,9 +601,12 @@ export interface RenderExtensionInspectorResult {
 	lastExtInspectorMaxScroll: number;
 	lastExtInspectorViewportHeight: number;
 	lastExtInspectorSkillKey: string;
+	mcpToolCursor: number;
 }
 
 export function renderExtensionInspector(options: {
+	startX: number;
+	startY: number;
 	width: number;
 	height: number;
 	extensions: ExtensionsManager;
@@ -469,12 +616,17 @@ export function renderExtensionInspector(options: {
 	extInspectorFocused: boolean;
 	extInspectorScroll: number;
 	lastExtInspectorSkillKey: string;
+	mcpToolCursor: number;
 	activeScope: SkillConfigScope;
+	mcpScope: SkillConfigScope;
 	sortMode: SkillSortMode;
 	markdown: TranscriptMarkdownRenderer;
 	skillContentCache: Map<string, string>;
+	hitRegions: HitRegion[];
 }): RenderExtensionInspectorResult {
 	const {
+		startX,
+		startY,
 		width,
 		height,
 		extensions,
@@ -483,9 +635,11 @@ export function renderExtensionInspector(options: {
 		extCursor,
 		extInspectorFocused,
 		activeScope,
+		mcpScope,
 		sortMode,
 		markdown,
 		skillContentCache,
+		hitRegions,
 	} = options;
 	const innerW = width - 2;
 	const viewportH = Math.max(1, height - 2);
@@ -596,6 +750,198 @@ export function renderExtensionInspector(options: {
 			lastExtInspectorMaxScroll: maxScroll,
 			lastExtInspectorViewportHeight: viewportH,
 			lastExtInspectorSkillKey: skillKey,
+			mcpToolCursor: options.mcpToolCursor,
+		};
+	}
+
+	if (extensionsTab === "mcp") {
+		const servers = extensions.getMcpServers?.() ?? [];
+		const cur = filteredItems[extCursor];
+		const full = cur ? servers.find((s) => s.name === cur.id) : undefined;
+		const serverKey = full ? `mcp:${full.name}` : "mcp:";
+		let mcpToolCursor =
+			serverKey !== options.lastExtInspectorSkillKey ? 0 : options.mcpToolCursor;
+		let extInspectorScroll =
+			serverKey !== options.lastExtInspectorSkillKey ? 0 : options.extInspectorScroll;
+
+		if (!full) {
+			lines.push(
+				"",
+				paint("  No MCP server selected.", PALETTE.inkMuted),
+				"",
+				paint(
+					"  Add servers via `pi mcp add <name> ...` or edit ~/.pi/agent/mcp.json",
+					PALETTE.inkMuted,
+				),
+			);
+			return {
+				lines: renderBoxPane({
+					title: "[4] MCP",
+					width,
+					height,
+					focused: extInspectorFocused,
+					lines,
+				}),
+				extInspectorScroll: 0,
+				lastExtInspectorMaxScroll: 0,
+				lastExtInspectorViewportHeight: viewportH,
+				lastExtInspectorSkillKey: serverKey,
+				mcpToolCursor: 0,
+			};
+		}
+
+		const tools = full.tools;
+		mcpToolCursor = Math.max(0, Math.min(mcpToolCursor, Math.max(0, tools.length - 1)));
+		const enabledToolCount = tools.filter((t) => t.enabled).length;
+
+		const statusBadge = !full.enabled
+			? paint("○ disabled", PALETTE.danger, PALETTE.bold)
+			: full.connected
+				? paint("● connected", PALETTE.success, PALETTE.bold)
+				: paint("◐ enabled (reload to connect)", PALETTE.accent, PALETTE.bold);
+		const expBadge = paint(`[${full.exposure}]`, PALETTE.info, PALETTE.bold);
+
+		const headerLines: string[] = [
+			"",
+			`  ${paint(full.name, PALETTE.ink, PALETTE.bold)}  ${statusBadge}  ${expBadge}`,
+			`  ${paint("─".repeat(Math.max(4, innerW - 4)), PALETTE.border)}`,
+		];
+		if (full.description) {
+			for (const dl of wrapPlain(full.description, Math.max(12, innerW - 4)).slice(0, 2)) {
+				headerLines.push(`  ${paint(dl, PALETTE.ink)}`);
+			}
+		}
+		headerLines.push(
+			`  ${paint("endpoint ", PALETTE.inkMuted)}${paint(`${full.transport} · ${full.endpoint}`, PALETTE.ink)}`,
+			`  ${paint("config   ", PALETTE.inkMuted)}${paint(
+				mcpScope === "project"
+					? `${full.scope} (editing .pi/mcp.json)`
+					: `${full.scope} (editing ~/.pi/agent/mcp.json)`,
+				PALETTE.accent,
+			)}`,
+			`  ${paint("controls ", PALETTE.inkMuted)}${paint("Space/Tab", PALETTE.accent, PALETTE.bold)} ${paint("toggle · ", PALETTE.inkMuted)}${paint("e", PALETTE.accent, PALETTE.bold)} ${paint("exposure · ", PALETTE.inkMuted)}${paint("a/n", PALETTE.accent, PALETTE.bold)} ${paint("all/none · ", PALETTE.inkMuted)}${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("scope", PALETTE.inkMuted)}`,
+			"",
+			`  ${paint(`Tools (${enabledToolCount}/${tools.length})`, PALETTE.info, PALETTE.bold)}${full.estimatedTokens > 0 ? paint(` · ~${full.estimatedTokens} tokens`, PALETTE.inkMuted) : ""}`,
+			`  ${paint("─".repeat(Math.max(4, innerW - 4)), PALETTE.border)}`,
+		);
+
+		const selectedTool = tools[mcpToolCursor];
+		const descReserve = selectedTool ? 3 : 0;
+		const toolListHeight = Math.max(1, viewportH - headerLines.length - descReserve);
+
+		if (tools.length === 0) {
+			headerLines.push(
+				paint(
+					full.enabled
+						? "  (No tools loaded yet — run /reload or /mcp to connect this server)"
+						: "  (Server is disabled — press Space/Tab in [3] to enable, then /reload)",
+					PALETTE.inkMuted,
+				),
+			);
+			return {
+				lines: renderBoxPane({
+					title: `[4] MCP · ${full.name}`,
+					bottomRight: paint(
+						extInspectorFocused ? "Esc back to [3]" : "Space toggle · e exposure",
+						extInspectorFocused ? PALETTE.accent : PALETTE.inkMuted,
+					),
+					width,
+					height,
+					focused: extInspectorFocused,
+					lines: headerLines.slice(0, viewportH),
+				}),
+				extInspectorScroll: 0,
+				lastExtInspectorMaxScroll: 0,
+				lastExtInspectorViewportHeight: toolListHeight,
+				lastExtInspectorSkillKey: serverKey,
+				mcpToolCursor: 0,
+			};
+		}
+
+		if (mcpToolCursor < extInspectorScroll) extInspectorScroll = mcpToolCursor;
+		if (mcpToolCursor >= extInspectorScroll + toolListHeight) {
+			extInspectorScroll = mcpToolCursor - toolListHeight + 1;
+		}
+		const maxScroll = Math.max(0, tools.length - toolListHeight);
+		extInspectorScroll = Math.max(0, Math.min(maxScroll, extInspectorScroll));
+
+		const bodyLines: string[] = [...headerLines];
+		const toolStartRowY = startY + 1 + headerLines.length;
+
+		for (let i = 0; i < toolListHeight; i++) {
+			const idx = extInspectorScroll + i;
+			const tool = tools[idx];
+			if (!tool) break;
+			const isCur = extInspectorFocused && idx === mcpToolCursor;
+			const effectiveOn = full.enabled && tool.enabled;
+			const boxStr = tool.enabled ? "[x]" : "[ ]";
+			const expShort = formatMcpExposureShort(tool.exposure);
+			const overrideMark = tool.explicitExposure ? "*" : "";
+			const tokStr = tool.estimatedTokens > 0 ? ` ~${tool.estimatedTokens}t` : "";
+			const roMark = tool.destructive ? " !" : tool.readOnly ? " ro" : "";
+			const rightPlain = `${expShort}${overrideMark}${roMark}${tokStr} `;
+
+			if (isCur) {
+				const row = fillRow(`  ${boxStr} ${tool.name}`, rightPlain, innerW);
+				bodyLines.push(`${PALETTE.inverse}${PALETTE.bold}${row}${PALETTE.reset}`);
+			} else {
+				const check = effectiveOn
+					? paint(boxStr, PALETTE.success, PALETTE.bold)
+					: tool.enabled
+						? paint(boxStr, PALETTE.inkMuted)
+						: paint(boxStr, PALETTE.danger);
+				const nameStyled = effectiveOn
+					? paint(tool.name, PALETTE.ink)
+					: paint(tool.name, PALETTE.inkMuted, PALETTE.strike);
+				const expColor =
+					tool.exposure === "hidden"
+						? PALETTE.danger
+						: tool.exposure === "direct"
+							? PALETTE.success
+							: tool.exposure === "deferred"
+								? PALETTE.accent
+								: PALETTE.info;
+				const rightStyled = `${paint(`${expShort}${overrideMark}`, expColor)}${paint(`${roMark}${tokStr} `, PALETTE.inkMuted)}`;
+				bodyLines.push(fillRow(`  ${check} ${nameStyled}`, rightStyled, innerW));
+			}
+
+			hitRegions.push({
+				x: startX + 1,
+				y: toolStartRowY + i,
+				width: innerW,
+				height: 1,
+				action: { type: "select_mcp_tool", serverName: full.name, toolIndex: idx, toggle: true },
+			});
+		}
+
+		if (selectedTool && bodyLines.length < viewportH) {
+			bodyLines.push(`  ${paint("─".repeat(Math.max(4, innerW - 4)), PALETTE.border)}`);
+			for (const dl of wrapPlain(
+				`${selectedTool.fullName}: ${selectedTool.description}`,
+				Math.max(12, innerW - 4),
+			).slice(0, Math.max(1, viewportH - bodyLines.length))) {
+				bodyLines.push(`  ${paint(dl, PALETTE.inkMuted)}`);
+			}
+		}
+
+		const bottomMeta = extInspectorFocused
+			? `Esc back to [3] · ${mcpToolCursor + 1}/${tools.length}`
+			: `Enter tools (${enabledToolCount}/${tools.length})`;
+
+		return {
+			lines: renderBoxPane({
+				title: `[4] MCP · ${full.name}`,
+				bottomRight: paint(bottomMeta, extInspectorFocused ? PALETTE.accent : PALETTE.inkMuted),
+				width,
+				height,
+				focused: extInspectorFocused,
+				lines: bodyLines,
+			}),
+			extInspectorScroll,
+			lastExtInspectorMaxScroll: maxScroll,
+			lastExtInspectorViewportHeight: toolListHeight,
+			lastExtInspectorSkillKey: serverKey,
+			mcpToolCursor,
 		};
 	}
 
@@ -637,5 +983,6 @@ export function renderExtensionInspector(options: {
 		lastExtInspectorMaxScroll: 0,
 		lastExtInspectorViewportHeight: viewportH,
 		lastExtInspectorSkillKey: options.lastExtInspectorSkillKey,
+		mcpToolCursor: options.mcpToolCursor,
 	};
 }
