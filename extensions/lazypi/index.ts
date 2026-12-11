@@ -6,6 +6,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
 	fuzzyMatch,
+	type Component,
 	type EditorComponent,
 	type OverlayHandle,
 	type TUI,
@@ -32,20 +33,53 @@ import type {
 } from "./types.ts";
 import { LazyPiWorkspaceView } from "./workspace-view.ts";
 
-const INTERACTIVE_DIALOG_COMMANDS = new Set([
-	"/settings",
-	"/tree",
-	"/fork",
-	"/resume",
-	"/mcp",
-	"/plugins",
-	"/open-tui",
-	"/scoped-models",
-	"/model",
-	"/hotkeys",
-	"/changelog",
-	"/session",
-]);
+function findParentContainer(
+	root: unknown,
+	target: unknown,
+	visited = new Set<unknown>(),
+): { children: Component[] } | undefined {
+	if (!root || typeof root !== "object" || visited.has(root)) return undefined;
+	visited.add(root);
+	const obj = root as Record<string, unknown>;
+	if (Array.isArray(obj.children)) {
+		if (obj.children.includes(target)) {
+			return obj as { children: Component[] };
+		}
+		for (const child of obj.children) {
+			const hit = findParentContainer(child, target, visited);
+			if (hit) return hit;
+		}
+	}
+	if (Array.isArray(obj.items)) {
+		for (const item of obj.items) {
+			if (item && typeof item === "object" && "component" in item) {
+				const hit = findParentContainer(
+					(item as { component: unknown }).component,
+					target,
+					visited,
+				);
+				if (hit) return hit;
+			}
+		}
+	}
+	if (obj.child && typeof obj.child === "object") {
+		const hit = findParentContainer(obj.child, target, visited);
+		if (hit) return hit;
+	}
+	return undefined;
+}
+
+function inferSubmenuTitle(component: Component, fallbackTitle: string): string {
+	const ctorName = component.constructor?.name ?? "";
+	if (/SettingsSelector/i.test(ctorName)) return "/settings";
+	if (/ModelSelector/i.test(ctorName)) return "/model";
+	if (/ScopedModels|ModelsSelector/i.test(ctorName)) return "/scoped-models";
+	if (/TreeSelector/i.test(ctorName)) return "/tree";
+	if (/SessionSelector/i.test(ctorName)) return "/resume";
+	if (/UserMessageSelector/i.test(ctorName)) return "/fork";
+	if (/LoginDialog|OAuth/i.test(ctorName)) return "/login";
+	return fallbackTitle || "Submenu";
+}
 
 function formatCwdLabel(cwd: string): string {
 	const home = process.env.HOME;
@@ -75,15 +109,72 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let overlayTui: TUI | undefined;
 	let view: LazyPiWorkspaceView | undefined;
 	let zenMode = config.zenMode;
-	let suspendedForDialog = false;
 	let isStreaming = false;
 	let gitSummary: GitSummary = emptyGitSummary();
 	let capturedEditor: EditorComponent | undefined;
+	let editorContainer: { children: Component[] } | undefined;
+	let lastSubmenuCommand = "";
 	let autocompleteInstalled = false;
 	let editorHookInstalled = false;
 	let inputGuardInstalled = false;
+
+	const resolveEditorContainer = (): { children: Component[] } | undefined => {
+		if (editorContainer) return editorContainer;
+		if (!overlayTui || !capturedEditor) return undefined;
+		editorContainer = findParentContainer(overlayTui, capturedEditor);
+		return editorContainer;
+	};
+
+	const getActiveSubmenu = (): { component: Component; title: string } | undefined => {
+		const container = resolveEditorContainer();
+		if (!container) return undefined;
+		const active = container.children.find((c) => c !== capturedEditor);
+		if (!active) return undefined;
+		return {
+			component: active,
+			title: inferSubmenuTitle(active, lastSubmenuCommand),
+		};
+	};
+
+	const hasOtherVisibleOverlay = (): boolean => {
+		if (!overlayTui) return false;
+		const tuiAny = overlayTui as unknown as {
+			overlayStack?: Array<{ component: unknown; hidden?: boolean }>;
+		};
+		const stack = tuiAny.overlayStack;
+		if (!Array.isArray(stack)) return false;
+		return stack.some((entry) => entry.component !== view && !entry.hidden);
+	};
 	let mountTimer: ReturnType<typeof setTimeout> | undefined;
 	let gitRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let streamRenderTimer: ReturnType<typeof setTimeout> | undefined;
+	let lastStreamRenderAt = 0;
+
+	const flushStreamRender = () => {
+		if (streamRenderTimer) {
+			clearTimeout(streamRenderTimer);
+			streamRenderTimer = undefined;
+		}
+		lastStreamRenderAt = Date.now();
+		view?.onCheckpointsChanged();
+	};
+
+	const scheduleStreamRender = () => {
+		const now = Date.now();
+		const elapsed = now - lastStreamRenderAt;
+		// Render immediately on first token or if >=33ms (~30fps) since last frame
+		if (elapsed >= 33) {
+			flushStreamRender();
+			return;
+		}
+		if (!streamRenderTimer) {
+			streamRenderTimer = setTimeout(() => {
+				streamRenderTimer = undefined;
+				lastStreamRenderAt = Date.now();
+				view?.onCheckpointsChanged();
+			}, 33 - elapsed);
+		}
+	};
 
 	const refreshGitNow = async (ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
@@ -157,13 +248,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	const applyOverlayVisibility = () => {
 		if (!overlayHandle) return;
-		// Zen mode stays inside LazyPi (collapsing sidebar panels 1, 2, 3);
-		// only hide the overlay while a native Pi dialog / prompt is open.
-		const shouldHide = suspendedForDialog;
-		overlayHandle.setHidden(shouldHide);
-		if (shouldHide) {
-			overlayHandle.unfocus();
-		} else {
+		// LazyPi stays visible at all times (including in Zen mode and when Pi submenus open —
+		// submenus render directly inside LazyPi's framed modal, and higher extension overlays
+		// stack natively on top of LazyPi).
+		overlayHandle.setHidden(false);
+		if (!getActiveSubmenu() && !hasOtherVisibleOverlay()) {
 			overlayHandle.focus();
 		}
 		overlayTui?.requestRender();
@@ -259,18 +348,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 
 		// 4. Built-in / extension slash commands via Pi's real editor.onSubmit
+		//    Submenus (/settings, /model, /tree, /resume, /supi-settings, etc.) mount into
+		//    Pi's editorContainer and render directly inside LazyPi's framed modal!
 		if (text.startsWith("/") || text.startsWith("!")) {
-			const cmdHead = text.split(/\s+/)[0] ?? "";
-			const needsDialog = INTERACTIVE_DIALOG_COMMANDS.has(cmdHead);
-			if (needsDialog && overlayHandle) {
-				suspendedForDialog = true;
-				applyOverlayVisibility();
-			}
+			lastSubmenuCommand = text.split(/\s+/)[0] ?? text;
+			resolveEditorContainer();
 			if (capturedEditor?.onSubmit) {
 				capturedEditor.onSubmit(text);
-				if (needsDialog) {
-					view?.showToast(`Ran ${cmdHead}`);
-				}
+				overlayTui?.requestRender();
 				return;
 			}
 		}
@@ -363,6 +448,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 							},
 							onRequestExit: () => {
 								lastCtx?.shutdown();
+							},
+							getActiveSubmenu: () => getActiveSubmenu(),
+							onSubmenuClosed: () => {
+								lastSubmenuCommand = "";
+								if (overlayHandle && !hasOtherVisibleOverlay()) {
+									overlayHandle.focus();
+								}
+								void refreshAll();
 							},
 							getSessionMeta: () => {
 								const c = lastCtx;
@@ -567,22 +660,23 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 
 		// 2. Guard against focus theft by extensions (like pi-open-tui) calling setEditorComponent()
-		//    while LazyPi's full-screen overlay is visible on top of the editor!
+		//    while LazyPi's full-screen overlay is visible on top of the editor — WITHOUT ever
+		//    stealing focus from an open Pi submenu (/settings, /model, etc.) or extension overlay!
 		if (ctx.hasUI && ctx.mode === "tui" && !inputGuardInstalled) {
 			inputGuardInstalled = true;
 			ctx.ui.onTerminalInput?.(() => {
 				if (
-					!suspendedForDialog &&
 					overlayHandle &&
 					!overlayHandle.isHidden() &&
-					!overlayHandle.isFocused()
+					!overlayHandle.isFocused() &&
+					!getActiveSubmenu() &&
+					!hasOtherVisibleOverlay()
 				) {
-					// Only reclaim focus if focus fell back to the hidden underlying editor
 					const tuiAny = overlayTui as unknown as {
 						getFocusedComponent?: () => unknown;
 					};
 					const focused = tuiAny?.getFocusedComponent?.();
-					if (!focused || focused === capturedEditor || "setText" in (focused as object)) {
+					if (!focused || focused === capturedEditor) {
 						overlayHandle.focus();
 					}
 				}
@@ -656,7 +750,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		lastCtx = ctx;
 		isStreaming = false;
 		checkpoints.onAgentEnd();
-		view?.onCheckpointsChanged();
+		flushStreamRender();
 		updateZenStatusBar(ctx);
 		void readGitSummary(ctx.cwd).then((g) => {
 			gitSummary = g;
@@ -681,19 +775,22 @@ export default function lazypi(pi: ExtensionAPI): void {
 								.join("\n")
 						: "";
 			checkpoints.onUserPrompt(text);
-			view?.onCheckpointsChanged();
+			view?.onNewTurnStarted();
 			updateZenStatusBar();
 		} else if (msg?.role === "assistant") {
-			checkpoints.onAssistantUpdate(msg.content);
-			view?.onCheckpointsChanged();
+			checkpoints.onAssistantStart(msg.content);
+			flushStreamRender();
 		}
 	});
 
 	pi.on("message_update", async (event) => {
 		const msg = event.message as unknown as Record<string, unknown>;
 		if (msg?.role === "assistant") {
-			checkpoints.onAssistantUpdate(msg.content);
-			view?.onCheckpointsChanged();
+			checkpoints.onAssistantUpdate(
+				msg.content,
+				event.assistantMessageEvent as unknown as Record<string, unknown> | undefined,
+			);
+			scheduleStreamRender();
 		}
 	});
 
@@ -703,8 +800,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 			checkpoints.onAssistantEnd(
 				msg.content,
 				msg.usage as { totalTokens?: number; cost?: { total?: number } } | undefined,
+				{
+					stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
+					errorMessage: typeof msg.errorMessage === "string" ? msg.errorMessage : undefined,
+				},
 			);
-			view?.onCheckpointsChanged();
+			flushStreamRender();
 		}
 	});
 
@@ -716,13 +817,18 @@ export default function lazypi(pi: ExtensionAPI): void {
 				? (event.args as Record<string, unknown>)
 				: {}) as Record<string, unknown>,
 		);
-		view?.onCheckpointsChanged();
+		flushStreamRender();
+	});
+
+	pi.on("tool_execution_update", async (event) => {
+		checkpoints.onToolUpdate(event.toolCallId, event.toolName, event.partialResult);
+		scheduleStreamRender();
 	});
 
 	pi.on("tool_execution_end", async (event, ctx) => {
 		lastCtx = ctx;
 		checkpoints.onToolEnd(event.toolCallId, event.toolName, event.result, event.isError);
-		view?.onCheckpointsChanged();
+		flushStreamRender();
 		const lower = event.toolName.toLowerCase();
 		if (
 			lower === "edit" ||
@@ -746,20 +852,18 @@ export default function lazypi(pi: ExtensionAPI): void {
 		overlayTui?.requestRender();
 	});
 
-	// Pause LazyPi overlay automatically while native prompts (ask_user_question, confirms, selects) are open
+	// Keep LazyPi visible when extension prompts open: non-overlay prompts render inside LazyPi's
+	// framed modal, while overlay prompts stack cleanly on top of LazyPi in pi-tui's overlayStack!
 	pi.on("ui_prompt_start", async () => {
-		if (overlayHandle) {
-			suspendedForDialog = true;
-			applyOverlayVisibility();
-		}
+		overlayTui?.requestRender();
 	});
 
 	pi.on("ui_prompt_end", async () => {
-		if (suspendedForDialog) {
-			suspendedForDialog = false;
-			applyOverlayVisibility();
-			void refreshAll();
+		if (overlayHandle && !getActiveSubmenu() && !hasOtherVisibleOverlay()) {
+			overlayHandle.focus();
 		}
+		void refreshAll();
+		overlayTui?.requestRender();
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -770,6 +874,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (gitRefreshTimer) {
 			clearTimeout(gitRefreshTimer);
 			gitRefreshTimer = undefined;
+		}
+		if (streamRenderTimer) {
+			clearTimeout(streamRenderTimer);
+			streamRenderTimer = undefined;
 		}
 		if (overlayHandle) {
 			overlayHandle.hide();

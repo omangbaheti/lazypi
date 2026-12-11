@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
@@ -934,13 +937,13 @@ test("Transcript renders color-coded Pi markdown with zero forced RGB background
 	assert.ok(groupedPlain.includes("pstack (1)"));
 	assert.ok(groupedRaw.includes("\x1b[36m") && groupedRaw.includes("\x1b[35m"), "groups use distinct ANSI colors");
 
-	// 3. Pressing Enter cycles skill state: enabled -> model-disabled -> disabled -> enabled!
+	// 3. Pressing Tab cycles skill state: enabled -> model-disabled -> disabled -> enabled!
 	assert.equal(skills[0]!.state, "enabled"); // zeta-ui is first under 'emil' group!
-	view.handleInput("\r");
+	view.handleInput("\t");
 	assert.equal(skills[0]!.state, "model-disabled");
-	view.handleInput("\r");
+	view.handleInput("\t");
 	assert.equal(skills[0]!.state, "disabled");
-	view.handleInput("\r");
+	view.handleInput("\t");
 	assert.equal(skills[0]!.state, "enabled");
 
 	// 4. 't' toggles Project <-> Global scope; 's' toggles Group <-> A-Z alphabetical sort!
@@ -953,4 +956,273 @@ test("Transcript renders color-coded Pi markdown with zero forced RGB background
 	assert.ok(alphaPlain.includes("A-Z (s)"));
 	// In alphabetical order, alpha-plan appears before zeta-ui!
 	assert.ok(alphaPlain.indexOf("alpha-plan") < alphaPlain.indexOf("zeta-ui"));
+});
+
+test("Transcript displays live thinking preview, live unclosed code blocks, and auto-scrolls tail while streaming", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Previous completed turn");
+	checkpoints.onAssistantEnd([
+		{ type: "text", text: Array.from({ length: 20 }, (_, i) => `Old line ${i + 1}`).join("\n") },
+	]);
+	checkpoints.onAgentEnd();
+
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 120, rows: 20 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }),
+			toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+			togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+			setAllSkills() {},
+			setAllPlugins() {},
+		} as any,
+		fuzzy: new FuzzyCommandEngine({ getCommands: () => [], getModels: () => [], getCheckpoints: () => checkpoints.getAll() }),
+		extensionsCollapsed: true,
+		extensionsTab: "skills",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({
+				cwd: "/repo",
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 12%",
+				costLabel: "$0.01",
+				streaming: true,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	// Scroll to top of old turn first, then start a brand-new streaming turn
+	view.render(120);
+	view.focusPane("output");
+	view.handleInput("g");
+	view.render(120);
+	assert.equal(view.getOutputScroll(), 0);
+
+	// New turn starts -> onNewTurnStarted() snaps to live tail and shows live thinking tokens
+	checkpoints.onUserPrompt("Stream live code");
+	view.onNewTurnStarted();
+	checkpoints.onAssistantStart([]);
+	checkpoints.onAssistantUpdate([], { type: "thinking_delta", delta: "Planning the streaming fix" });
+	view.onCheckpointsChanged();
+
+	const thinkingPlain = stripAnsi(view.render(120).join("\n"));
+	assert.ok(thinkingPlain.includes("◆ Thinking…"), "should show live thinking indicator");
+	assert.ok(thinkingPlain.includes("Planning the streaming fix"), "should show live thinking snippet");
+	assert.ok(view.getOutputScroll() > 0, "should auto-scroll to live tail on new turn");
+
+	// Stream an unclosed TypeScript code block token-by-token -> auto-scrolls & renders cleanly
+	const partialCode = "Here is the code:\n\n```ts\nconst streamedToken = 123;";
+	checkpoints.onAssistantUpdate([{ type: "text", text: partialCode }]);
+	view.onCheckpointsChanged();
+	const codePlain = stripAnsi(view.render(120).join("\n"));
+	assert.ok(codePlain.includes("streamedToken"), "should show live streamed code token");
+	assert.ok(codePlain.includes("◆ Streaming…"), "should show live streaming indicator");
+});
+
+test("Pi submenus (/settings, /model, /supi-settings) render inside LazyPi modal and fire onSubmenuClosed cleanly", () => {
+	const checkpoints = new CheckpointStore();
+	let submenuOpen = true;
+	let closedCount = 0;
+	let forwardedMouse = false;
+
+	const fakeSubmenu = {
+		render: (w: number) => [
+			"→ Auto-compact: enabled".slice(0, w),
+			"  Theme: terminal-native".slice(0, w),
+		],
+		invalidate() {},
+		handleMouse() {
+			forwardedMouse = true;
+			return { handled: true, render: true };
+		},
+	};
+
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 120, rows: 24 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }),
+			toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+			togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+			setAllSkills() {},
+			setAllPlugins() {},
+		} as any,
+		fuzzy: new FuzzyCommandEngine({ getCommands: () => [], getModels: () => [], getCheckpoints: () => [] }),
+		extensionsCollapsed: true,
+		extensionsTab: "skills",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getActiveSubmenu: () =>
+				submenuOpen ? { component: fakeSubmenu, title: "/settings" } : undefined,
+			onSubmenuClosed: () => {
+				closedCount++;
+			},
+			getSessionMeta: () => ({
+				cwd: "/repo",
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 10%",
+				costLabel: "$0.00",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	// While submenu is open, it renders framed inside LazyPi on top of LazyPi's panels!
+	const openPlain = stripAnsi(view.render(120).join("\n"));
+	assert.ok(openPlain.includes("Pi · /settings"));
+	assert.ok(openPlain.includes("Auto-compact: enabled"));
+	assert.ok(openPlain.includes("[1] Status"), "LazyPi stays visible behind the submenu modal");
+
+	// Mouse clicks inside modal forward to the submenu component
+	view.handleMouse({
+		type: "click",
+		button: "left",
+		x: 50,
+		y: 12,
+		screenX: 50,
+		screenY: 12,
+		width: 120,
+		height: 24,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	});
+	assert.equal(forwardedMouse, true);
+
+	// Closing the submenu removes modal and calls onSubmenuClosed once
+	submenuOpen = false;
+	const closedPlain = stripAnsi(view.render(120).join("\n"));
+	assert.equal(closedPlain.includes("Pi · /settings"), false);
+	assert.equal(closedCount, 1);
+});
+
+test("Skill inspector displays color-coded SKILL.md content below controls and scrolls with Shift+J/K", () => {
+	const dir = mkdtempSync(join(tmpdir(), "lazypi-skill-preview-"));
+	const skillPath = join(dir, "SKILL.md");
+	const longBody = Array.from({ length: 30 }, (_, i) => `- Instruction step ${i + 1}`).join("\n");
+	writeFileSync(
+		skillPath,
+		`---\nname: demo-skill\ndescription: Demo skill\n---\n\n# Demo Heading\n\nUse \`demoCmd\` carefully.\n\n${longBody}\n`,
+	);
+
+	try {
+		const checkpoints = new CheckpointStore();
+		const view = new LazyPiWorkspaceView({
+			tui: { terminal: { columns: 132, rows: 28 }, requestRender() {} } as any,
+			checkpoints,
+			extensions: {
+				getSkills: () => [
+					{
+						name: "demo-skill",
+						description: "Demo skill",
+						scope: "global",
+						source: "auto",
+						filePath: skillPath,
+						group: "local",
+						groupColor: "\x1b[36m",
+						state: "enabled",
+						stateSource: "default",
+						sourceDefaultDisabled: false,
+						enabled: true,
+						canPersistToSettings: true,
+					},
+				],
+				getPlugins: () => [],
+				getSkillScope: () => "project",
+				getSkillSort: () => "group",
+				getPendingChangeCount: () => 0,
+				getCounts: () => ({ enabledSkills: 1, totalSkills: 1, enabledPlugins: 0, totalPlugins: 0 }),
+				toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+				togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+				setAllSkills() {},
+				setAllPlugins() {},
+			} as any,
+			fuzzy: new FuzzyCommandEngine({ getCommands: () => [], getModels: () => [], getCheckpoints: () => [] }),
+			extensionsCollapsed: false,
+			extensionsTab: "skills",
+			callbacks: {
+				onSubmitPrompt() {},
+				onToggleZen() {},
+				onToggleExtCollapse() {},
+				onExtensionsTabChange() {},
+				onPinCheckpoint() {},
+				onRefreshAll() {},
+				onReloadSession() {},
+				onAbortStreaming() {},
+				getSessionMeta: () => ({
+					cwd: "/repo",
+					cwdLabel: "~/repo",
+					modelLabel: "gemini-4-neon",
+					thinkingLevel: "high",
+					contextLabel: "ctx 10%",
+					costLabel: "$0.00",
+					streaming: false,
+					git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+				}),
+			},
+		});
+
+		view.focusPane("extensions");
+		const initialRaw = view.render(132).join("\n");
+		const initialPlain = stripAnsi(initialRaw);
+
+		// Appears under the action hints, strips frontmatter, and color-codes SKILL.md markdown
+		const hintPos = initialPlain.indexOf("unset");
+		const mdPos = initialPlain.lastIndexOf("SKILL.md");
+		assert.ok(hintPos > 0 && mdPos > hintPos, "SKILL.md content must appear below action hints");
+		assert.ok(initialPlain.includes("Demo Heading"));
+		assert.ok(initialPlain.includes("demoCmd"));
+		assert.equal(initialPlain.includes("name: demo-skill"), false, "YAML frontmatter should be stripped");
+		assert.ok(initialPlain.includes("Enter read"));
+		assert.equal(view.isExtInspectorFocused(), false);
+
+		// Press Enter -> focuses [4] Skill reader; j/k scroll line-by-line, Esc brings focus back to [3]!
+		view.handleInput("\r");
+		assert.equal(view.isExtInspectorFocused(), true);
+		const focusedPlain = stripAnsi(view.render(132).join("\n"));
+		assert.ok(focusedPlain.includes("Esc back to [3]"));
+
+		// Scroll down with j/k inside focused Skill panel
+		view.handleInput("jjjjj");
+		assert.equal(view.getExtInspectorScroll(), 5);
+		view.handleInput("k");
+		assert.equal(view.getExtInspectorScroll(), 4);
+
+		// Shift+J scrolls full page to lower steps
+		view.handleInput("J");
+		const scrolledPlain = stripAnsi(view.render(132).join("\n"));
+		assert.ok(scrolledPlain.includes("Instruction step 20") || scrolledPlain.includes("Instruction step 25"));
+
+		// Esc returns focus cleanly back to [3] Skills!
+		view.handleInput("\x1b");
+		assert.equal(view.isExtInspectorFocused(), false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

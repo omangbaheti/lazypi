@@ -157,7 +157,7 @@ export function cycleSkillState(current: SkillInvocationState): SkillInvocationS
 }
 
 export function formatSkillStateLabel(state: SkillInvocationState): string {
-	if (state === "enabled") return "Enabled";
+	if (state === "enabled") return "Visible";
 	if (state === "model-disabled") return "Model-off";
 	return "Disabled";
 }

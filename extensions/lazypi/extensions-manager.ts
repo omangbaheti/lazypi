@@ -511,7 +511,7 @@ export class ExtensionsManager {
 
 	/**
 	 * Cycles a skill through all SuPi states in the active scope (`project` or `global`):
-	 * Enabled -> Model-off -> Disabled -> Enabled
+	 * Visible -> Model-off -> Disabled -> Visible
 	 * Persists immediately to SuPi's `config.json` (`<cwd>/.pi/supi/config.json` or `~/.pi/agent/supi/config.json`).
 	 */
 	cycleSkill(name: string): {

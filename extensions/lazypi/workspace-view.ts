@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
 	compositeTuiLine,
@@ -62,6 +63,8 @@ export interface WorkspaceCallbacks {
 	onReloadSession(): void;
 	onAbortStreaming(): void;
 	onRequestExit?(): void;
+	getActiveSubmenu?(): { component: Component; title: string } | undefined;
+	onSubmenuClosed?(): void;
 	getSessionMeta(): {
 		cwd?: string;
 		cwdLabel: string;
@@ -97,6 +100,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private extScroll = 0;
 	private extFilterMode = false;
 	private extFilterQuery = "";
+	private extInspectorFocused = false;
+	private extInspectorScroll = 0;
+	private lastExtInspectorMaxScroll = 0;
+	private lastExtInspectorViewportHeight = 20;
+	private lastExtInspectorSkillKey = "";
+	private skillContentCache = new Map<string, string>();
 
 	private outputTab: OutputTab = "transcript";
 	private outputScroll = 0;
@@ -121,6 +130,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private quickJumpQuery = "";
 	private quickJumpIdx = 0;
 	private helpOpen = false;
+	private wasSubmenuOpen = false;
+	private activeSubmenuModal:
+		| {
+				innerX: number;
+				innerY: number;
+				innerW: number;
+				innerH: number;
+				component: Component;
+		  }
+		| undefined;
 
 	private toastMessage = "";
 	private toastUntil = 0;
@@ -215,6 +234,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return this.diffFilesWidthRatio;
 	}
 
+	isExtInspectorFocused(): boolean {
+		return this.extInspectorFocused;
+	}
+
+	getExtInspectorScroll(): number {
+		return this.extInspectorScroll;
+	}
+
 	isExtensionsCollapsed(): boolean {
 		return this.extensionsCollapsed;
 	}
@@ -253,6 +280,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (pane === "extensions" && this.extensionsCollapsed) {
 			this.setExtensionsCollapsed(false);
 		}
+		if (pane !== "extensions") {
+			this.extInspectorFocused = false;
+		}
 		this.activeFocus = pane;
 		if (pane !== "prompt") {
 			this.lastWorkspacePane = pane;
@@ -285,6 +315,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			void Promise.resolve(this.callbacks.onRefreshAll()).finally(() => {
 				this.tui.requestRender();
 			});
+		}
+		this.tui.requestRender();
+	}
+
+	onNewTurnStarted(): void {
+		this.followLive = true;
+		this.pendingJumpToCheckpointId = undefined;
+		const latest = this.checkpoints.getLatest();
+		if (latest) {
+			this.selectedCheckpointId = latest.id;
 		}
 		this.tui.requestRender();
 	}
@@ -322,14 +362,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.selectedCheckpointId = ckpt.id;
 		this.diffFileIdx = 0;
 		const latest = this.checkpoints.getLatest();
-		this.followLive = latest?.id === ckpt.id && this.outputTab !== "transcript";
+		const isLatestStreaming = Boolean(latest?.id === ckpt.id && latest.streaming);
+		this.followLive = isLatestStreaming || (latest?.id === ckpt.id && this.outputTab !== "transcript");
 
 		if (this.outputTab === "transcript") {
-			// Jump continuous transcript directly to this checkpoint's anchor line!
-			this.pendingJumpToCheckpointId = ckpt.id;
-			const anchor = this.transcriptAnchors.find((a) => a.checkpointId === ckpt.id);
-			if (anchor) {
-				this.outputScroll = anchor.startLine;
+			if (isLatestStreaming) {
+				// Selecting the active streaming checkpoint snaps straight to the live tail!
+				this.pendingJumpToCheckpointId = undefined;
+				this.outputScroll = this.lastOutputMaxScroll;
+			} else {
+				// Jump continuous transcript directly to this checkpoint's anchor line!
+				this.pendingJumpToCheckpointId = ckpt.id;
+				const anchor = this.transcriptAnchors.find((a) => a.checkpointId === ckpt.id);
+				if (anchor) {
+					this.outputScroll = anchor.startLine;
+				}
 			}
 		} else {
 			this.outputScroll = 0;
@@ -812,12 +859,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		if (matchesKey(data, "tab")) {
+			// In [3] Skills (or while reading a skill in [4]), Tab cycles the skill's state!
+			if (this.activeFocus === "extensions" && this.extensionsTab === "skills") {
+				this.toggleExtensionAt(this.extCursor);
+				this.tui.requestRender();
+				return;
+			}
 			const order: InputFocus[] = this.extensionsCollapsed
 				? ["session", "checkpoints", "output", "prompt"]
 				: ["session", "checkpoints", "extensions", "output", "prompt"];
 			const idx = order.indexOf(this.activeFocus);
 			const next = order[(idx + 1) % order.length] ?? "checkpoints";
 			this.activeFocus = next;
+			if (next !== "extensions") this.extInspectorFocused = false;
 			if (next !== "prompt") this.lastWorkspacePane = next;
 			this.tui.requestRender();
 			return;
@@ -829,6 +883,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const idx = order.indexOf(this.activeFocus);
 			const next = order[(idx - 1 + order.length) % order.length] ?? "checkpoints";
 			this.activeFocus = next;
+			if (next !== "extensions") this.extInspectorFocused = false;
 			if (next !== "prompt") this.lastWorkspacePane = next;
 			this.tui.requestRender();
 			return;
@@ -914,14 +969,131 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	private handleExtensionsKey(data: string, ch: string | undefined): void {
-		const items = this.getFilteredExtensions();
-		if (ch === "j" || matchesKey(data, "down")) {
-			if (items.length > 0) this.extCursor = Math.min(items.length - 1, this.extCursor + 1);
+		// Shift+J / Shift+K or Ctrl+D/U / PgDn/PgUp scroll the skill SKILL.md preview on the right!
+		const shiftJCount =
+			ch !== undefined && /^J+$/.test(ch)
+				? ch.length
+				: matchesKey(data, "shift+j") || /^\x1b\[(?:74|106(?::74)?);2(?::[12])?u$/.test(data)
+					? 1
+					: 0;
+		const shiftKCount =
+			ch !== undefined && /^K+$/.test(ch)
+				? ch.length
+				: matchesKey(data, "shift+k") || /^\x1b\[(?:75|107(?::75)?);2(?::[12])?u$/.test(data)
+					? 1
+					: 0;
+		if (shiftJCount > 0) {
+			const page = Math.max(4, this.lastExtInspectorViewportHeight - 1);
+			this.extInspectorScroll = Math.min(
+				this.lastExtInspectorMaxScroll,
+				this.extInspectorScroll + page * shiftJCount,
+			);
 			this.tui.requestRender();
 			return;
 		}
-		if (ch === "k" || matchesKey(data, "up")) {
-			this.extCursor = Math.max(0, this.extCursor - 1);
+		if (shiftKCount > 0) {
+			const page = Math.max(4, this.lastExtInspectorViewportHeight - 1);
+			this.extInspectorScroll = Math.max(0, this.extInspectorScroll - page * shiftKCount);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) {
+			const half = Math.max(4, Math.floor(this.lastExtInspectorViewportHeight / 2));
+			this.extInspectorScroll = Math.min(
+				this.lastExtInspectorMaxScroll,
+				this.extInspectorScroll + half,
+			);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) {
+			const half = Math.max(4, Math.floor(this.lastExtInspectorViewportHeight / 2));
+			this.extInspectorScroll = Math.max(0, this.extInspectorScroll - half);
+			this.tui.requestRender();
+			return;
+		}
+
+		const lowerJCount =
+			shiftJCount === 0
+				? ch !== undefined && /^j+$/.test(ch)
+					? ch.length
+					: matchesKey(data, "down")
+						? 1
+						: 0
+				: 0;
+		const lowerKCount =
+			shiftKCount === 0
+				? ch !== undefined && /^k+$/.test(ch)
+					? ch.length
+					: matchesKey(data, "up")
+						? 1
+						: 0
+				: 0;
+
+		// When reading a skill's SKILL.md in [4] Skill inspector:
+		// j/k scroll line-by-line, g/G jump top/bottom, Esc returns focus to [3] Skills!
+		if (this.extensionsTab === "skills" && this.extInspectorFocused) {
+			if (matchesKey(data, "escape")) {
+				this.extInspectorFocused = false;
+				this.tui.requestRender();
+				return;
+			}
+			if (lowerJCount > 0) {
+				this.extInspectorScroll = Math.min(
+					this.lastExtInspectorMaxScroll,
+					this.extInspectorScroll + lowerJCount,
+				);
+				this.tui.requestRender();
+				return;
+			}
+			if (lowerKCount > 0) {
+				this.extInspectorScroll = Math.max(0, this.extInspectorScroll - lowerKCount);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "g") {
+				this.extInspectorScroll = 0;
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "G") {
+				this.extInspectorScroll = this.lastExtInspectorMaxScroll;
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === " " || matchesKey(data, "space")) {
+				this.toggleExtensionAt(this.extCursor);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "t") {
+				this.toggleSkillScope();
+				return;
+			}
+			if (ch === "s") {
+				this.toggleSkillSort();
+				return;
+			}
+			if (ch === "u") {
+				const itemsNow = this.getFilteredExtensions();
+				const target = itemsNow[this.extCursor];
+				if (target && this.extensions.unsetSkillOverride) {
+					const res = this.extensions.unsetSkillOverride(target.id);
+					this.showToast(res.message);
+				}
+				return;
+			}
+			return;
+		}
+
+		const items = this.getFilteredExtensions();
+		if (lowerJCount > 0) {
+			if (items.length > 0) this.extCursor = Math.min(items.length - 1, this.extCursor + lowerJCount);
+			this.tui.requestRender();
+			return;
+		}
+		if (lowerKCount > 0) {
+			this.extCursor = Math.max(0, this.extCursor - lowerKCount);
 			this.tui.requestRender();
 			return;
 		}
@@ -937,10 +1109,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		if (ch === "h" || ch === "l" || matchesKey(data, "left") || matchesKey(data, "right")) {
 			const nextTab: ExtensionsTab = this.extensionsTab === "skills" ? "plugins" : "skills";
+			this.extInspectorFocused = false;
 			this.selectExtensionsTab(nextTab);
 			return;
 		}
-		if (ch === " " || matchesKey(data, "space") || matchesKey(data, "enter")) {
+		if (matchesKey(data, "enter")) {
+			if (this.extensionsTab === "skills") {
+				this.extInspectorFocused = true;
+				this.tui.requestRender();
+				return;
+			}
+			this.toggleExtensionAt(this.extCursor);
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === " " || matchesKey(data, "space")) {
 			this.toggleExtensionAt(this.extCursor);
 			this.tui.requestRender();
 			return;
@@ -1244,6 +1427,28 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	// ── Mouse Support (Click + Scroll Wheel) ──────────────────────────────────
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		// While a Pi submenu (/settings, /model, /resume, etc.) is rendered inside LazyPi's modal,
+		// forward mouse events directly to the submenu and prevent clicks from leaking underneath.
+		if (this.activeSubmenuModal) {
+			const m = this.activeSubmenuModal;
+			const inside =
+				event.x >= m.innerX &&
+				event.x < m.innerX + m.innerW &&
+				event.y >= m.innerY &&
+				event.y < m.innerY + m.innerH;
+			if (inside && m.component.handleMouse) {
+				const res = m.component.handleMouse({
+					...event,
+					x: event.x - m.innerX,
+					y: event.y - m.innerY,
+					width: m.innerW,
+					height: m.innerH,
+				});
+				return res ?? { handled: true, render: true };
+			}
+			return { handled: true, render: false };
+		}
+
 		if (event.type === "wheel") {
 			const delta = (event.wheelDelta ?? 0) > 0 ? 1 : -1;
 			const wheelOverOutput = () => {
@@ -1281,6 +1486,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return { handled: true, render: true };
 			}
 			if (event.x >= this.layoutMeta.rightStartX) {
+				if (this.activeFocus === "extensions" && !this.extensionsCollapsed) {
+					this.extInspectorScroll = Math.max(
+						0,
+						Math.min(this.lastExtInspectorMaxScroll, this.extInspectorScroll + delta * 3),
+					);
+					return { handled: true, render: true };
+				}
 				wheelOverOutput();
 				return { handled: true, render: true };
 			}
@@ -1329,6 +1541,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private dispatchHitAction(action: HitRegion["action"]): void {
 		switch (action.type) {
 			case "focus_pane":
+				if (action.pane === "extensions") this.extInspectorFocused = false;
 				this.focusPane(action.pane);
 				return;
 			case "focus_prompt":
@@ -1356,12 +1569,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return;
 			case "select_ext_row":
 				this.focusPane("extensions");
+				this.extInspectorFocused = false;
 				if (action.toggle || this.extCursor === action.index) {
 					this.extCursor = action.index;
 					this.toggleExtensionAt(action.index);
 				} else {
 					this.extCursor = action.index;
 				}
+				return;
+			case "focus_ext_inspector":
+				this.focusPane("extensions");
+				this.extInspectorFocused = true;
 				return;
 			case "toggle_skill_scope":
 				this.focusPane("extensions");
@@ -1590,14 +1808,24 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			screen.push(padRight("", safeWidth));
 		}
 
-		if (this.activeFocus === "prompt" && this.prompt.hasSuggestions()) {
-			this.compositeAutocompletePopup(screen, safeWidth, promptStartY);
-		}
-
-		if (this.quickJumpOpen) {
-			this.compositeQuickJumpModal(screen, safeWidth, termHeight);
-		} else if (this.helpOpen) {
-			this.compositeHelpModal(screen, safeWidth, termHeight);
+		const activeSubmenu = this.callbacks.getActiveSubmenu?.();
+		if (activeSubmenu) {
+			this.wasSubmenuOpen = true;
+			this.compositePiSubmenuModal(screen, safeWidth, termHeight, activeSubmenu);
+		} else {
+			this.activeSubmenuModal = undefined;
+			if (this.wasSubmenuOpen) {
+				this.wasSubmenuOpen = false;
+				this.callbacks.onSubmenuClosed?.();
+			}
+			if (this.activeFocus === "prompt" && this.prompt.hasSuggestions()) {
+				this.compositeAutocompletePopup(screen, safeWidth, promptStartY);
+			}
+			if (this.quickJumpOpen) {
+				this.compositeQuickJumpModal(screen, safeWidth, termHeight);
+			} else if (this.helpOpen) {
+				this.compositeHelpModal(screen, safeWidth, termHeight);
+			}
 		}
 
 		return screen.slice(0, termHeight);
@@ -1964,7 +2192,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			action: { type: "focus_pane", pane: "extensions" },
 		});
 
-		const isFocused = this.activeFocus === "extensions";
+		const isFocused = this.activeFocus === "extensions" && !this.extInspectorFocused;
 		const mkExtTab = (label: string, active: boolean) =>
 			active
 				? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
@@ -2113,7 +2341,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				}
 
 				const { item, itemIdx } = row;
-				const isCur = isFocused && itemIdx === this.extCursor;
+				const isSelRow = itemIdx === this.extCursor;
+				const isCur = isFocused && isSelRow;
 				const state = item.state ?? (item.enabled ? "enabled" : "disabled");
 				const glyphPlain = state === "enabled" ? "●" : state === "model-disabled" ? "◐" : "○";
 				const grpColor = item.groupColor ?? PALETTE.info;
@@ -2145,10 +2374,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
 							: state === "model-disabled"
 								? paint(item.name, PALETTE.inkMuted)
-								: paint(item.name, PALETTE.ink);
+								: isSelRow && this.extInspectorFocused
+									? paint(item.name, PALETTE.accent, PALETTE.bold)
+									: paint(item.name, PALETTE.ink);
+					const lead = isSelRow && this.extInspectorFocused ? paint("▌", PALETTE.accent) : " ";
 					const groupDot =
 						sortMode === "alpha" ? `${paint("▪", grpColor)} ` : "  ";
-					const leftStyled = ` ${glyphStyled} ${groupDot}${nameStyled}`;
+					const leftStyled = `${lead}${glyphStyled} ${groupDot}${nameStyled}`;
 					const rightStyled = showGroupTag
 						? `${paint(grpLabel, grpColor)}${srcBadge ? paint(`·${srcBadge}`, PALETTE.inkMuted) : ""} `
 						: srcBadge
@@ -2283,6 +2515,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		selectedCkpt: Checkpoint | undefined,
 		forceOutput = false,
 	): string[] {
+		if (!forceOutput && this.activeFocus === "extensions" && !this.extensionsCollapsed) {
+			this.hitRegions.push({
+				x: startX,
+				y: startY,
+				width,
+				height,
+				action: { type: "focus_ext_inspector" },
+			});
+			return this.renderExtensionInspector(width, height);
+		}
+
 		this.hitRegions.push({
 			x: startX,
 			y: startY,
@@ -2290,10 +2533,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			height,
 			action: { type: "focus_pane", pane: "output" },
 		});
-
-		if (!forceOutput && this.activeFocus === "extensions" && !this.extensionsCollapsed) {
-			return this.renderExtensionInspector(width, height);
-		}
 
 		const innerW = width - 2;
 
@@ -2449,6 +2688,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			} else {
 				this.outputScroll = Math.max(0, Math.min(maxScroll, this.outputScroll));
 			}
+		} else if (this.outputTab === "thinking" && this.followLive && selectedCkpt?.streaming) {
+			this.outputScroll = maxScroll;
 		} else {
 			this.outputScroll = Math.max(0, Math.min(maxScroll, this.outputScroll));
 		}
@@ -2879,16 +3120,44 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		if (ckpt.assistantText) {
-			// Full Pi / open-tui color-coded Markdown + syntax-highlighted code blocks!
-			const mdLines = this.markdown.render(ckpt.assistantText, width, 2);
+			// Full Pi / open-tui color-coded Markdown + live syntax-highlighted streaming code blocks!
+			const mdLines = this.markdown.render(ckpt.assistantText, width, 2, ckpt.streaming);
 			for (const ml of mdLines) {
 				out.push({ line: ml, checkpointId: ckpt.id });
 			}
-		} else if (ckpt.streaming) {
-			out.push({
-				line: `  ${paint("◆ Generating response…", PALETTE.success, PALETTE.bold)}`,
-				checkpointId: ckpt.id,
-			});
+		}
+
+		if (ckpt.streaming) {
+			const phase = ckpt.livePhase ?? (ckpt.assistantText ? "text" : "thinking");
+			if (phase === "thinking" && ckpt.thinkingText) {
+				if (ckpt.assistantText) out.push({ line: "", checkpointId: ckpt.id });
+				out.push({
+					line: `  ${paint("◆ Thinking…", PALETTE.accent, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+				const thoughtLines = wrapPlain(ckpt.thinkingText, Math.max(10, width - 6)).slice(-3);
+				for (const tl of thoughtLines) {
+					out.push({
+						line: `  ${paint("│", PALETTE.border)} ${paint(tl, PALETTE.inkMuted, PALETTE.italic)}`,
+						checkpointId: ckpt.id,
+					});
+				}
+			} else if (phase === "tool") {
+				out.push({
+					line: `  ${paint("◆ Running tool…", PALETTE.info, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+			} else if (ckpt.assistantText) {
+				out.push({
+					line: `  ${paint("◆ Streaming…", PALETTE.success)}`,
+					checkpointId: ckpt.id,
+				});
+			} else {
+				out.push({
+					line: `  ${paint("◆ Generating response…", PALETTE.success, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+			}
 		}
 
 		if (ckpt.tools.length > 0) {
@@ -3014,8 +3283,31 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return padRight(`  ${paint(ln, PALETTE.inkMuted)} ${paint(dl.text, PALETTE.inkMuted)}`, width);
 	}
 
+	private readSkillMarkdownBody(filePath: string): string | undefined {
+		if (!filePath) return undefined;
+		const cached = this.skillContentCache.get(filePath);
+		if (cached !== undefined) return cached;
+		if (!existsSync(filePath)) return undefined;
+		try {
+			const raw = readFileSync(filePath, "utf8").slice(0, 65536);
+			// Strip leading YAML frontmatter (`--- ... ---`) so the reader jumps straight to the skill content
+			const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
+			const content = body || raw.trim();
+			if (this.skillContentCache.size >= 64) {
+				const firstKey = this.skillContentCache.keys().next().value;
+				if (firstKey !== undefined) this.skillContentCache.delete(firstKey);
+			}
+			this.skillContentCache.set(filePath, content);
+			return content;
+		} catch {
+			return undefined;
+		}
+	}
+
 	private renderExtensionInspector(width: number, height: number): string[] {
 		const innerW = width - 2;
+		const viewportH = Math.max(1, height - 2);
+		this.lastExtInspectorViewportHeight = viewportH;
 		const lines: string[] = [];
 
 		if (this.extensionsTab === "skills") {
@@ -3025,7 +3317,15 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const full = cur ? skills.find((s) => s.name === cur.id) : undefined;
 			const activeScope = this.getSkillScope();
 			const sortMode = this.getSkillSort();
+
+			const skillKey = full ? `${full.name}:${full.filePath}` : "";
+			if (skillKey !== this.lastExtInspectorSkillKey) {
+				this.lastExtInspectorSkillKey = skillKey;
+				this.extInspectorScroll = 0;
+			}
+
 			if (!full) {
+				this.lastExtInspectorMaxScroll = 0;
 				lines.push("", paint("  No skill selected.", PALETTE.inkMuted));
 			} else {
 				const st = full.state ?? (full.enabled ? "enabled" : "disabled");
@@ -3054,7 +3354,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const globText = full.globalState
 					? paint(formatSkillStateLabel(full.globalState), PALETTE.info, PALETTE.bold)
 					: paint(
-							full.sourceDefaultDisabled ? "default (Model-off)" : "default (Enabled)",
+							full.sourceDefaultDisabled ? "default (Model-off)" : "default (Visible)",
 							PALETTE.inkMuted,
 						);
 				lines.push(
@@ -3066,16 +3366,53 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					`  ${paint("sort    ", PALETTE.inkMuted)}${paint(sortMode === "group" ? "By Group" : "Alphabetical (A-Z)", PALETTE.ink)}`,
 					`  ${paint("path    ", PALETTE.inkMuted)}${paint(full.filePath || "(runtime)", PALETTE.inkMuted)}`,
 					"",
-					`  ${paint("Enter", PALETTE.accent, PALETTE.bold)} ${paint("cycle ● Enabled → ◐ Model-off → ○ Disabled", PALETTE.inkMuted)}`,
-					`  ${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("Project/Global scope · ", PALETTE.inkMuted)}${paint("s", PALETTE.accent, PALETTE.bold)} ${paint("Group/A-Z sort · ", PALETTE.inkMuted)}${paint("u", PALETTE.accent, PALETTE.bold)} ${paint("unset override", PALETTE.inkMuted)}`,
+					`  ${paint("Tab", PALETTE.accent, PALETTE.bold)} ${paint("cycle ● Visible (model catalog) → ◐ Model-off (/skill only) → ○ Disabled", PALETTE.inkMuted)}`,
+					`  ${paint("Enter", PALETTE.accent, PALETTE.bold)} ${paint("read skill (j/k scroll · Esc back) · ", PALETTE.inkMuted)}${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("scope · ", PALETTE.inkMuted)}${paint("s", PALETTE.accent, PALETTE.bold)} ${paint("sort · ", PALETTE.inkMuted)}${paint("u", PALETTE.accent, PALETTE.bold)} ${paint("unset", PALETTE.inkMuted)}`,
 				);
+
+				// Render the skill's full SKILL.md markdown content right underneath!
+				const bodyText = this.readSkillMarkdownBody(full.filePath);
+				lines.push(
+					"",
+					`  ${paint("SKILL.md", PALETTE.info, PALETTE.bold)}`,
+					`  ${paint("─".repeat(Math.max(4, innerW - 4)), PALETTE.border)}`,
+				);
+				if (bodyText) {
+					const renderedMd = this.markdown.render(bodyText, innerW, 2);
+					lines.push(...renderedMd);
+				} else {
+					lines.push(
+						paint(
+							full.filePath ? "  (Could not read skill file)" : "  (Runtime skill — no SKILL.md on disk)",
+							PALETTE.inkMuted,
+						),
+					);
+				}
 			}
+
+			const maxScroll = Math.max(0, lines.length - viewportH);
+			this.lastExtInspectorMaxScroll = maxScroll;
+			this.extInspectorScroll = Math.max(0, Math.min(maxScroll, this.extInspectorScroll));
+			const visibleLines = lines.slice(
+				this.extInspectorScroll,
+				this.extInspectorScroll + viewportH,
+			);
+			const pct = maxScroll > 0 ? `${Math.round((this.extInspectorScroll / maxScroll) * 100)}%` : undefined;
+			const scrollMeta = this.extInspectorFocused
+				? pct
+					? `Esc back to [3] · ${pct}`
+					: "Esc back to [3]"
+				: pct
+					? `Enter read · ${pct}`
+					: "Enter read";
+
 			return renderBoxPane({
 				title: `[4] Skill${full ? ` · ${full.name}` : ""}`,
+				bottomRight: paint(scrollMeta, this.extInspectorFocused ? PALETTE.accent : PALETTE.inkMuted),
 				width,
 				height,
-				focused: false,
-				lines,
+				focused: this.extInspectorFocused,
+				lines: visibleLines,
 			});
 		}
 
@@ -3141,17 +3478,28 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		} else if (this.activeFocus === "extensions") {
 			items =
 				this.extensionsTab === "skills"
-					? width < 76
-						? [k("Enter", "cycle", true), k("t", "scope"), k("s", "sort"), k("[/]", "tab"), k("b", "hide")]
-						: [
-								k("Enter", "cycle state", true),
-								k("t", "scope"),
-								k("s", "sort"),
-								k("u", "unset"),
-								k("/", "filter"),
-								k("[/]", "tab"),
-								k("b", "collapse"),
-							]
+					? this.extInspectorFocused
+						? width < 76
+							? [k("Esc", "skills", true), k("j/k", "scroll"), k("J/K", "page"), k("Tab", "cycle")]
+							: [
+									k("Esc", "back to [3]", true),
+									k("j/k", "scroll"),
+									k("Shift+J/K", "page"),
+									k("g/G", "top/end"),
+									k("Tab", "cycle state"),
+									k("t", "scope"),
+								]
+						: width < 76
+							? [k("Tab", "cycle", true), k("Enter", "read"), k("t", "scope"), k("s", "sort"), k("[/]", "tab")]
+							: [
+									k("Tab", "cycle state", true),
+									k("Enter", "read skill"),
+									k("t", "scope"),
+									k("s", "sort"),
+									k("u", "unset"),
+									k("/", "filter"),
+									k("[/]", "tab"),
+								]
 					: width < 76
 						? [k("i", "prompt", true), k("Enter", "toggle"), k("[/]", "tab"), k("b", "hide")]
 						: [
@@ -3268,6 +3616,73 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return out;
 	}
 
+	private compositePiSubmenuModal(
+		screen: string[],
+		totalWidth: number,
+		termHeight: number,
+		submenu: { component: Component; title: string },
+	): void {
+		const modalW = Math.max(34, Math.min(totalWidth - 2, Math.max(88, Math.floor(totalWidth * 0.84))));
+		const innerW = Math.max(20, modalW - 4);
+		const maxInnerH = Math.max(5, termHeight - 4);
+
+		let rawLines: string[];
+		try {
+			rawLines = submenu.component.render(innerW);
+		} catch {
+			rawLines = [paint(" (submenu failed to render)", PALETTE.danger)];
+		}
+
+		// Trim excessive leading/trailing blank padding while preserving content
+		let start = 0;
+		let end = rawLines.length;
+		while (start < end && visibleWidth(rawLines[start] ?? "") === 0) start++;
+		while (end > start && visibleWidth(rawLines[end - 1] ?? "") === 0) end--;
+		const trimmed = end > start ? rawLines.slice(start, end) : rawLines;
+
+		let visibleLines = trimmed;
+		if (trimmed.length > maxInnerH) {
+			// Keep cursor or selected item ("→" / CURSOR_MARKER) centered in view when taller than terminal
+			const focusIdx = trimmed.findIndex(
+				(l) => l.includes("\x1b_pi:c\x07") || l.includes("→ ") || l.includes("❯ "),
+			);
+			const sliceStart =
+				focusIdx >= 0
+					? Math.max(0, Math.min(trimmed.length - maxInnerH, focusIdx - Math.floor(maxInnerH / 2)))
+					: 0;
+			visibleLines = trimmed.slice(sliceStart, sliceStart + maxInnerH);
+		}
+
+		const bodyLines = visibleLines.map((l) => padRight(` ${l}`, modalW - 2));
+		const modalH = Math.min(termHeight - 2, Math.max(5, bodyLines.length + 2));
+		const startRow = Math.max(1, Math.floor((termHeight - modalH) / 2));
+		const startCol = Math.max(1, Math.floor((totalWidth - modalW) / 2));
+
+		this.activeSubmenuModal = {
+			innerX: startCol + 2,
+			innerY: startRow + 1,
+			innerW,
+			innerH: modalH - 2,
+			component: submenu.component,
+		};
+
+		const box = renderBoxPane({
+			title: `Pi · ${submenu.title}`,
+			rightLabel: "Esc close",
+			width: modalW,
+			height: modalH,
+			focused: true,
+			lines: bodyLines,
+		});
+
+		for (let i = 0; i < box.length; i++) {
+			const r = startRow + i;
+			if (r >= 0 && r < screen.length) {
+				screen[r] = compositeTuiLine(screen[r]!, box[i]!, startCol, modalW, totalWidth);
+			}
+		}
+	}
+
 	private compositeAutocompletePopup(
 		screen: string[],
 		totalWidth: number,
@@ -3277,10 +3692,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const selIdx = this.prompt.getSelectedSuggestionIndex();
 		if (items.length === 0) return;
 
-		const popWidth = Math.min(totalWidth - 4, 86);
+		const popWidth = totalWidth;
 		const popHeight = Math.min(items.length + 2, 10);
 		const startRow = Math.max(1, promptStartY - popHeight);
-		const startCol = 2;
+		const startCol = 0;
 
 		const innerW = popWidth - 2;
 		const rawQuery = this.prompt.getText();
@@ -3427,7 +3842,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			`  ${paint("COLLAPSIBLE PANELS & ZEN MODE", PALETTE.accent, PALETTE.bold)}`,
 			`  ${paint("b / Ctrl+B      ", PALETTE.ink, PALETTE.bold)}${paint("Collapse / expand [3] Skills & Plugins (auto-refreshes)", PALETTE.inkMuted)}`,
 			`  ${paint("z / Ctrl+\\      ", PALETTE.ink, PALETTE.bold)}${paint("Zen mode: hide entire sidebar (looks like open-tui)", PALETTE.inkMuted)}`,
-			`  ${paint("Enter · t · s · u", PALETTE.ink, PALETTE.bold)}${paint(" Skills: cycle state · Project/Global · Group/A-Z sort · unset", PALETTE.inkMuted)}`,
+			`  ${paint("Tab · Enter/Esc ", PALETTE.ink, PALETTE.bold)}${paint("Skills: Tab cycle state · Enter read (j/k scroll) · Esc back · t/s/u", PALETTE.inkMuted)}`,
 			"",
 			`  ${paint("PROMPT & FUZZY COMMANDS", PALETTE.accent, PALETTE.bold)}`,
 			`  ${paint("i / Esc         ", PALETTE.ink, PALETTE.bold)}${paint("Focus bottom prompt / return to NAV mode", PALETTE.inkMuted)}`,
