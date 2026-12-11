@@ -61,7 +61,7 @@ import {
 	getNormalizedSelection,
 } from "./mouse.ts";
 import {
-	STREAM_SPINNER_FRAMES,
+	STREAM_WAVE_POSITIONS,
 	extractPrintableInput,
 	isKittyKeyRelease,
 	PromptInput,
@@ -270,7 +270,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			if (!this.streamAnimTimer) {
 				this.streamAnimTimer = setInterval(() => {
 					this.streamSpinnerFrame =
-						(this.streamSpinnerFrame + 1) % STREAM_SPINNER_FRAMES.length;
+						(this.streamSpinnerFrame + 1) % STREAM_WAVE_POSITIONS.length;
 					this.tui.requestRender();
 				}, 100);
 				this.streamAnimTimer.unref?.();
@@ -917,11 +917,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		if (matchesKey(data, "tab")) {
-			if (this.activeFocus === "extensions" && this.extensionsTab === "skills") {
-				this.toggleExtensionAt(this.extCursor);
-				this.tui.requestRender();
-				return;
-			}
 			if (this.activeFocus === "extensions" && this.extensionsTab === "mcp") {
 				if (this.extInspectorFocused) {
 					const srv = this.getSelectedMcpServer();
@@ -2828,25 +2823,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.extensionsTab === "skills"
 					? this.extInspectorFocused
 						? width < 76
-							? [k("Esc", "skills", true), k("j/k", "scroll"), k("J/K", "page"), k("Tab", "cycle")]
+							? [k("Esc", "skills", true), k("j/k", "scroll"), k("J/K", "page"), k("Space", "cycle")]
 							: [
 									k("Esc", "back to [3]", true),
 									k("j/k", "scroll"),
 									k("Shift+J/K", "page"),
 									k("g/G", "top/end"),
-									k("Tab", "cycle state"),
+									k("Space", "cycle state"),
 									k("t", "scope"),
 								]
 						: width < 76
 							? [
-									k("Tab", "cycle", true),
+									k("Space", "cycle", true),
 									k("Enter", "read"),
 									k("t", "scope"),
 									k("s", "sort"),
 									k("[/]", "tab"),
 								]
 							: [
-									k("Tab", "cycle state", true),
+									k("Space", "cycle state", true),
 									k("Enter", "read skill"),
 									k("t", "scope"),
 									k("s", "sort"),

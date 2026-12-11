@@ -937,14 +937,18 @@ test("Transcript renders color-coded Pi markdown with zero forced RGB background
 	assert.ok(groupedPlain.includes("pstack (1)"));
 	assert.ok(groupedRaw.includes("\x1b[36m") && groupedRaw.includes("\x1b[35m"), "groups use distinct ANSI colors");
 
-	// 3. Pressing Tab cycles skill state: enabled -> model-disabled -> disabled -> enabled!
+	// 3. Pressing Space cycles skill state: enabled -> model-disabled -> disabled -> enabled (Tab moves focus)!
 	assert.equal(skills[0]!.state, "enabled"); // zeta-ui is first under 'emil' group!
-	view.handleInput("\t");
+	view.handleInput(" ");
 	assert.equal(skills[0]!.state, "model-disabled");
-	view.handleInput("\t");
+	view.handleInput(" ");
 	assert.equal(skills[0]!.state, "disabled");
+	view.handleInput(" ");
+	assert.equal(skills[0]!.state, "enabled");
+	// Tab must NOT cycle skill state anymore — it cycles pane focus cleanly
 	view.handleInput("\t");
 	assert.equal(skills[0]!.state, "enabled");
+	view.focusPane("extensions");
 
 	// 4. 't' toggles Project <-> Global scope; 's' toggles Group <-> A-Z alphabetical sort!
 	view.handleInput("t");

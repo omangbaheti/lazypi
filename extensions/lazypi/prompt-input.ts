@@ -8,9 +8,7 @@ import { PALETTE, fillRow, paint, renderBoxPane } from "./ansi.ts";
 import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
 import type { Checkpoint, FuzzyCommandSuggestion } from "./types.ts";
 
-export const STREAM_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
-
-const STREAM_WAVE_POSITIONS = [
+export const STREAM_WAVE_POSITIONS = [
 	[0],
 	[0, 1],
 	[1, 2],
@@ -29,10 +27,9 @@ export function formatStreamingBadge(
 	compact = false,
 ): string {
 	const safeIdx =
-		((frameIndex % STREAM_SPINNER_FRAMES.length) + STREAM_SPINNER_FRAMES.length) %
-		STREAM_SPINNER_FRAMES.length;
-	const spinner = STREAM_SPINNER_FRAMES[safeIdx]!;
-	const activeCells = STREAM_WAVE_POSITIONS[safeIdx % STREAM_WAVE_POSITIONS.length]!;
+		((frameIndex % STREAM_WAVE_POSITIONS.length) + STREAM_WAVE_POSITIONS.length) %
+		STREAM_WAVE_POSITIONS.length;
+	const activeCells = STREAM_WAVE_POSITIONS[safeIdx]!;
 	const color =
 		phase === "thinking" ? PALETTE.accent : phase === "tool" ? PALETTE.info : PALETTE.success;
 	const label =
@@ -49,7 +46,7 @@ export function formatStreamingBadge(
 			: paint("▱", PALETTE.inkMuted);
 	}
 	const suffix = compact ? "" : paint(" · Ctrl+C stop", PALETTE.inkMuted);
-	return `${paint(spinner, color, PALETTE.bold)} ${wave} ${paint(label, color, PALETTE.bold)}${suffix}`;
+	return `${wave} ${paint(label, color, PALETTE.bold)}${suffix}`;
 }
 
 const MODIFY_OTHER_KEYS_RE = /^\x1b\[27;(\d+);(\d+)~$/;

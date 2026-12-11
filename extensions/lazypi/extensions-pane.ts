@@ -699,7 +699,7 @@ export function renderExtensionInspector(options: {
 				`  ${paint("sort    ", PALETTE.inkMuted)}${paint(sortMode === "group" ? "By Group" : "Alphabetical (A-Z)", PALETTE.ink)}`,
 				`  ${paint("path    ", PALETTE.inkMuted)}${paint(full.filePath || "(runtime)", PALETTE.inkMuted)}`,
 				"",
-				`  ${paint("Tab", PALETTE.accent, PALETTE.bold)} ${paint("cycle ● Visible (model catalog) → ◐ Model-off (/skill only) → ○ Disabled", PALETTE.inkMuted)}`,
+				`  ${paint("Space", PALETTE.accent, PALETTE.bold)} ${paint("cycle ● Visible (model catalog) → ◐ Model-off (/skill only) → ○ Disabled", PALETTE.inkMuted)}`,
 				`  ${paint("Enter", PALETTE.accent, PALETTE.bold)} ${paint("read skill (j/k scroll · Esc back) · ", PALETTE.inkMuted)}${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("scope · ", PALETTE.inkMuted)}${paint("s", PALETTE.accent, PALETTE.bold)} ${paint("sort · ", PALETTE.inkMuted)}${paint("u", PALETTE.accent, PALETTE.bold)} ${paint("unset", PALETTE.inkMuted)}`,
 			);
 

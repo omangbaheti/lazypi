@@ -12,7 +12,6 @@ import {
 	parseTerminalMouseSequences,
 	TerminalMouseBridge,
 } from "../extensions/lazypi/mouse.ts";
-import { STREAM_SPINNER_FRAMES } from "../extensions/lazypi/prompt-input.ts";
 import { LazyPiWorkspaceView } from "../extensions/lazypi/workspace-view.ts";
 
 function stripAnsi(str: string): string {
@@ -266,15 +265,12 @@ test("prompt bar displays animated streaming spinner that advances frames and st
 		const rendered0 = view.render(120).slice(-5).map(stripAnsi);
 		const promptTop0 = rendered0[0] ?? "";
 		const statusBelow0 = rendered0[3] ?? "";
-		assert.ok(promptTop0.includes(STREAM_SPINNER_FRAMES[0]!), "prompt top border should render initial spinner frame");
-		assert.ok(promptTop0.includes("▰") && promptTop0.includes("▱"), "prompt animation should include high-visibility wave bar");
-		assert.ok(promptTop0.indexOf(STREAM_SPINNER_FRAMES[0]!) < 10, "streaming animation should be on the left side of the prompt box");
+		const brailleRe = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
+		assert.equal(brailleRe.test(promptTop0), false, "prompt bar should not show braille spinner");
+		assert.equal(brailleRe.test(statusBelow0), false, "status bar below prompt box must not show braille spinner");
+		assert.ok(promptTop0.includes("▰▱▱▱▱"), "prompt top border should render initial 5-cell sweeping wave");
+		assert.ok(promptTop0.indexOf("▰") < 10, "streaming animation should be on the left side of the prompt box");
 		assert.ok(promptTop0.includes("thinking"), "prompt bar should reflect live thinking phase");
-		assert.equal(
-			STREAM_SPINNER_FRAMES.some((f) => statusBelow0.includes(f)),
-			false,
-			"status bar below prompt box must not show a duplicate braille spinner",
-		);
 
 		// Wait >140ms so the 100ms animation timer advances at least once
 		await new Promise((r) => setTimeout(r, 150));
@@ -283,16 +279,15 @@ test("prompt bar displays animated streaming spinner that advances frames and st
 		store.onAssistantUpdate([{ type: "text", text: "Hello!" }], { type: "text_delta", delta: "Hello!" });
 		const promptTopNext = stripAnsi(view.render(120).slice(-5)[0] ?? "");
 		assert.ok(promptTopNext.includes("streaming"), "prompt bar should switch label to streaming");
-		assert.ok(
-			STREAM_SPINNER_FRAMES.some((f) => f !== STREAM_SPINNER_FRAMES[0] && promptTopNext.includes(f)),
-			"spinner frame should have advanced",
-		);
+		assert.equal(promptTopNext.includes("▰▱▱▱▱"), false, "5-cell wave position should have advanced");
+		assert.ok(promptTopNext.includes("▰") && promptTopNext.includes("▱"), "5-cell wave should still be animating");
 
-		// Stop streaming -> spinner disappears cleanly
+		// Stop streaming -> wave disappears cleanly
 		streaming = false;
 		store.onAgentEnd();
 		const stopped = stripAnsi(view.render(120).slice(-5).join("\n"));
 		assert.equal(stopped.includes("Ctrl+C stop"), false, "streaming badge should clear when idle");
+		assert.equal(stopped.includes("▰"), false, "wave should clear when idle");
 	} finally {
 		view.dispose();
 	}
