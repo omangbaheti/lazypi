@@ -1,0 +1,351 @@
+import type {
+	AutocompleteItem,
+	AutocompleteProvider,
+	AutocompleteSuggestions,
+} from "@earendil-works/pi-tui";
+import { fuzzyMatch } from "@earendil-works/pi-tui";
+import type { Checkpoint, FuzzyCommandSuggestion } from "./types.ts";
+
+export interface ModelCandidate {
+	provider: string;
+	id: string;
+	name?: string;
+}
+
+export interface CommandCandidate {
+	name: string;
+	description?: string;
+	source?: string;
+}
+
+export interface FuzzyCommandSource {
+	getCommands(): CommandCandidate[];
+	getModels(): ModelCandidate[];
+	getCheckpoints(): Checkpoint[];
+}
+
+const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
+	{ name: "model", description: "Switch active model" },
+	{ name: "thinking", description: "Set thinking budget (off/minimal/low/medium/high/xhigh)" },
+	{ name: "lazypi", description: "Open or control LazyPi TUI" },
+	{ name: "lazypi zen", description: "Toggle Zen mode (collapse sidebar to open-tui)" },
+	{ name: "lazypi skills", description: "Focus Skills panel" },
+	{ name: "lazypi plugins", description: "Focus Plugins panel" },
+	{ name: "lazypi reload", description: "Refresh skills, plugins, and checkpoints" },
+	{ name: "settings", description: "Open Pi settings" },
+	{ name: "reload", description: "Reload extensions, skills, prompts, and MCP servers" },
+	{ name: "compact", description: "Compact conversation context" },
+	{ name: "new", description: "Start a new session" },
+	{ name: "resume", description: "Resume a previous session" },
+	{ name: "tree", description: "Open session branch tree" },
+	{ name: "fork", description: "Fork conversation from an earlier message" },
+	{ name: "clone", description: "Clone current session" },
+	{ name: "copy", description: "Copy last assistant response" },
+	{ name: "name", description: "Set session title" },
+	{ name: "session", description: "Show session info" },
+	{ name: "export", description: "Export session to HTML/JSON" },
+	{ name: "mcp", description: "Inspect and manage MCP servers" },
+	{ name: "hotkeys", description: "Show Pi keyboard shortcuts" },
+	{ name: "changelog", description: "Show Pi changelog" },
+	{ name: "quit", description: "Exit Pi" },
+];
+
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+
+interface IndexedEntry {
+	value: string;
+	label: string;
+	description: string;
+	kind: FuzzyCommandSuggestion["kind"];
+	/** Primary short key (e.g. model id or command name) for bonus scoring */
+	primaryKey: string;
+	/** Full searchable string */
+	searchText: string;
+}
+
+function scoreTokens(query: string, entry: IndexedEntry): number | null {
+	const cleanQuery = query.trim().toLowerCase();
+	if (!cleanQuery) return 0;
+
+	const tokens = cleanQuery.split(/[\s/:]+/).filter(Boolean);
+	if (tokens.length === 0) return 0;
+
+	let totalScore = 0;
+	const primaryLower = entry.primaryKey.toLowerCase();
+	const labelLower = entry.label.toLowerCase();
+	const searchLower = entry.searchText.toLowerCase();
+
+	for (const token of tokens) {
+		const primaryHit = fuzzyMatch(token, primaryLower);
+		const labelHit = fuzzyMatch(token, labelLower);
+		// Only match description on contiguous substring (prevents scattered noise like "neo" matching "cha[n]g[e]l[o]g")
+		const descSubIdx = searchLower.indexOf(token);
+
+		if (!primaryHit.matches && !labelHit.matches && descSubIdx < 0) {
+			return null;
+		}
+
+		let best = Number.POSITIVE_INFINITY;
+		if (primaryHit.matches) {
+			best = Math.min(best, primaryHit.score - 40);
+			// Strong bonus for contiguous substring inside primaryKey (e.g. "neo" in "gemini-4-neon")
+			const idx = primaryLower.indexOf(token);
+			if (idx >= 0) {
+				best -= idx === 0 ? 120 : 80;
+			}
+		}
+		if (labelHit.matches) {
+			best = Math.min(best, labelHit.score - 20);
+			const idx = labelLower.indexOf(token);
+			if (idx >= 0) {
+				best -= idx === 0 ? 90 : 50;
+			}
+		}
+		if (descSubIdx >= 0) {
+			best = Math.min(best, 40 + descSubIdx * 0.1);
+		}
+		totalScore += best;
+	}
+
+	// Slight tie-breaker preference: exact/short commands & direct models rank crisply
+	const kindBias: Record<FuzzyCommandSuggestion["kind"], number> = {
+		command: -10,
+		model: -12,
+		skill: -6,
+		thinking: -4,
+		prompt: -2,
+		checkpoint: 0,
+	};
+	return totalScore + kindBias[entry.kind] + entry.label.length * 0.05;
+}
+
+export class FuzzyCommandEngine {
+	private readonly source: FuzzyCommandSource;
+
+	constructor(source: FuzzyCommandSource) {
+		this.source = source;
+	}
+
+	private buildEntries(): IndexedEntry[] {
+		const entries: IndexedEntry[] = [];
+		const seenValues = new Set<string>();
+
+		const push = (entry: IndexedEntry) => {
+			if (seenValues.has(entry.value)) return;
+			seenValues.add(entry.value);
+			entries.push(entry);
+		};
+
+		// 1. Built-in commands
+		for (const cmd of BUILTIN_SLASH_COMMANDS) {
+			push({
+				value: `/${cmd.name}`,
+				label: `/${cmd.name}`,
+				description: cmd.description,
+				kind: "command",
+				primaryKey: cmd.name,
+				searchText: `${cmd.name} ${cmd.description}`,
+			});
+		}
+
+		// 2. Dynamic Pi commands (extensions, prompts, skills)
+		for (const cmd of this.source.getCommands()) {
+			const cleanName = cmd.name.replace(/^\//, "");
+			const isSkill = cleanName.startsWith("skill:");
+			const kind: FuzzyCommandSuggestion["kind"] = isSkill
+				? "skill"
+				: cmd.source === "prompt"
+					? "prompt"
+					: "command";
+			const shortKey = isSkill ? cleanName.slice("skill:".length) : cleanName;
+			push({
+				value: `/${cleanName}`,
+				label: `/${cleanName}`,
+				description: cmd.description ?? (isSkill ? "skill" : "command"),
+				kind,
+				primaryKey: shortKey,
+				searchText: `${cleanName} ${shortKey} ${cmd.description ?? ""}`,
+			});
+		}
+
+		// 3. Direct fuzzy /model <id> entries — so typing "/neo" surfaces "/model gemini-4-neon"
+		const models = this.source.getModels();
+		const idCounts = new Map<string, number>();
+		for (const m of models) {
+			idCounts.set(m.id, (idCounts.get(m.id) ?? 0) + 1);
+		}
+		for (const m of models) {
+			const ambiguous = (idCounts.get(m.id) ?? 0) > 1;
+			const modelArg = ambiguous ? `${m.provider}/${m.id}` : m.id;
+			const value = `/model ${modelArg}`;
+			const desc = m.name && m.name !== m.id ? `${m.provider} · ${m.name}` : m.provider;
+			push({
+				value,
+				label: `/model ${modelArg}`,
+				description: desc,
+				kind: "model",
+				primaryKey: m.id,
+				searchText: `model ${m.id} ${m.name ?? ""} ${m.provider}`,
+			});
+		}
+
+		// 4. Direct /thinking <level> shortcuts
+		for (const level of THINKING_LEVELS) {
+			push({
+				value: `/thinking ${level}`,
+				label: `/thinking ${level}`,
+				description: `Set thinking level to ${level}`,
+				kind: "thinking",
+				primaryKey: `thinking ${level}`,
+				searchText: `thinking ${level} reasoning`,
+			});
+		}
+
+		return entries;
+	}
+
+	/**
+	 * Fuzzy-search slash commands & parameterized shortcuts (models, skills, thinking).
+	 * Input `rawInput` starts with `/`, e.g. `/neo` -> `/model gemini-4-neon`.
+	 */
+	searchSlash(rawInput: string, limit = 10): FuzzyCommandSuggestion[] {
+		if (!rawInput.startsWith("/")) return [];
+		const query = rawInput.slice(1);
+		const entries = this.buildEntries();
+
+		if (!query.trim()) {
+			return entries.slice(0, limit).map((e, i) => ({
+				value: e.value,
+				label: e.label,
+				description: e.description,
+				kind: e.kind,
+				score: i,
+			}));
+		}
+
+		const scored: FuzzyCommandSuggestion[] = [];
+		for (const entry of entries) {
+			const score = scoreTokens(query, entry);
+			if (score !== null) {
+				scored.push({
+					value: entry.value,
+					label: entry.label,
+					description: entry.description,
+					kind: entry.kind,
+					score,
+				});
+			}
+		}
+
+		scored.sort((a, b) => a.score - b.score || a.label.localeCompare(b.label));
+		return scored.slice(0, limit);
+	}
+
+	/**
+	 * Fuzzy-search `@c05` checkpoint references for attaching a checkpoint to a prompt.
+	 */
+	searchCheckpointRefs(query: string, limit = 8): FuzzyCommandSuggestion[] {
+		const clean = query.trim().toLowerCase();
+		const checkpoints = [...this.source.getCheckpoints()].reverse();
+		const out: FuzzyCommandSuggestion[] = [];
+
+		for (const ckpt of checkpoints) {
+			const haystack = `${ckpt.id} ${ckpt.title} ${ckpt.summary ?? ""}`.toLowerCase();
+			if (!clean) {
+				out.push({
+					value: `@${ckpt.id}`,
+					label: `@${ckpt.id}`,
+					description: ckpt.title,
+					kind: "checkpoint",
+					score: -ckpt.index,
+				});
+				continue;
+			}
+			const hit = fuzzyMatch(clean, haystack);
+			if (hit.matches) {
+				const idBonus = ckpt.id.toLowerCase().includes(clean) ? -80 : 0;
+				out.push({
+					value: `@${ckpt.id}`,
+					label: `@${ckpt.id}`,
+					description: ckpt.title,
+					kind: "checkpoint",
+					score: hit.score + idBonus,
+				});
+			}
+		}
+
+		out.sort((a, b) => a.score - b.score);
+		return out.slice(0, limit);
+	}
+
+	/**
+	 * Wrap Pi's built-in AutocompleteProvider so fuzzy `/neo` -> `/model gemini-4-neon`
+	 * and `@c05` checkpoint refs also work inside Pi's native / pi-open-tui editor (Zen mode!).
+	 */
+	wrapPiAutocompleteProvider(current: AutocompleteProvider): AutocompleteProvider {
+		return {
+			triggerCharacters: Array.from(
+				new Set([...(current.triggerCharacters ?? []), "/", "@"]),
+			),
+			getSuggestions: async (
+				lines: string[],
+				cursorLine: number,
+				cursorCol: number,
+				options: { signal: AbortSignal; force?: boolean },
+			): Promise<AutocompleteSuggestions | null> => {
+				const line = lines[cursorLine] ?? "";
+				const beforeCursor = line.slice(0, cursorCol);
+
+				// Fuzzy slash commands on line 0 when typing `/...`
+				if (cursorLine === 0 && beforeCursor.startsWith("/")) {
+					const hits = this.searchSlash(beforeCursor, 12);
+					if (hits.length > 0) {
+						return {
+							prefix: beforeCursor,
+							items: hits.map<AutocompleteItem>((h) => ({
+								value: h.value,
+								label: h.label,
+								description: h.description,
+							})),
+						};
+					}
+				}
+
+				// Checkpoint references `@c...`
+				const ckptMatch = beforeCursor.match(/(?:^|\s)(@c[0-9a-zA-Z_-]*)$/);
+				if (ckptMatch) {
+					const token = ckptMatch[1] ?? "@";
+					const hits = this.searchCheckpointRefs(token.slice(1), 8);
+					if (hits.length > 0) {
+						return {
+							prefix: token,
+							items: hits.map<AutocompleteItem>((h) => ({
+								value: h.value,
+								label: h.label,
+								description: h.description,
+							})),
+						};
+					}
+				}
+
+				return current.getSuggestions(lines, cursorLine, cursorCol, options);
+			},
+			applyCompletion: (lines, cursorLine, cursorCol, item, prefix) => {
+				const line = lines[cursorLine] ?? "";
+				if (prefix.startsWith("/") && cursorLine === 0) {
+					const nextLine = item.value + line.slice(cursorCol);
+					const nextLines = [...lines];
+					nextLines[cursorLine] = nextLine;
+					return {
+						lines: nextLines,
+						cursorLine,
+						cursorCol: item.value.length,
+					};
+				}
+				return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+			},
+			shouldTriggerFileCompletion: (lines, cursorLine, cursorCol) =>
+				current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true,
+		};
+	}
+}
