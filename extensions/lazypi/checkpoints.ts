@@ -240,6 +240,10 @@ function mergeDiff(diffs: FileDiffRecord[], incoming: FileDiffRecord): void {
 export class CheckpointStore {
 	private checkpoints: Checkpoint[] = [];
 	private activeTurn: Checkpoint | null = null;
+	private committedAssistantText = "";
+	private committedThinkingText = "";
+	private streamingAssistantText = "";
+	private streamingThinkingText = "";
 	private toolArgsById = new Map<string, { name: string; args: Record<string, unknown> }>();
 
 	getAll(): Checkpoint[] {
@@ -334,6 +338,10 @@ export class CheckpointStore {
 	loadFromSessionEntries(entries: readonly Record<string, unknown>[]): void {
 		this.checkpoints = [];
 		this.activeTurn = null;
+		this.committedAssistantText = "";
+		this.committedThinkingText = "";
+		this.streamingAssistantText = "";
+		this.streamingThinkingText = "";
 		this.toolArgsById.clear();
 
 		const pendingPins = new Map<string, boolean>();
@@ -488,10 +496,22 @@ export class CheckpointStore {
 
 	// ── Live Event Updaters (work even when sidebar/Zen is collapsed!) ────────
 
+	private static joinParagraphs(committed: string, streaming: string): string {
+		const left = committed.trim();
+		const right = streaming.trim();
+		if (left && right) return `${left}\n\n${right}`;
+		return left || right;
+	}
+
 	onUserPrompt(text: string): Checkpoint {
 		if (this.activeTurn) {
 			this.activeTurn.streaming = false;
+			this.activeTurn.livePhase = undefined;
 		}
+		this.committedAssistantText = "";
+		this.committedThinkingText = "";
+		this.streamingAssistantText = "";
+		this.streamingThinkingText = "";
 		const index = this.checkpoints.length + 1;
 		const ckpt: Checkpoint = {
 			id: formatCheckpointId(index),
@@ -500,6 +520,7 @@ export class CheckpointStore {
 			explicitTitle: false,
 			pinned: false,
 			streaming: true,
+			livePhase: "thinking",
 			createdAt: Date.now(),
 			userPrompt: text,
 			assistantText: "",
@@ -512,24 +533,142 @@ export class CheckpointStore {
 		return ckpt;
 	}
 
-	onAssistantUpdate(content: unknown): Checkpoint {
+	/** Called on `message_start` for an assistant message within a multi-step turn. */
+	onAssistantStart(content?: unknown): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		ckpt.streaming = true;
-		const parsed = extractTextFromContent(content);
-		if (parsed.text) ckpt.assistantText = parsed.text;
-		if (parsed.thinking) ckpt.thinkingText = parsed.thinking;
+		// Commit any prior un-ended streaming buffer before starting the next assistant message
+		if (this.streamingAssistantText) {
+			this.committedAssistantText = CheckpointStore.joinParagraphs(
+				this.committedAssistantText,
+				this.streamingAssistantText,
+			);
+			this.streamingAssistantText = "";
+		}
+		if (this.streamingThinkingText) {
+			this.committedThinkingText = CheckpointStore.joinParagraphs(
+				this.committedThinkingText,
+				this.streamingThinkingText,
+			);
+			this.streamingThinkingText = "";
+		}
+		ckpt.livePhase = "thinking";
+		if (content !== undefined) {
+			return this.onAssistantUpdate(content);
+		}
 		return ckpt;
 	}
 
-	onAssistantEnd(content: unknown, usage?: { totalTokens?: number; cost?: { total?: number } }): Checkpoint {
+	onAssistantUpdate(
+		content: unknown,
+		assistantMessageEvent?: Record<string, unknown>,
+	): Checkpoint {
+		const ckpt = this.ensureActiveTurn();
+		ckpt.streaming = true;
+
+		const parsed = extractTextFromContent(content);
+		const evType =
+			assistantMessageEvent && typeof assistantMessageEvent.type === "string"
+				? assistantMessageEvent.type
+				: undefined;
+		const evDelta =
+			assistantMessageEvent && typeof assistantMessageEvent.delta === "string"
+				? assistantMessageEvent.delta
+				: undefined;
+
+		if (parsed.text) {
+			this.streamingAssistantText = parsed.text;
+		} else if (evType === "text_delta" && evDelta) {
+			this.streamingAssistantText += evDelta;
+		}
+
+		if (parsed.thinking) {
+			this.streamingThinkingText = parsed.thinking;
+		} else if (evType === "thinking_delta" && evDelta) {
+			this.streamingThinkingText += evDelta;
+		}
+
+		if (evType === "text_delta" || evType === "text_start" || parsed.text) {
+			ckpt.livePhase = "text";
+		} else if (evType === "thinking_delta" || evType === "thinking_start" || parsed.thinking) {
+			ckpt.livePhase = "thinking";
+		}
+
+		// Surface in-flight toolCall blocks as soon as the model starts generating them
+		if (parsed.toolCalls.length > 0) {
+			ckpt.livePhase = "tool";
+			for (const tc of parsed.toolCalls) {
+				if (tc.name === "checkpoint") continue;
+				const target = describeToolTarget(tc.name, tc.arguments);
+				const existing = ckpt.tools.find((t) => t.id === tc.id);
+				if (!existing) {
+					ckpt.tools.push({
+						id: tc.id,
+						name: tc.name,
+						target,
+						status: "running",
+						summary: "preparing…",
+						output: "",
+						startedAt: Date.now(),
+						expanded: false,
+					});
+				} else if (existing.status === "running" && target && target !== tc.name) {
+					existing.target = target;
+				}
+			}
+		} else if (evType === "toolcall_start" || evType === "toolcall_delta") {
+			ckpt.livePhase = "tool";
+		}
+
+		ckpt.assistantText = CheckpointStore.joinParagraphs(
+			this.committedAssistantText,
+			this.streamingAssistantText,
+		);
+		ckpt.thinkingText = CheckpointStore.joinParagraphs(
+			this.committedThinkingText,
+			this.streamingThinkingText,
+		);
+		return ckpt;
+	}
+
+	onAssistantEnd(
+		content: unknown,
+		usage?: { totalTokens?: number; cost?: { total?: number } },
+		meta?: { stopReason?: string; errorMessage?: string },
+	): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		const parsed = extractTextFromContent(content);
-		if (parsed.text) {
-			ckpt.assistantText = parsed.text;
+		const finalText = parsed.text || this.streamingAssistantText;
+		const finalThinking = parsed.thinking || this.streamingThinkingText;
+
+		if (finalText) {
+			this.committedAssistantText = CheckpointStore.joinParagraphs(
+				this.committedAssistantText,
+				finalText,
+			);
 		}
-		if (parsed.thinking) {
-			ckpt.thinkingText = parsed.thinking;
+		if (finalThinking) {
+			this.committedThinkingText = CheckpointStore.joinParagraphs(
+				this.committedThinkingText,
+				finalThinking,
+			);
 		}
+		if ((meta?.stopReason === "error" || meta?.stopReason === "aborted") && meta.errorMessage) {
+			const notice =
+				meta.stopReason === "aborted"
+					? `_${meta.errorMessage}_`
+					: `**Error:** ${meta.errorMessage}`;
+			this.committedAssistantText = CheckpointStore.joinParagraphs(
+				this.committedAssistantText,
+				notice,
+			);
+		}
+
+		this.streamingAssistantText = "";
+		this.streamingThinkingText = "";
+		ckpt.assistantText = this.committedAssistantText;
+		ckpt.thinkingText = this.committedThinkingText;
+
 		if (typeof usage?.totalTokens === "number") {
 			ckpt.tokensUsed = (ckpt.tokensUsed ?? 0) + usage.totalTokens;
 		}
@@ -542,19 +681,49 @@ export class CheckpointStore {
 	onToolStart(toolCallId: string, toolName: string, args: Record<string, unknown>): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		if (toolName === "checkpoint") return ckpt;
+		ckpt.streaming = true;
+		ckpt.livePhase = "tool";
 		this.toolArgsById.set(toolCallId, { name: toolName, args });
+		const target = describeToolTarget(toolName, args);
 		const existing = ckpt.tools.find((t) => t.id === toolCallId);
 		if (!existing) {
 			ckpt.tools.push({
 				id: toolCallId,
 				name: toolName,
-				target: describeToolTarget(toolName, args),
+				target,
 				status: "running",
 				summary: "running…",
 				output: "",
 				startedAt: Date.now(),
 				expanded: false,
 			});
+		} else {
+			existing.target = target;
+			existing.status = "running";
+			existing.summary = "running…";
+		}
+		return ckpt;
+	}
+
+	onToolUpdate(toolCallId: string, toolName: string, partialResult: unknown): Checkpoint {
+		const ckpt = this.ensureActiveTurn();
+		if (toolName === "checkpoint") return ckpt;
+		const rec = ckpt.tools.find((t) => t.id === toolCallId);
+		if (!rec) return ckpt;
+		const resObj =
+			partialResult && typeof partialResult === "object"
+				? (partialResult as Record<string, unknown>)
+				: {};
+		const parsed = extractTextFromContent(resObj.content);
+		if (parsed.text) {
+			rec.output = parsed.text;
+			const lastLine =
+				parsed.text
+					.split("\n")
+					.filter((l) => l.trim().length > 0)
+					.at(-1) ?? "running…";
+			const short = lastLine.length > 36 ? `${lastLine.slice(0, 33)}…` : lastLine;
+			rec.summary = `… ${short}`;
 		}
 		return ckpt;
 	}
@@ -596,7 +765,24 @@ export class CheckpointStore {
 
 	onAgentEnd(): void {
 		if (this.activeTurn) {
+			if (this.streamingAssistantText) {
+				this.committedAssistantText = CheckpointStore.joinParagraphs(
+					this.committedAssistantText,
+					this.streamingAssistantText,
+				);
+				this.activeTurn.assistantText = this.committedAssistantText;
+				this.streamingAssistantText = "";
+			}
+			if (this.streamingThinkingText) {
+				this.committedThinkingText = CheckpointStore.joinParagraphs(
+					this.committedThinkingText,
+					this.streamingThinkingText,
+				);
+				this.activeTurn.thinkingText = this.committedThinkingText;
+				this.streamingThinkingText = "";
+			}
 			this.activeTurn.streaming = false;
+			this.activeTurn.livePhase = undefined;
 		}
 	}
 

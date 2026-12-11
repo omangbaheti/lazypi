@@ -46,6 +46,7 @@ export interface Checkpoint {
 	explicitTitle: boolean; // true if set by the model's checkpoint tool
 	pinned: boolean;
 	streaming: boolean;
+	livePhase?: "thinking" | "text" | "tool";
 	createdAt: number;
 	userPrompt: string;
 	assistantText: string;
@@ -163,6 +164,7 @@ export interface HitRegion {
 		| { type: "select_ext_row"; index: number; toggle: boolean }
 		| { type: "toggle_skill_scope" }
 		| { type: "toggle_skill_sort" }
+		| { type: "focus_ext_inspector" }
 		| { type: "select_output_tab"; tab: OutputTab }
 		| { type: "select_diff_scope"; scope: DiffScope }
 		| { type: "select_diff_file"; index: number }

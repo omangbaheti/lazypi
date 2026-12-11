@@ -89,18 +89,26 @@ export class TranscriptMarkdownRenderer {
 		this.cache.clear();
 	}
 
-	render(markdownText: string, width: number, paddingX = 2): string[] {
+	render(markdownText: string, width: number, paddingX = 2, streaming = false): string[] {
 		const safeW = Math.max(12, width);
-		const key = `${safeW}:${paddingX}:${markdownText.length}:${markdownText.slice(0, 64)}:${markdownText.slice(-64)}`;
+		// Auto-close an in-progress fenced code block while streaming so syntax highlighting works live
+		let prepared = markdownText;
+		if (streaming) {
+			const fences = prepared.match(/^\s*```/gm);
+			if (fences && fences.length % 2 === 1) {
+				prepared = `${prepared}\n\`\`\``;
+			}
+		}
+		const key = `${safeW}:${paddingX}:${streaming ? 1 : 0}:${prepared.length}:${prepared.slice(0, 64)}:${prepared.slice(-64)}`;
 		const cached = this.cache.get(key);
 		if (cached) return cached;
 
 		let lines: string[];
 		try {
-			const md = new Markdown(markdownText, paddingX, 0, this.mdTheme);
+			const md = new Markdown(prepared, paddingX, 0, this.mdTheme);
 			lines = md.render(safeW).map(stripForcedBg);
 		} catch {
-			lines = markdownText.split("\n").map((l) => `${" ".repeat(paddingX)}${l}`);
+			lines = prepared.split("\n").map((l) => `${" ".repeat(paddingX)}${l}`);
 		}
 
 		if (this.cache.size >= this.maxEntries) {

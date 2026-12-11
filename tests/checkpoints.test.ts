@@ -137,3 +137,47 @@ test("live turn updates upgrade active checkpoint on explicit checkpoint tool ca
 	store.onAgentEnd();
 	assert.equal(marked.streaming, false);
 });
+
+test("multi-step streaming accumulates assistant messages across tool calls and captures deltas & tool updates", () => {
+	const store = new CheckpointStore();
+	const ckpt = store.onUserPrompt("Fix streaming in lazypi");
+
+	// Step 1: Thinking deltas stream before text arrives
+	store.onAssistantStart([]);
+	store.onAssistantUpdate([], { type: "thinking_delta", delta: "Checking " });
+	store.onAssistantUpdate([], { type: "thinking_delta", delta: "message_update" });
+	assert.equal(ckpt.livePhase, "thinking");
+	assert.equal(ckpt.thinkingText, "Checking message_update");
+
+	// Step 2: Assistant message #1 streams text + prepares toolCall
+	store.onAssistantUpdate([{ type: "text", text: "Inspecting files first." }]);
+	assert.equal(ckpt.livePhase, "text");
+	assert.equal(ckpt.assistantText, "Inspecting files first.");
+	store.onAssistantUpdate([
+		{ type: "text", text: "Inspecting files first." },
+		{ type: "toolCall", id: "tc-read", name: "read", arguments: { path: "index.ts" } },
+	]);
+	assert.equal(ckpt.livePhase, "tool");
+	assert.equal(ckpt.tools.length, 1);
+	assert.equal(ckpt.tools[0]!.target, "index.ts");
+	store.onAssistantEnd([{ type: "text", text: "Inspecting files first." }]);
+
+	// Step 3: Tool executes and streams partial output via tool_execution_update
+	store.onToolStart("tc-read", "read", { path: "index.ts" });
+	store.onToolUpdate("tc-read", "read", { content: [{ type: "text", text: "line 1\nline 2 streaming" }] });
+	assert.match(ckpt.tools[0]!.summary, /line 2 streaming/);
+	store.onToolEnd("tc-read", "read", { content: [{ type: "text", text: "full file" }] }, false);
+
+	// Step 4: Assistant message #2 starts streaming token-by-token — MUST NOT wipe message #1!
+	store.onAssistantStart([]);
+	store.onAssistantUpdate([{ type: "text", text: "Fixed" }]);
+	assert.ok(ckpt.assistantText.includes("Inspecting files first."), "message #1 must be preserved");
+	assert.ok(ckpt.assistantText.includes("Fixed"), "message #2 streaming token must appear");
+
+	store.onAssistantUpdate([{ type: "text", text: "Fixed the streaming bug!" }]);
+	store.onAssistantEnd([{ type: "text", text: "Fixed the streaming bug!" }]);
+	store.onAgentEnd();
+
+	assert.equal(ckpt.streaming, false);
+	assert.equal(ckpt.assistantText, "Inspecting files first.\n\nFixed the streaming bug!");
+});
