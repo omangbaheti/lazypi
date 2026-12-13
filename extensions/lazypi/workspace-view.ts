@@ -2402,10 +2402,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.dockedOverlayHeight = dockedAboveOverlay ? rawDockHeight : 0;
 
 		const showStatusStrip = dockedAboveOverlay || termHeight >= 18;
-		const promptHeight = dockedAboveOverlay ? 0 : 3;
 		const statusHeight = showStatusStrip ? 1 : 0;
 		const footerHeight = dockedAboveOverlay ? 0 : 1;
 		const availableHeight = dockedAboveOverlay ? termHeight - rawDockHeight : termHeight;
+		const maxPromptInnerLines = Math.max(
+			1,
+			Math.min(8, Math.floor((availableHeight - statusHeight - footerHeight) * 0.35)),
+		);
+		const promptHeight = dockedAboveOverlay
+			? 0
+			: this.prompt.measureBoxHeight(safeWidth, maxPromptInnerLines);
 		const mainHeight = Math.max(5, availableHeight - promptHeight - statusHeight - footerHeight);
 
 		let workspaceLines: string[];
@@ -2500,6 +2506,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					streamingPhase: livePhase,
 					awaitingUserAnswer: meta.awaitingUserAnswer,
 					spinnerFrame: this.streamSpinnerFrame,
+					maxInnerLines: maxPromptInnerLines,
 				});
 		if (!dockedAboveOverlay) {
 			this.hitRegions.push({
@@ -2514,7 +2521,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				x: 1,
 				y: promptStartY + 1,
 				width: Math.max(1, safeWidth - 2),
-				height: 1,
+				height: Math.max(1, promptLines.length - 2),
 			});
 		}
 

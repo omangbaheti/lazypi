@@ -409,6 +409,7 @@ export function compositeHelpModal(
 		"",
 		`  ${paint("PROMPT & FUZZY COMMANDS", PALETTE.accent, PALETTE.bold)}`,
 		`  ${paint("i / Esc         ", PALETTE.ink, PALETTE.bold)}${paint("Focus bottom prompt / return to NAV mode", PALETTE.inkMuted)}`,
+		`  ${paint("Shift+⏎ · Ctrl+←/→", PALETTE.ink, PALETTE.bold)}${paint("Newline (auto-grows box) · Skip words · Ctrl+Bksp delete word", PALETTE.inkMuted)}`,
 		`  ${paint("/neo            ", PALETTE.ink, PALETTE.bold)}${paint("Fuzzy match commands & models (/model gemini-4-neon)", PALETTE.inkMuted)}`,
 		`  ${paint("@c05 · Mouse    ", PALETTE.ink, PALETTE.bold)}${paint("Reference checkpoint · Click panes/tabs/rows & wheel", PALETTE.inkMuted)}`,
 	];

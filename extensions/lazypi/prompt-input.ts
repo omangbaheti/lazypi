@@ -52,6 +52,147 @@ export function formatStreamingBadge(
 
 const MODIFY_OTHER_KEYS_RE = /^\x1b\[27;(\d+);(\d+)~$/;
 const KITTY_RELEASE_RE = /^\x1b\[[0-9:]+;[0-9]+:3[u~]$/;
+const CTRL_OR_ALT_BS_KITTY_RE = /^\x1b\[(?:8|127);(?:3|5)(?::[12])?u$/;
+const CTRL_OR_ALT_BS_MOK_RE = /^\x1b\[27;(?:3|5);(?:8|127)~$/;
+const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+
+function isWordChar(ch: string): boolean {
+	return WORD_CHAR_RE.test(ch);
+}
+
+/** Move left across one word or punctuation run (stops cleanly at line breaks). */
+export function findPrevWordBoundary(text: string, cursor: number): number {
+	let i = Math.max(0, Math.min(text.length, cursor));
+	if (i <= 0) return 0;
+	if (text[i - 1] === "\n") return i - 1;
+	while (i > 0 && (text[i - 1] === " " || text[i - 1] === "\t")) i--;
+	if (i === 0 || text[i - 1] === "\n") return i;
+	if (isWordChar(text[i - 1]!)) {
+		while (i > 0 && isWordChar(text[i - 1]!)) i--;
+	} else {
+		while (i > 0 && !isWordChar(text[i - 1]!) && !/\s/.test(text[i - 1]!)) i--;
+	}
+	return i;
+}
+
+/** Move right across one word or punctuation run (stops cleanly at line breaks). */
+export function findNextWordBoundary(text: string, cursor: number): number {
+	const len = text.length;
+	let i = Math.max(0, Math.min(len, cursor));
+	if (i >= len) return len;
+	if (text[i] === "\n") return i + 1;
+	while (i < len && (text[i] === " " || text[i] === "\t")) i++;
+	if (i >= len || text[i] === "\n") return i;
+	if (isWordChar(text[i]!)) {
+		while (i < len && isWordChar(text[i]!)) i++;
+	} else {
+		while (i < len && !isWordChar(text[i]!) && !/\s/.test(text[i]!)) i++;
+	}
+	return i;
+}
+
+function isWordLeftKey(data: string): boolean {
+	return matchesKey(data, "ctrl+left") || matchesKey(data, "alt+left");
+}
+
+function isWordRightKey(data: string): boolean {
+	return matchesKey(data, "ctrl+right") || matchesKey(data, "alt+right");
+}
+
+function isWordBackspaceKey(data: string): boolean {
+	return (
+		matchesKey(data, "ctrl+backspace") ||
+		matchesKey(data, "alt+backspace") ||
+		matchesKey(data, "ctrl+w") ||
+		data === "\x08" ||
+		CTRL_OR_ALT_BS_KITTY_RE.test(data) ||
+		CTRL_OR_ALT_BS_MOK_RE.test(data)
+	);
+}
+
+function isWordDeleteForwardKey(data: string): boolean {
+	return (
+		matchesKey(data, "ctrl+delete") ||
+		matchesKey(data, "alt+delete") ||
+		matchesKey(data, "alt+d")
+	);
+}
+
+interface VisualPromptLine {
+	text: string;
+	start: number;
+	end: number;
+	logicalIndex: number;
+}
+
+export function wrapPromptVisualLines(text: string, maxWidth: number): VisualPromptLine[] {
+	const safeW = Math.max(4, maxWidth);
+	const out: VisualPromptLine[] = [];
+	let logicalIndex = 0;
+	let lineStart = 0;
+
+	while (lineStart <= text.length) {
+		const nl = text.indexOf("\n", lineStart);
+		const lineEnd = nl === -1 ? text.length : nl;
+
+		if (lineStart === lineEnd) {
+			out.push({ text: "", start: lineStart, end: lineEnd, logicalIndex });
+		} else {
+			let pos = lineStart;
+			while (pos < lineEnd) {
+				if (lineEnd - pos <= safeW) {
+					out.push({
+						text: text.slice(pos, lineEnd),
+						start: pos,
+						end: lineEnd,
+						logicalIndex,
+					});
+					break;
+				}
+				// Prefer wrapping cleanly after whitespace so words stay intact
+				const hardEnd = pos + safeW;
+				let splitAt = hardEnd;
+				const minWordSplit = pos + Math.max(1, Math.floor(safeW * 0.3));
+				for (let k = hardEnd; k > minWordSplit; k--) {
+					if (text[k - 1] === " " || text[k - 1] === "\t") {
+						splitAt = k;
+						break;
+					}
+				}
+				out.push({
+					text: text.slice(pos, splitAt),
+					start: pos,
+					end: splitAt,
+					logicalIndex,
+				});
+				pos = splitAt;
+			}
+		}
+
+		if (nl === -1) break;
+		lineStart = nl + 1;
+		logicalIndex++;
+	}
+
+	return out.length > 0 ? out : [{ text: "", start: 0, end: 0, logicalIndex: 0 }];
+}
+
+function locateCursorInVisualLines(
+	lines: readonly VisualPromptLine[],
+	cursor: number,
+): { row: number; col: number } {
+	for (let r = 0; r < lines.length; r++) {
+		const line = lines[r]!;
+		const next = lines[r + 1];
+		const isLastChunkOfLogical = !next || next.logicalIndex !== line.logicalIndex;
+		if (cursor >= line.start && (cursor < line.end || (isLastChunkOfLogical && cursor === line.end))) {
+			return { row: r, col: cursor - line.start };
+		}
+	}
+	const lastRow = Math.max(0, lines.length - 1);
+	const last = lines[lastRow]!;
+	return { row: lastRow, col: last.text.length };
+}
 
 /** Returns true for Kitty Keyboard Protocol key-release events (event type :3). */
 export function isKittyKeyRelease(data: string): boolean {
@@ -108,6 +249,7 @@ export class PromptInput {
 	private suggestions: FuzzyCommandSuggestion[] = [];
 	private suggestionIdx = 0;
 	private suggestionPrefix = "";
+	private lastWrapWidth = 76;
 
 	private readonly fuzzy: FuzzyCommandEngine;
 
@@ -117,6 +259,25 @@ export class PromptInput {
 
 	getText(): string {
 		return this.text;
+	}
+
+	getCursor(): number {
+		return this.cursor;
+	}
+
+	private computeWrapWidth(boxWidth: number): number {
+		const safeBoxW = Math.max(24, boxWidth);
+		const innerW = safeBoxW - 2;
+		// Reserve 3 cols for " ❯ " prefix + 1 col right margin + 1 col for EOL block cursor
+		return Math.max(8, innerW - 5);
+	}
+
+	measureBoxHeight(boxWidth: number, maxInnerLines = 8): number {
+		const wrapW = this.computeWrapWidth(boxWidth);
+		this.lastWrapWidth = wrapW;
+		const visualLines = wrapPromptVisualLines(this.text, wrapW);
+		const innerLines = Math.max(1, Math.min(Math.max(1, maxInnerLines), visualLines.length));
+		return innerLines + 2;
 	}
 
 	setText(next: string): void {
@@ -208,9 +369,12 @@ export class PromptInput {
 		| { action: "blur" }
 		| { action: "submit"; event: PromptSubmitEvent }
 		| { action: "handled" } {
-		// Bracketed paste stripping
+		// Bracketed paste stripping (normalize CRLF/CR so pasted multiline prompts grow cleanly)
 		if (data.startsWith("\x1b[200~")) {
-			const pasted = data.replace(/^\x1b\[200~/, "").replace(/\x1b\[201~$/, "");
+			const pasted = data
+				.replace(/^\x1b\[200~/, "")
+				.replace(/\x1b\[201~$/, "")
+				.replace(/\r\n?/g, "\n");
 			this.insertText(pasted);
 			return { action: "handled" };
 		}
@@ -290,6 +454,35 @@ export class PromptInput {
 			return { action: "handled" };
 		}
 
+		// Word movement & deletion (check BEFORE single-char arrows & backspace!)
+		if (isWordLeftKey(data)) {
+			this.cursor = findPrevWordBoundary(this.text, this.cursor);
+			this.refreshSuggestions();
+			return { action: "handled" };
+		}
+		if (isWordRightKey(data)) {
+			this.cursor = findNextWordBoundary(this.text, this.cursor);
+			this.refreshSuggestions();
+			return { action: "handled" };
+		}
+		if (isWordBackspaceKey(data)) {
+			if (this.cursor > 0) {
+				const target = findPrevWordBoundary(this.text, this.cursor);
+				this.text = this.text.slice(0, target) + this.text.slice(this.cursor);
+				this.cursor = target;
+				this.refreshSuggestions();
+			}
+			return { action: "handled" };
+		}
+		if (isWordDeleteForwardKey(data)) {
+			if (this.cursor < this.text.length) {
+				const target = findNextWordBoundary(this.text, this.cursor);
+				this.text = this.text.slice(0, this.cursor) + this.text.slice(target);
+				this.refreshSuggestions();
+			}
+			return { action: "handled" };
+		}
+
 		// Cursor movement & readline shortcuts
 		if (matchesKey(data, "left") || matchesKey(data, "ctrl+b")) {
 			this.cursor = Math.max(0, this.cursor - 1);
@@ -327,15 +520,7 @@ export class PromptInput {
 			this.refreshSuggestions();
 			return { action: "handled" };
 		}
-		if (matchesKey(data, "ctrl+w")) {
-			const before = this.text.slice(0, this.cursor);
-			const trimmed = before.replace(/\S+\s*$/, "");
-			this.text = trimmed + this.text.slice(this.cursor);
-			this.cursor = trimmed.length;
-			this.refreshSuggestions();
-			return { action: "handled" };
-		}
-		if (matchesKey(data, "backspace") || data === "\x7f" || data === "\b") {
+		if (matchesKey(data, "backspace") || data === "\x7f") {
 			if (this.cursor > 0) {
 				this.text = this.text.slice(0, this.cursor - 1) + this.text.slice(this.cursor);
 				this.cursor--;
@@ -351,8 +536,16 @@ export class PromptInput {
 			return { action: "handled" };
 		}
 
-		// History navigation when no autocomplete open
+		// Multiline Up/Down cursor movement (falls through to prompt history on top/bottom line)
 		if (matchesKey(data, "up")) {
+			const visualLines = wrapPromptVisualLines(this.text, this.lastWrapWidth);
+			const pos = locateCursorInVisualLines(visualLines, this.cursor);
+			if (pos.row > 0) {
+				const prev = visualLines[pos.row - 1]!;
+				this.cursor = Math.min(prev.end, prev.start + pos.col);
+				this.refreshSuggestions();
+				return { action: "handled" };
+			}
 			if (this.history.length > 0) {
 				if (this.historyIdx === -1) {
 					this.draftBeforeHistory = this.text;
@@ -365,6 +558,14 @@ export class PromptInput {
 			return { action: "handled" };
 		}
 		if (matchesKey(data, "down")) {
+			const visualLines = wrapPromptVisualLines(this.text, this.lastWrapWidth);
+			const pos = locateCursorInVisualLines(visualLines, this.cursor);
+			if (pos.row < visualLines.length - 1) {
+				const next = visualLines[pos.row + 1]!;
+				this.cursor = Math.min(next.end, next.start + pos.col);
+				this.refreshSuggestions();
+				return { action: "handled" };
+			}
 			if (this.historyIdx !== -1) {
 				if (this.historyIdx < this.history.length - 1) {
 					this.historyIdx++;
@@ -401,8 +602,8 @@ export class PromptInput {
 	}
 
 	/**
-	 * Render a clean, pure 3-row persistent prompt box with unbroken borders.
-	 * Status and keybind instructions render cleanly on separate lines underneath.
+	 * Render a clean persistent prompt box that automatically grows vertically
+	 * as multiline or wrapped input expands (up to maxInnerLines).
 	 */
 	renderPromptBox(options: {
 		width: number;
@@ -411,9 +612,11 @@ export class PromptInput {
 		streamingPhase?: Checkpoint["livePhase"];
 		awaitingUserAnswer?: boolean;
 		spinnerFrame?: number;
+		maxInnerLines?: number;
 	}): string[] {
 		const width = Math.max(24, options.width);
 		const innerW = width - 2;
+		const maxInner = Math.max(1, options.maxInnerLines ?? 8);
 		const borderColor = options.focused
 			? PALETTE.accent
 			: options.streaming
@@ -421,34 +624,45 @@ export class PromptInput {
 				: PALETTE.border;
 
 		const chevron = paint("❯ ", options.focused ? PALETTE.accent : PALETTE.inkMuted, PALETTE.bold);
-		const textAvail = Math.max(8, innerW - 4);
+		const contPrefix = "  ";
+		const wrapW = this.computeWrapWidth(width);
+		this.lastWrapWidth = wrapW;
 
-		let inputDisplay: string;
-		if (!this.text) {
-			inputDisplay = options.focused
-				? `${CURSOR_MARKER}${paint(" ", PALETTE.inverse)}`
-				: "";
-		} else {
-			const flat = this.text.replace(/\n/g, " ↵ ");
-			const before = this.text.slice(0, this.cursor).replace(/\n/g, " ↵ ");
-			const curPos = before.length;
-			let start = 0;
-			if (curPos > textAvail - 2) {
-				start = Math.max(0, curPos - (textAvail - 4));
-			}
-			const slice = flat.slice(start, start + textAvail);
-			const relCur = curPos - start;
-			if (options.focused) {
-				const leftPart = slice.slice(0, relCur);
-				const cursorChar = slice[relCur] ?? " ";
-				const rightPart = slice.slice(relCur + 1);
-				inputDisplay =
+		const visualLines = wrapPromptVisualLines(this.text, wrapW);
+		const curPos = locateCursorInVisualLines(visualLines, this.cursor);
+		const visibleCount = Math.max(1, Math.min(maxInner, visualLines.length));
+
+		// Scroll vertically to keep cursor visible when prompt exceeds maxInnerLines
+		let scrollTop = 0;
+		if (visualLines.length > visibleCount) {
+			scrollTop = Math.max(
+				0,
+				Math.min(visualLines.length - visibleCount, curPos.row - visibleCount + 1),
+			);
+		}
+
+		const bodyLines: string[] = [];
+		for (let i = 0; i < visibleCount; i++) {
+			const rowIdx = scrollTop + i;
+			const vline = visualLines[rowIdx]!;
+			const prefix = rowIdx === 0 ? chevron : contPrefix;
+
+			let lineDisplay: string;
+			if (options.focused && rowIdx === curPos.row) {
+				const leftPart = vline.text.slice(0, curPos.col);
+				const cursorChar = vline.text[curPos.col] ?? " ";
+				const rightPart = vline.text.slice(curPos.col + 1);
+				lineDisplay =
 					`${paint(leftPart, PALETTE.ink)}` +
 					`${CURSOR_MARKER}${paint(cursorChar, PALETTE.inverse)}` +
 					`${paint(rightPart, PALETTE.ink)}`;
+			} else if (options.focused) {
+				lineDisplay = paint(vline.text, PALETTE.ink);
 			} else {
-				inputDisplay = paint(truncateToWidth(slice, textAvail, "…"), PALETTE.inkSecondary);
+				lineDisplay = paint(truncateToWidth(vline.text, wrapW + 1, "…"), PALETTE.inkSecondary);
 			}
+
+			bodyLines.push(fillRow(` ${prefix}${lineDisplay}`, "", innerW));
 		}
 
 		const streamingLeft =
@@ -456,15 +670,20 @@ export class PromptInput {
 				? formatStreamingBadge(options.streamingPhase, options.spinnerFrame ?? 0, width < 68)
 				: undefined;
 
-		const inputRow = fillRow(` ${chevron}${inputDisplay}`, "", innerW);
+		const bottomRight =
+			visualLines.length > visibleCount
+				? paint(`L${curPos.row + 1}/${visualLines.length}`, PALETTE.inkMuted)
+				: undefined;
+
 		return renderBoxPane({
 			title: "",
 			titleRich: streamingLeft,
+			bottomRight,
 			width,
-			height: 3,
+			height: visibleCount + 2,
 			focused: options.focused,
 			borderColor,
-			lines: [inputRow],
+			lines: bodyLines,
 		});
 	}
 }
