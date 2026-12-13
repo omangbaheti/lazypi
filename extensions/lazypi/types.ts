@@ -7,7 +7,7 @@ export type SkillInvocationState = "enabled" | "model-disabled" | "disabled";
 export type SkillConfigScope = "project" | "global";
 export type SkillStateSource = "project" | "global" | "default";
 export type SkillSortMode = "alpha" | "group";
-export type OutputTab = "transcript" | "diff" | "tools" | "thinking" | "raw";
+export type OutputTab = "transcript" | "diff" | "tools" | "thinking" | "context" | "raw";
 export type DiffFileStatus = "M" | "A" | "D" | "R" | "?";
 export type DiffScope = "all" | "checkpoint";
 
@@ -222,6 +222,9 @@ export interface HitRegion {
 		| { type: "select_mcp_tool"; serverName: string; toolIndex: number; toggle: boolean }
 		| { type: "focus_ext_inspector" }
 		| { type: "select_output_tab"; tab: OutputTab }
+		| { type: "select_context_tile"; index: number; zoom: boolean }
+		| { type: "toggle_context_window_mode" }
+		| { type: "context_zoom_out" }
 		| { type: "select_transcript_line"; lineIndex: number }
 		| { type: "select_diff_scope"; scope: DiffScope }
 		| { type: "select_diff_file"; index: number }

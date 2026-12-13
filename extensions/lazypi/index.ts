@@ -30,6 +30,7 @@ import {
 	extractPlainMessageText,
 	resolveCheckpointForkEntryId,
 } from "./checkpoints.ts";
+import { buildContextTreemapSnapshot } from "./context-treemap.ts";
 import { ExtensionsManager } from "./extensions-manager.ts";
 import { FuzzyCommandEngine, THINKING_LEVELS } from "./fuzzy-commands.ts";
 import {
@@ -771,6 +772,42 @@ export default function lazypi(pi: ExtensionAPI): void {
 							},
 							getActiveSubmenu: () => getActiveSubmenu(),
 							getBottomOverlayHeight: () => getBottomOverlayHeight(),
+							getContextSnapshot: (targetCheckpoint, forkCheckpoints) => {
+								const c = lastCtx;
+								let systemPrompt = "";
+								try {
+									systemPrompt = c?.getSystemPrompt?.() ?? "";
+								} catch {
+									// ignore
+								}
+								let promptOpts: ReturnType<NonNullable<ExtensionContext["getSystemPromptOptions"]>> | undefined;
+								try {
+									promptOpts = c?.getSystemPromptOptions?.();
+								} catch {
+									// ignore
+								}
+								let branchEntries: Array<Record<string, unknown>> | undefined;
+								if (!forkCheckpoints) {
+									try {
+										branchEntries = c?.sessionManager.getBranch() as unknown as Array<Record<string, unknown>>;
+									} catch {
+										// ignore
+									}
+								}
+								return buildContextTreemapSnapshot({
+									contextUsage: c?.getContextUsage?.(),
+									targetCheckpoint,
+									systemPrompt,
+									systemPromptSkills: promptOpts?.skills,
+									contextFiles: promptOpts?.contextFiles,
+									allTools: pi.getAllTools(),
+									activeToolNames: pi.getActiveTools(),
+									branchEntries,
+									checkpoints: forkCheckpoints ?? checkpoints.getAll(),
+									managedSkills: extensions.getSkills(),
+									managedMcpServers: extensions.getMcpServers(),
+								});
+							},
 							onSubmenuClosed: () => {
 								lastSubmenuCommand = "";
 								if (overlayHandle && !hasOtherVisibleOverlay() && !askUser.isBlocked()) {
@@ -966,6 +1003,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 			setLazyPiEnabled(true, ctx);
 			return;
 		}
+		if (arg === "context" || arg === "ctx" || arg === "treemap") {
+			setLazyPiEnabled(true, ctx);
+			view?.selectOutputTab("context");
+			return;
+		}
 		if (arg === "raw") {
 			setLazyPiEnabled(true, ctx);
 			view?.selectOutputTab("raw");
@@ -1078,7 +1120,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	// ── Register /lazypi Command & Ctrl+\ Zen Shortcut ────────────────────────
 
 	pi.registerCommand("lazypi", {
-		description: "Open LazyPi TUI or run subcommand (on | off | zen | raw | fork | forks | skills | plugins | mcp | checkpoints | reload)",
+		description: "Open LazyPi TUI or run subcommand (on | off | zen | context | raw | fork | forks | skills | plugins | mcp | checkpoints | reload)",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			await runLazyPiCommand(args, ctx);

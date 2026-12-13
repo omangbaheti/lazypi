@@ -1507,3 +1507,227 @@ test("Forks sub-tab in [2] renders fork tree, previews highlighted fork in [4], 
 		view.dispose();
 	}
 });
+
+test("Context treemap tab sits between Thinking and Raw in [4] and Zen, supports drill-down and Window toggle", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Initial short prompt");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Short reply." }]);
+	checkpoints.onAgentEnd();
+
+	checkpoints.onUserPrompt("Inspect context usage");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Checking where context tokens go." }]);
+	checkpoints.onAgentEnd();
+
+	const fuzzy = new FuzzyCommandEngine({
+		getCommands: () => [],
+		getModels: () => [],
+		getCheckpoints: () => checkpoints.getAll(),
+	});
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 130, rows: 32 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [
+				{
+					id: "s1",
+					name: "obscura",
+					path: "/a/obscura/SKILL.md",
+					source: "user",
+					group: "browser",
+					groupColor: "\x1b[36m",
+					enabled: true,
+					state: "enabled",
+					effectiveState: "enabled",
+				},
+			],
+			getPlugins: () => [],
+			getMcpServers: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({ enabledSkills: 1, totalSkills: 1, enabledPlugins: 0, totalPlugins: 0 }),
+		} as any,
+		fuzzy,
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getContextSnapshot: (targetCkpt) =>
+				targetCkpt?.id === "c01"
+					? {
+							reportedTokens: 20000,
+							contextWindow: 200000,
+							estimatedUsedTokens: 20000,
+							usedTokens: 20000,
+							freeTokens: 180000,
+							checkpointId: "c01",
+							checkpointIndex: 1,
+							totalCheckpoints: 2,
+							isLatestCheckpoint: false,
+							categories: [
+								{
+									id: "system",
+									label: "System Prompt",
+									shortLabel: "System",
+									tokens: 14000,
+									color: "\x1b[36m",
+								},
+								{
+									id: "skills",
+									label: "Skills Catalog",
+									shortLabel: "Skills",
+									tokens: 6000,
+									color: "\x1b[32m",
+								},
+							],
+						}
+					: {
+							reportedTokens: 120000,
+							contextWindow: 200000,
+							estimatedUsedTokens: 120000,
+							usedTokens: 120000,
+							freeTokens: 80000,
+							checkpointId: "c02",
+							checkpointIndex: 2,
+							totalCheckpoints: 2,
+							isLatestCheckpoint: true,
+							categories: [
+								{
+									id: "tool-calls",
+									label: "Tool Calls",
+									shortLabel: "Tools",
+									tokens: 80000,
+									color: "\x1b[33m",
+									detail: "1 tool · 1 call",
+									children: [
+										{
+											id: "tool:read",
+											label: "read",
+											tokens: 80000,
+											color: "\x1b[33m",
+											detail: "1 call",
+										},
+									],
+								},
+								{
+									id: "skills",
+									label: "Skills Catalog",
+									shortLabel: "Skills",
+									tokens: 24000,
+									color: "\x1b[32m",
+									detail: "1 visible",
+									children: [
+										{
+											id: "skill:obscura",
+											label: "obscura",
+											tokens: 24000,
+											color: "\x1b[36m",
+										},
+									],
+								},
+								{
+									id: "system",
+									label: "System Prompt",
+									shortLabel: "System",
+									tokens: 16000,
+									color: "\x1b[36m",
+								},
+							],
+						},
+			getSessionMeta: () => ({
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 8%",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		// Verify tab placement directly between Thinking and Raw in [4]
+		const normalPlain = stripAnsi(view.render(130).join("\n"));
+		assert.ok(
+			normalPlain.includes("Thinking - Context - Raw"),
+			"Panel [4] must place Context directly between Thinking and Raw",
+		);
+
+		// Press c in [4] to jump to Context treemap
+		view.focusPane("output");
+		view.handleInput("c");
+		assert.equal(view.getOutputTab(), "context");
+
+		// Tab cycling: Thinking <-> Context <-> Raw
+		view.handleInput("]");
+		assert.equal(view.getOutputTab(), "raw");
+		view.handleInput("[");
+		assert.equal(view.getOutputTab(), "context");
+		view.handleInput("[");
+		assert.equal(view.getOutputTab(), "thinking");
+		view.handleInput("]");
+		assert.equal(view.getOutputTab(), "context");
+
+		// Default view shows remaining Free Context alongside used categories for latest checkpoint (c02)
+		assert.equal(view.isContextWindowMode(), true);
+		const ctxScreen = view.render(130);
+		const ctxPlain = stripAnsi(ctxScreen.join("\n"));
+		assert.ok(ctxPlain.includes("@c02"));
+		assert.ok(ctxPlain.includes("Tool Calls"));
+		assert.ok(ctxPlain.includes("Free Context"));
+		assert.ok(ctxPlain.includes("[f Window]"));
+		assert.equal(
+			ctxScreen.some((l) => /\x1b\[48;(2|5);/.test(l)),
+			false,
+			"Context treemap must not emit forced RGB/256 backgrounds",
+		);
+
+		// Stepping back to c01 in [2] Checkpoints dynamically updates the treemap (90% free, no Tool Calls)
+		view.focusPane("checkpoints");
+		view.handleInput("k");
+		assert.equal(view.getSelectedCheckpointId(), "c01");
+		const c01Plain = stripAnsi(view.render(130).join("\n"));
+		assert.ok(c01Plain.includes("@c01"), "Treemap should reflect selected checkpoint c01");
+		assert.ok(c01Plain.includes("90% free"), "c01 should show 90% free context");
+		assert.ok(!c01Plain.includes("Tool Calls"), "c01 should not show c02 Tool Calls");
+
+		// Step forward back to c02
+		view.handleInput("j");
+		assert.equal(view.getSelectedCheckpointId(), "c02");
+		view.focusPane("output");
+		view.render(130);
+
+		// Drill into Tool Calls with Enter, then zoom back out with Esc
+		view.handleInput("\r");
+		assert.deepEqual(view.getContextDrillPath(), ["tool-calls"]);
+		const drilledPlain = stripAnsi(view.render(130).join("\n"));
+		assert.ok(drilledPlain.includes("‹ Context › Tool Calls"));
+		assert.ok(drilledPlain.includes("read"));
+
+		view.handleInput("\x1b");
+		assert.deepEqual(view.getContextDrillPath(), []);
+
+		// j/k selects next tile; f toggles to Used-only mode ([f Used])
+		view.handleInput("j");
+		assert.equal(view.getContextSelectedIndex(), 1);
+		view.handleInput("f");
+		assert.equal(view.isContextWindowMode(), false);
+		const usedPlain = stripAnsi(view.render(130).join("\n"));
+		assert.ok(usedPlain.includes("[f Used]"));
+		assert.ok(!usedPlain.includes("Free Context"));
+
+		// Verify Zen mode header also places Context between Thinking and Raw
+		view.setZenMode(true);
+		const zenPlain = stripAnsi(view.render(130).join("\n"));
+		assert.ok(
+			zenPlain.includes("Thinking · Context · Raw"),
+			"Zen header must place Context directly between Thinking and Raw",
+		);
+	} finally {
+		view.dispose();
+	}
+});

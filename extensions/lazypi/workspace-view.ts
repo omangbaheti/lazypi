@@ -21,6 +21,16 @@ import {
 } from "./ansi.ts";
 import type { CheckpointStore } from "./checkpoints.ts";
 import {
+	type ContextTreemapItem,
+	type ContextTreemapSnapshot,
+	PARENT_DIR_ITEM_ID,
+	buildContextTreemapSnapshot,
+	formatPercent,
+	formatTokenCount,
+	renderContextTreemapViewport,
+	resolveDrilledItems,
+} from "./context-treemap.ts";
+import {
 	getActiveDiffCount,
 	getAllChangedFiles,
 	getCheckpointDiffFiles,
@@ -114,6 +124,10 @@ export interface WorkspaceCallbacks {
 	onRequestExit?(): void;
 	onCopyText?(text: string): Promise<boolean | void> | boolean | void;
 	getActiveSubmenu?(): { component: Component; title: string } | undefined;
+	getContextSnapshot?(
+		targetCheckpoint?: Checkpoint,
+		forkCheckpoints?: readonly Checkpoint[],
+	): ContextTreemapSnapshot;
 	onSubmenuClosed?(): void;
 	getBottomOverlayHeight?(): number;
 	getSessionMeta(): {
@@ -203,6 +217,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private dockedOverlayHeight = 0;
 	private activeSubmenuModal: ActiveSubmenuBounds | undefined;
 
+	private contextDrillPath: string[] = [];
+	private contextSelectedIdx = 0;
+	private contextShowWindowFree = true;
+	private lastContextItems: ContextTreemapItem[] = [];
+	private cachedContextSnapshot: ContextTreemapSnapshot | undefined;
+	private cachedContextSnapshotKey = "";
+	private contextSnapshotDirty = true;
+
 	private toastMessage = "";
 	private toastUntil = 0;
 	private toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -274,6 +296,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	invalidate(): void {
 		this.transcriptCache.clear();
+		this.contextSnapshotDirty = true;
 	}
 
 	dispose(): void {
@@ -346,6 +369,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					return;
 				}
 			}
+		} else if (this.outputTab === "context") {
+			const snap = this.getContextSnapshot();
+			const lines = [
+				`Context: ${formatTokenCount(snap.usedTokens)} / ${formatTokenCount(snap.contextWindow)} (${formatPercent(snap.usedTokens, snap.contextWindow)})`,
+				...snap.categories.map(
+					(cat) =>
+						`- ${cat.label}: ${formatTokenCount(cat.tokens)} (${formatPercent(cat.tokens, snap.usedTokens)})`,
+				),
+			];
+			this.copyTextWithToast(lines.join("\n"));
+			return;
 		} else if (this.outputTab === "raw" && ckpt) {
 			this.copyTextWithToast(formatRawCheckpointText(ckpt));
 			return;
@@ -383,6 +417,18 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	getOutputTab(): OutputTab {
 		return this.outputTab;
+	}
+
+	getContextDrillPath(): readonly string[] {
+		return this.contextDrillPath;
+	}
+
+	getContextSelectedIndex(): number {
+		return this.contextSelectedIdx;
+	}
+
+	isContextWindowMode(): boolean {
+		return this.contextShowWindowFree;
 	}
 
 	isForkModalOpen(): boolean {
@@ -559,6 +605,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	onNewTurnStarted(): void {
 		this.followLive = true;
 		this.pendingJumpToCheckpointId = undefined;
+		this.contextSnapshotDirty = true;
 		const latest = this.checkpoints.getLatest();
 		if (latest) {
 			this.selectedCheckpointId = latest.id;
@@ -567,6 +614,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	onCheckpointsChanged(): void {
+		this.contextSnapshotDirty = true;
 		if (this.followLive) {
 			const latest = this.checkpoints.getLatest();
 			if (latest) {
@@ -727,10 +775,97 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.outputScroll = 0;
 	}
 
+	private getContextSnapshot(
+		overrideCheckpoint?: Checkpoint,
+		forkPreview?: { node: ForkTreeNode; checkpoints: readonly Checkpoint[] },
+	): ContextTreemapSnapshot {
+		const activeFork = forkPreview ?? this.getActiveForkPreview();
+		const targetCkpt =
+			overrideCheckpoint ??
+			(activeFork ? activeFork.checkpoints.at(-1) : this.syncSelectedCheckpoint());
+		const cacheKey = activeFork
+			? `fork:${activeFork.node.path}:${targetCkpt?.id ?? "none"}`
+			: `ckpt:${targetCkpt?.id ?? "live"}`;
+
+		if (
+			!this.cachedContextSnapshot ||
+			this.contextSnapshotDirty ||
+			this.cachedContextSnapshotKey !== cacheKey
+		) {
+			const forkList = activeFork ? activeFork.checkpoints : undefined;
+			this.cachedContextSnapshot =
+				this.callbacks.getContextSnapshot?.(targetCkpt, forkList) ??
+				buildContextTreemapSnapshot({
+					targetCheckpoint: targetCkpt,
+					checkpoints: forkList ?? this.checkpoints.getAll(),
+					managedSkills: this.extensions.getSkills(),
+					managedMcpServers: this.extensions.getMcpServers?.() ?? [],
+				});
+			this.cachedContextSnapshotKey = cacheKey;
+			this.contextSnapshotDirty = false;
+		}
+		return this.cachedContextSnapshot;
+	}
+
+	private syncContextItemsForInput(): void {
+		const snap = this.getContextSnapshot();
+		const { items, breadcrumbs } = resolveDrilledItems(
+			snap,
+			this.contextDrillPath,
+			this.contextShowWindowFree,
+		);
+		const list: ContextTreemapItem[] = [];
+		if (breadcrumbs.length > 0) {
+			list.push({
+				id: PARENT_DIR_ITEM_ID,
+				label: "..",
+				tokens: 0,
+				color: PALETTE.info,
+			});
+		}
+		for (const item of items) {
+			if (item.tokens > 0) list.push(item);
+		}
+		this.lastContextItems = list;
+		if (list.length === 0) {
+			this.contextSelectedIdx = 0;
+		} else {
+			this.contextSelectedIdx = Math.max(0, Math.min(this.contextSelectedIdx, list.length - 1));
+		}
+	}
+
+	private drillIntoContextTile(index: number): void {
+		if (this.lastContextItems.length === 0) this.syncContextItemsForInput();
+		const target = this.lastContextItems[index];
+		if (!target) return;
+		if (target.id === PARENT_DIR_ITEM_ID) {
+			this.zoomOutContextTreemap();
+			return;
+		}
+		if (target.children && target.children.length > 0) {
+			this.contextDrillPath.push(target.id);
+			// Select first actual child (index 1, right below /..) when available
+			this.contextSelectedIdx = target.children.length > 0 ? 1 : 0;
+			this.syncContextItemsForInput();
+		} else {
+			this.showToast(`${target.label}: ${formatTokenCount(target.tokens)} tokens (leaf item)`, 1800);
+		}
+	}
+
+	private zoomOutContextTreemap(): void {
+		if (this.contextDrillPath.length > 0) {
+			this.contextDrillPath.pop();
+			this.contextSelectedIdx = 0;
+			this.syncContextItemsForInput();
+		}
+	}
+
 	private setOutputTab(tab: OutputTab): void {
 		this.outputTab = tab;
 		if (tab === "diff") {
 			this.diffSubFocus = "files";
+		} else if (tab === "context") {
+			this.contextSnapshotDirty = true;
 		}
 		if ((tab === "transcript" || tab === "raw") && this.selectedCheckpointId) {
 			this.pendingJumpToCheckpointId = this.selectedCheckpointId;
@@ -834,6 +969,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const items = this.getFilteredExtensions();
 		const target = items[index];
 		if (!target) return;
+		this.contextSnapshotDirty = true;
 		if (this.extensionsTab === "skills") {
 			const res = this.extensions.cycleSkill
 				? this.extensions.cycleSkill(target.id)
@@ -1506,6 +1642,85 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		);
 		const fullPageStep = Math.max(1, this.lastOutputViewportHeight - 1);
 
+		if (this.outputTab === "context") {
+			if (ch === "h" || ch === "l" || matchesKey(data, "left") || matchesKey(data, "right")) {
+				const delta = ch === "h" || matchesKey(data, "left") ? -1 : 1;
+				this.setOutputTab(cycleItem(OUTPUT_TABS, this.outputTab, delta));
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "c") {
+				this.setOutputTab("transcript");
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "d") {
+				this.setOutputTab("diff");
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "r") {
+				this.setOutputTab("raw");
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "f") {
+				this.contextShowWindowFree = !this.contextShowWindowFree;
+				if (this.contextDrillPath.length === 0) {
+					this.contextSelectedIdx = 0;
+				}
+				this.syncContextItemsForInput();
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "escape") || matchesKey(data, "backspace")) {
+				this.zoomOutContextTreemap();
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "enter") || ch === " " || matchesKey(data, "space")) {
+				this.drillIntoContextTile(this.contextSelectedIdx);
+				this.tui.requestRender();
+				return;
+			}
+			const itemCount = this.lastContextItems.length;
+			if (itemCount > 0) {
+				if (shiftJCount > 0 || matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) {
+					const step = Math.max(3, Math.floor(fullPageStep / 2)) * Math.max(1, shiftJCount);
+					this.contextSelectedIdx = Math.min(itemCount - 1, this.contextSelectedIdx + step);
+					this.tui.requestRender();
+					return;
+				}
+				if (shiftKCount > 0 || matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) {
+					const step = Math.max(3, Math.floor(fullPageStep / 2)) * Math.max(1, shiftKCount);
+					this.contextSelectedIdx = Math.max(0, this.contextSelectedIdx - step);
+					this.tui.requestRender();
+					return;
+				}
+				if (lowerJCount > 0) {
+					this.contextSelectedIdx = Math.min(itemCount - 1, this.contextSelectedIdx + lowerJCount);
+					this.tui.requestRender();
+					return;
+				}
+				if (lowerKCount > 0) {
+					this.contextSelectedIdx = Math.max(0, this.contextSelectedIdx - lowerKCount);
+					this.tui.requestRender();
+					return;
+				}
+				if (ch === "g") {
+					this.contextSelectedIdx = 0;
+					this.tui.requestRender();
+					return;
+				}
+				if (ch === "G") {
+					this.contextSelectedIdx = itemCount - 1;
+					this.tui.requestRender();
+					return;
+				}
+			}
+			return;
+		}
+
 		if (this.outputTab === "diff") {
 			if (ch === "s") {
 				this.diffScope = this.diffScope === "all" ? "checkpoint" : "all";
@@ -1682,6 +1897,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.tui.requestRender();
 			return;
 		}
+		if (ch === "c") {
+			this.setOutputTab("context");
+			this.tui.requestRender();
+			return;
+		}
 		if (ch === "d") {
 			this.setOutputTab("diff");
 			this.tui.requestRender();
@@ -1834,6 +2054,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.panelSelection = undefined;
 			const delta = (event.wheelDelta ?? 0) > 0 ? 1 : -1;
 			const wheelOverOutput = () => {
+				if (this.outputTab === "context") {
+					const count = this.lastContextItems.length;
+					if (count > 0) {
+						this.contextSelectedIdx = Math.max(
+							0,
+							Math.min(count - 1, this.contextSelectedIdx + delta),
+						);
+					}
+					return;
+				}
 				if (
 					this.outputTab === "diff" &&
 					this.diffListBounds &&
@@ -2057,6 +2287,26 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			case "select_output_tab":
 				this.focusPane("output");
 				this.setOutputTab(action.tab);
+				return;
+			case "select_context_tile":
+				this.focusPane("output");
+				if (action.zoom && this.contextSelectedIdx === action.index) {
+					this.drillIntoContextTile(action.index);
+				} else {
+					this.contextSelectedIdx = action.index;
+				}
+				return;
+			case "toggle_context_window_mode":
+				this.focusPane("output");
+				this.contextShowWindowFree = !this.contextShowWindowFree;
+				if (this.contextDrillPath.length === 0) {
+					this.contextSelectedIdx = 0;
+				}
+				this.syncContextItemsForInput();
+				return;
+			case "context_zoom_out":
+				this.focusPane("output");
+				this.zoomOutContextTreemap();
 				return;
 			case "select_transcript_line": {
 				this.focusPane("output");
@@ -2441,6 +2691,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			[diffCount > 0 ? `Diff(${diffCount})` : "Diff", "diff"],
 			["Tools", "tools"],
 			["Thinking", "thinking"],
+			["Context", "context"],
 			["Raw", "raw"],
 		];
 		const tabStr = tabLabels
@@ -2981,11 +3232,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			: getActiveDiffCount(this.diffScope, this.checkpoints, effectiveCkpt, meta.git, meta.cwd);
 
 		const toolCount = effectiveCkpt?.tools.length ?? 0;
-		const compactTabs = innerW < 56;
+		const compactTabs = innerW < 68;
 		const tTrans = compactTabs ? "Chat" : "Transcript";
 		const tDiff = diffCount > 0 ? `Diff(${diffCount})` : "Diff";
 		const tTools = toolCount > 0 ? `Tools(${toolCount})` : "Tools";
 		const tThink = compactTabs ? "Think" : "Thinking";
+		const tContext = compactTabs ? "Ctx" : "Context";
 		const tRaw = "Raw";
 
 		const prefix = "[4]";
@@ -2997,6 +3249,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			`${mkTab(tDiff, this.outputTab === "diff")}${sep}` +
 			`${mkTab(tTools, this.outputTab === "tools")}${sep}` +
 			`${mkTab(tThink, this.outputTab === "thinking")}${sep}` +
+			`${mkTab(tContext, this.outputTab === "context")}${sep}` +
 			`${mkTab(tRaw, this.outputTab === "raw")}`;
 
 		let tx = startX + 3 + prefix.length + 1;
@@ -3005,6 +3258,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			[tDiff, "diff"],
 			[tTools, "tools"],
 			[tThink, "thinking"],
+			[tContext, "context"],
 			[tRaw, "raw"],
 		];
 		for (const [label, tab] of tabPairs) {
@@ -3032,6 +3286,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 		const diffBottomTag =
 			isDiffTab && diffCount > 0 ? `${this.diffFileIdx + 1}/${diffCount} files` : undefined;
+		const contextBottomTag =
+			this.outputTab === "context" && this.lastContextItems.length > 0
+				? `${effectiveCkpt ? `${effectiveCkpt.id} · ` : ""}${this.contextSelectedIdx + 1}/${this.lastContextItems.length} items`
+				: undefined;
 		const ckptLabel = forkPreview
 			? `⑂ ${forkPreview.node.name}`
 			: (this.selectedCheckpointId ?? selectedCkpt?.id ?? "");
@@ -3041,9 +3299,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				: undefined;
 		const baseMeta = [ckptLabel, cursorBottomTag].filter(Boolean).join(" · ");
 		const bottomMeta =
-			!this.followLive && this.checkpoints.getLatest()?.streaming
-				? "paused · G live"
-				: diffBottomTag
+			contextBottomTag
+				? contextBottomTag
+				: !this.followLive && this.checkpoints.getLatest()?.streaming
+					? "paused · G live"
+					: diffBottomTag
 					? this.lastOutputMaxScroll > 0
 						? `${diffBottomTag} · ${Math.round((this.outputScroll / this.lastOutputMaxScroll) * 100)}%`
 						: diffBottomTag
@@ -3078,6 +3338,31 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		};
 	}): string[] {
 		const { startX, startY, width, height, meta, selectedCkpt, forkPreview, precomputedDiffs } = options;
+
+		if (this.outputTab === "context") {
+			this.transcriptAnchors = [];
+			this.lastOutputViewportHeight = height;
+			this.lastOutputMaxScroll = 0;
+			this.lastOutputTotalLines = height;
+			const snapshot = this.getContextSnapshot(selectedCkpt, forkPreview);
+			const res = renderContextTreemapViewport({
+				snapshot,
+				drillPath: this.contextDrillPath,
+				selectedIndex: this.contextSelectedIdx,
+				showWindowFree: this.contextShowWindowFree,
+				startX,
+				startY,
+				width,
+				height,
+				hitRegions: this.hitRegions,
+			});
+			this.lastContextItems = res.activeItems;
+			this.contextSelectedIdx = res.clampedIndex;
+			if (res.breadcrumbs.length < this.contextDrillPath.length) {
+				this.contextDrillPath = this.contextDrillPath.slice(0, res.breadcrumbs.length);
+			}
+			return res.lines;
+		}
 
 		if (this.outputTab === "diff") {
 			this.transcriptAnchors = [];
@@ -3383,6 +3668,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("Enter", "view"),
 								k("z", "zen"),
 							];
+		} else if (this.activeFocus === "output" && this.outputTab === "context") {
+			items =
+				width < 76
+					? [
+							k("j/k", "move"),
+							k("Enter", "open", true),
+							...(this.contextDrillPath.length > 0 ? [k("Esc", "back", true)] : []),
+							k("f", this.contextShowWindowFree ? "used" : "window"),
+							k("[/]", "tab"),
+						]
+					: [
+							k("i", "prompt", true),
+							k("j/k", "move"),
+							k("Enter", "open"),
+							...(this.contextDrillPath.length > 0 ? [k("Esc", "back", true)] : []),
+							k("f", this.contextShowWindowFree ? "used view" : "window view"),
+							k("[/]", "tab"),
+							k("z", this.zenMode ? "sidebar" : "zen"),
+						];
 		} else if (this.activeFocus === "output" && this.outputTab === "diff") {
 			items =
 				this.diffSubFocus === "diff"

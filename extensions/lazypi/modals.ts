@@ -397,6 +397,7 @@ export function compositeHelpModal(
 		`  ${paint("[ / ] · h / l · r", PALETTE.ink, PALETTE.bold)}${paint("Switch sub-tabs (r toggles Raw untruncated transcript)", PALETTE.inkMuted)}`,
 		`  ${paint("Shift+[ / ]     ", PALETTE.ink, PALETTE.bold)}${paint("Resize panel width (outer sidebar or Diff file list)", PALETTE.inkMuted)}`,
 		`  ${paint("Diff: Enter/Esc ", PALETTE.ink, PALETTE.bold)}${paint("j/k choose file · Enter focus diff · Esc back to files · s scope", PALETTE.inkMuted)}`,
+		`  ${paint("Context: c / f  ", PALETTE.ink, PALETTE.bold)}${paint("ncdu usage bars: j/k move · Enter open · Esc back · f Window/Used", PALETTE.inkMuted)}`,
 		`  ${paint("m · n · Ctrl+P  ", PALETTE.ink, PALETTE.bold)}${paint("Pin ★ · Fork checkpoint (n) · Quick-jump (Ctrl+P)", PALETTE.inkMuted)}`,
 		`  ${paint("Forks sub-tab   ", PALETTE.ink, PALETTE.bold)}${paint("j/k preview in [4] · Enter switch · r rename", PALETTE.inkMuted)}`,
 		"",
