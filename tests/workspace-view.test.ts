@@ -444,7 +444,7 @@ test("continuous transcript scrolling syncs active checkpoint bidirectionally", 
 	assert.ok(scrollAtC03 < scrollAtC04 && scrollAtC03 > 0, "selecting c03 must jump transcript to c03 anchor");
 });
 
-test("Diff tab shows ALL changed files (git working tree + session checkpoints) and supports scope toggle & file jump", () => {
+test("Diff tab defaults to the currently selected checkpoint and supports toggling to All changed files", () => {
 	const checkpoints = new CheckpointStore();
 	// c01 edited a file (already committed so not in git working tree)
 	checkpoints.onUserPrompt("Edit committed.ts");
@@ -549,12 +549,28 @@ test("Diff tab shows ALL changed files (git working tree + session checkpoints) 
 		},
 	});
 
-	// Even though c02 (active checkpoint) has 0 edits, Diff tab defaults to ALL changed files (3 git + 1 session = 4)!
+	// Diff tab defaults to the currently selected checkpoint (c02 has 0 edits)!
+	const c02Plain = stripAnsi(view.render(130).join("\n"));
+	assert.ok(c02Plain.includes("c02 (0)"));
+	assert.ok(c02Plain.includes("All changed (4)"));
+	assert.ok(c02Plain.includes("No file changes recorded in c02"));
+
+	// Selecting checkpoint c01 in [2] immediately shows ONLY c01's diff (src/committed-earlier.ts)!
+	view.focusPane("checkpoints");
+	view.handleInput("k"); // move up to c01 (ascending order: c01, c02)
+	assert.equal(view.getSelectedCheckpointId(), "c01");
+	const c01Plain = stripAnsi(view.render(130).join("\n"));
+	assert.ok(c01Plain.includes("Diff(1)"), `Expected Diff(1) badge for c01, got:\n${c01Plain}`);
+	assert.ok(c01Plain.includes("c01 (1)"));
+	assert.ok(c01Plain.includes("src/committed-earlier.ts"));
+	assert.equal(c01Plain.includes("src/alpha.ts"), false, "checkpoint scope must not mix unrelated git files");
+
+	// Toggle scope with 's' in [4] -> shows ALL changed files (3 git + 1 session = 4)
+	view.focusPane("output");
+	view.handleInput("s");
 	const plain = stripAnsi(view.render(130).join("\n"));
-	assert.ok(plain.includes("Diff(4)"), `Expected Diff(4) tab badge, got:\n${plain}`);
+	assert.ok(plain.includes("Diff(4)"), `Expected Diff(4) tab badge in all scope, got:\n${plain}`);
 	assert.ok(plain.includes("All changed (4)"));
-	assert.ok(plain.includes("c02 (0)"));
-	// Pinned list shows ALL 4 changed files
 	assert.ok(plain.includes("src/alpha.ts"));
 	assert.ok(plain.includes("src/beta.ts"));
 	assert.ok(plain.includes("src/gamma-untracked.ts"));
@@ -563,16 +579,6 @@ test("Diff tab shows ALL changed files (git working tree + session checkpoints) 
 	assert.ok(plain.includes("+const alpha = 2;"));
 	assert.equal(plain.includes("+export const beta = true;"), false);
 	assert.equal(plain.includes("+export const gamma = 42;"), false);
-
-	// Toggle scope with 's' -> shows only selected checkpoint c02 (0 files)
-	view.focusPane("output");
-	view.handleInput("s");
-	const ckptScopePlain = stripAnsi(view.render(130).join("\n"));
-	assert.ok(ckptScopePlain.includes("No file changes recorded in c02"));
-
-	// Toggle back with 's', then use j / k in the left Files panel to choose files individually!
-	view.handleInput("s");
-	view.render(130);
 	assert.equal(view.getDiffSubFocus(), "files");
 	assert.ok(plain.includes("Files"));
 

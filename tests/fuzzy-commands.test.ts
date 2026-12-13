@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
+import { compositeAutocompletePopup } from "../extensions/lazypi/modals.ts";
 
 function makeEngine() {
 	return new FuzzyCommandEngine({
@@ -119,4 +120,40 @@ test("wrapPiAutocompleteProvider returns /model gemini-4-neon for /neo in native
 	const applied = wrapped.applyCompletion(["/neo"], 0, 4, res.items[0]!, res.prefix);
 	assert.equal(applied.lines[0], "/model gemini-4-neon");
 	assert.equal(applied.cursorCol, "/model gemini-4-neon".length);
+});
+
+test("compositeAutocompletePopup always preserves full skill names even when descriptions exceed viewport width", () => {
+	const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+	const longDesc =
+		"Build an animation from scratch, making the decisions in the order that determines whether it feels right — should it animate at all, what purpose, which tool, spring vs easing, and frame budget checks across browsers.\nSecond line.";
+	const items = [
+		{
+			value: "/skill:animate-expo",
+			label: "/skill:animate-expo",
+			description: longDesc,
+			kind: "skill" as const,
+			score: -10,
+		},
+		{
+			value: "/skill:animation-performance",
+			label: "/skill:animation-performance",
+			description: longDesc,
+			kind: "skill" as const,
+			score: -5,
+		},
+	];
+	const screen = Array.from({ length: 16 }, () => " ".repeat(90));
+	compositeAutocompletePopup({
+		screen,
+		totalWidth: 90,
+		promptStartY: 12,
+		items,
+		selIdx: 0,
+		rawQuery: "/anim",
+		hitRegions: [],
+	});
+	const plain = stripAnsi(screen.join("\n"));
+	assert.ok(plain.includes("[SKILL] /skill:animate-expo"), `expected full selected skill name, got:\n${plain}`);
+	assert.ok(plain.includes("[SKILL] /skill:animation-performance"), `expected full unselected skill name, got:\n${plain}`);
+	assert.ok(plain.includes("…"), "long description should be truncated cleanly on the right");
 });

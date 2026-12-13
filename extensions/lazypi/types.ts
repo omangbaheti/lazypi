@@ -195,7 +195,7 @@ export interface FuzzyCommandSuggestion {
 	/** Short right-hand metadata (provider, kind, description) */
 	description: string;
 	/** Category badge */
-	kind: "command" | "model" | "thinking" | "skill" | "prompt" | "checkpoint";
+	kind: "command" | "model" | "thinking" | "skill" | "prompt" | "checkpoint" | "file" | "dir";
 	/** Lower = better */
 	score: number;
 }

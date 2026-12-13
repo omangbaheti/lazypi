@@ -6,6 +6,7 @@ import {
 	PIN_ENTRY_TYPE,
 	resolveCheckpointForkEntryId,
 } from "../extensions/lazypi/checkpoints.ts";
+import { getCheckpointDiffFiles } from "../extensions/lazypi/diff-view.ts";
 
 test("reconstructs full checkpoints, diffs, tool calls, explicit titles, and pins from session replay", () => {
 	const store = new CheckpointStore();
@@ -202,4 +203,69 @@ test("tracks checkpoint entry IDs and resolves fork target entry IDs per turn", 
 	assert.equal(resolveCheckpointForkEntryId(entries, 1), "e2");
 	assert.equal(resolveCheckpointForkEntryId(entries, 2), "e6");
 	assert.equal(resolveCheckpointForkEntryId(entries, 3), undefined);
+});
+
+test("codemode edit/write sub-calls populate per-checkpoint diffs and enrich truncated entries from git", () => {
+	const store = new CheckpointStore();
+	const ckpt = store.onUserPrompt("Edit files via codemode");
+	store.onToolStart("cm1", "codemode", { code: "// batch edit" });
+	store.onToolEnd(
+		"cm1",
+		"codemode",
+		{
+			content: [{ type: "text", text: "done" }],
+			details: {
+				calls: [
+					{
+						id: "cm1/1",
+						name: "edit",
+						args: JSON.stringify({
+							path: "src/small.ts",
+							edits: [{ oldText: "const a = 1;", newText: "const a = 2;" }],
+						}),
+						status: "ok",
+					},
+					{
+						id: "cm1/2",
+						name: "write",
+						args: '{"path":"src/big.ts","content":"export const big = true;\n// truncated...',
+						status: "ok",
+					},
+				],
+			},
+		},
+		false,
+	);
+
+	assert.equal(ckpt.diffs.length, 2);
+	assert.equal(ckpt.diffs[0]!.path, "src/small.ts");
+	assert.equal(ckpt.diffs[0]!.added, 1);
+	assert.equal(ckpt.diffs[0]!.removed, 1);
+	assert.equal(ckpt.diffs[1]!.path, "src/big.ts");
+	assert.equal(ckpt.diffs[1]!.status, "A");
+
+	const resolved = getCheckpointDiffFiles(ckpt, "/repo", {
+		branch: "main",
+		dirty: true,
+		added: 3,
+		removed: 0,
+		modifiedFiles: 1,
+		diffs: [
+			{
+				path: "src/big.ts",
+				status: "A",
+				source: "git",
+				added: 3,
+				removed: 0,
+				lines: [
+					{ kind: "hunk", text: "@@ -0,0 +1,3 @@" },
+					{ kind: "add", lineNo: 1, text: "+export const big = true;" },
+				],
+			},
+		],
+	});
+	const big = resolved.find((d) => d.path === "src/big.ts");
+	assert.ok(big);
+	assert.equal(big!.added, 3);
+	assert.ok(big!.lines.some((l) => l.text.includes("+export const big = true;")));
 });

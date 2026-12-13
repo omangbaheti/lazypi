@@ -175,7 +175,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private lastOutputViewportHeight = 20;
 	private transcriptAnchors: TranscriptAnchor[] = [];
 	private pendingJumpToCheckpointId: string | undefined;
-	private diffScope: DiffScope = "all";
+	private diffScope: DiffScope = "checkpoint";
 	private diffSubFocus: "files" | "diff" = "files";
 	private diffFileIdx = 0;
 	private diffListScroll = 0;
@@ -602,6 +602,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (!ckpt) return;
 		this.selectedCheckpointId = ckpt.id;
 		this.diffFileIdx = 0;
+		this.diffListScroll = 0;
 		const latest = this.checkpoints.getLatest();
 		const isLatestStreaming = Boolean(latest?.id === ckpt.id && latest.streaming);
 		const isTranscript = this.isTranscriptView();
@@ -710,8 +711,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	private getActiveDiffFiles(selectedCkpt: Checkpoint | undefined, meta: SessionMeta): FileDiffRecord[] {
-		if (this.diffScope === "checkpoint") {
-			return getCheckpointDiffFiles(selectedCkpt, meta.cwd);
+		if (this.diffScope === "checkpoint" && selectedCkpt) {
+			return getCheckpointDiffFiles(selectedCkpt, meta.cwd, meta.git);
 		}
 		return getAllChangedFiles(this.checkpoints, meta.git, meta.cwd);
 	}
@@ -2369,7 +2370,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						promptStartY,
 						items: this.prompt.getSuggestions(),
 						selIdx: this.prompt.getSelectedSuggestionIndex(),
-						rawQuery: this.prompt.getText(),
+						rawQuery: this.prompt.getSuggestionPrefix() || this.prompt.getText(),
 						hitRegions: this.hitRegions,
 					});
 				}
@@ -2429,10 +2430,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			? getAllChangedFiles(this.checkpoints, meta.git, meta.cwd)
 			: undefined;
 		const ckptDiffFiles = isDiffTab
-			? getCheckpointDiffFiles(selectedCkpt, meta.cwd)
+			? getCheckpointDiffFiles(selectedCkpt, meta.cwd, meta.git)
 			: undefined;
 		const diffCount = isDiffTab
-			? (this.diffScope === "checkpoint" ? ckptDiffFiles!.length : allDiffFiles!.length)
+			? (this.diffScope === "checkpoint" && selectedCkpt ? ckptDiffFiles!.length : allDiffFiles!.length)
 			: getActiveDiffCount(this.diffScope, this.checkpoints, selectedCkpt, meta.git, meta.cwd);
 
 		const tabLabels: Array<[string, OutputTab]> = [
@@ -2973,10 +2974,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			? getAllChangedFiles(this.checkpoints, meta.git, meta.cwd)
 			: undefined;
 		const ckptDiffFiles = isDiffTab
-			? getCheckpointDiffFiles(effectiveCkpt, meta.cwd)
+			? getCheckpointDiffFiles(effectiveCkpt, meta.cwd, meta.git)
 			: undefined;
 		const diffCount = isDiffTab
-			? (this.diffScope === "checkpoint" ? ckptDiffFiles!.length : allDiffFiles!.length)
+			? (this.diffScope === "checkpoint" && effectiveCkpt ? ckptDiffFiles!.length : allDiffFiles!.length)
 			: getActiveDiffCount(this.diffScope, this.checkpoints, effectiveCkpt, meta.git, meta.cwd);
 
 		const toolCount = effectiveCkpt?.tools.length ?? 0;
@@ -3084,7 +3085,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				precomputedDiffs?.allFiles ??
 				getAllChangedFiles(this.checkpoints, meta.git, meta.cwd);
 			const ckptFiles =
-				precomputedDiffs?.ckptFiles ?? getCheckpointDiffFiles(selectedCkpt, meta.cwd);
+				precomputedDiffs?.ckptFiles ?? getCheckpointDiffFiles(selectedCkpt, meta.cwd, meta.git);
 			const res = renderDiffViewport({
 				startX,
 				startY,
@@ -3291,7 +3292,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							k("Enter", "send"),
 							k("Alt+Enter", "queue"),
 							k("/", "fuzzy cmd"),
-							k(ckptRef, "ref"),
+							k("@", `file / ${ckptRef}`),
 							k("Ctrl+\\", "zen"),
 						];
 		} else if (this.activeFocus === "extensions") {

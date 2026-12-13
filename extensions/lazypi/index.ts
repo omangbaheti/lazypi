@@ -402,6 +402,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			}
 		},
 		getCheckpoints: () => checkpoints.getAll(),
+		getCwd: () => lastCtx?.cwd ?? process.cwd(),
 	});
 
 	const updateZenStatusBar = (ctx?: ExtensionContext) => {
@@ -512,12 +513,15 @@ export default function lazypi(pi: ExtensionAPI): void {
 	};
 
 	const expandCheckpointRefs = (raw: string): string => {
-		return raw.replace(/@(c\d{2,})/gi, (match, id: string) => {
-			const ckpt = checkpoints.getById(id.toLowerCase());
-			if (!ckpt) return match;
-			const detail = ckpt.summary ? ` — ${ckpt.summary}` : "";
-			return `[Checkpoint ${ckpt.id}: ${ckpt.title}${detail}]`;
-		});
+		return raw.replace(
+			/(^|\s)@(c\d{2,})(?=\s|$|[.,;:!?\)\]])/gi,
+			(match, lead: string, id: string) => {
+				const ckpt = checkpoints.getById(id.toLowerCase());
+				if (!ckpt) return match;
+				const detail = ckpt.summary ? ` — ${ckpt.summary}` : "";
+				return `${lead}[Checkpoint ${ckpt.id}: ${ckpt.title}${detail}]`;
+			},
+		);
 	};
 
 	const resolveFuzzyModel = (query: string, ctx: ExtensionContext) => {

@@ -5,6 +5,7 @@ import {
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, paint, renderBoxPane } from "./ansi.ts";
+import { extractAtTokenBeforeCursor } from "./file-search.ts";
 import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
 import type { Checkpoint, FuzzyCommandSuggestion } from "./types.ts";
 
@@ -144,6 +145,10 @@ export class PromptInput {
 		return this.suggestions.length > 0;
 	}
 
+	getSuggestionPrefix(): string {
+		return this.suggestionPrefix;
+	}
+
 	refreshSuggestions(): void {
 		const before = this.text.slice(0, this.cursor);
 		// Slash fuzzy completion on first line
@@ -153,12 +158,11 @@ export class PromptInput {
 			this.suggestionIdx = Math.min(this.suggestionIdx, Math.max(0, this.suggestions.length - 1));
 			return;
 		}
-		// Checkpoint reference `@c...`
-		const ckptMatch = before.match(/(?:^|\s)(@c[0-9a-zA-Z_-]*)$/);
-		if (ckptMatch) {
-			const token = ckptMatch[1] ?? "@";
-			this.suggestionPrefix = token;
-			this.suggestions = this.fuzzy.searchCheckpointRefs(token.slice(1), 6);
+		// Workspace file/folder & checkpoint fuzzy completion on `@` tokens
+		const atMatch = extractAtTokenBeforeCursor(before);
+		if (atMatch) {
+			this.suggestionPrefix = atMatch.token;
+			this.suggestions = this.fuzzy.searchAtReferences(atMatch.token, 10);
 			this.suggestionIdx = Math.min(this.suggestionIdx, Math.max(0, this.suggestions.length - 1));
 			return;
 		}
@@ -173,10 +177,18 @@ export class PromptInput {
 		const before = this.text.slice(0, this.cursor);
 		const after = this.text.slice(this.cursor);
 		const prefixStart = Math.max(0, before.length - this.suggestionPrefix.length);
-		const spacer = item.kind === "checkpoint" ? " " : "";
+		const needsTrailingSpace =
+			(item.kind === "checkpoint" || item.kind === "file") && !after.startsWith(" ");
+		const spacer = needsTrailingSpace ? " " : "";
 		const inserted = `${item.value}${spacer}`;
 		this.text = `${this.text.slice(0, prefixStart)}${inserted}${after}`;
 		this.cursor = prefixStart + inserted.length;
+		if (item.kind === "dir") {
+			// Immediately show files & subfolders inside the selected directory
+			this.suggestionIdx = 0;
+			this.refreshSuggestions();
+			return true;
+		}
 		this.suggestions = [];
 		this.suggestionIdx = 0;
 		this.suggestionPrefix = "";
@@ -247,8 +259,13 @@ export class PromptInput {
 			return { action: "handled" };
 		}
 
-		// Enter -> accept exact fuzzy slash suggestion if user typed a partial like "/neo", or submit!
+		// Enter -> accept @ file/folder suggestion without prematurely submitting,
+		// or accept fuzzy slash command and run, or submit prompt!
 		if (matchesKey(data, "enter") || data === "\r") {
+			if (this.suggestions.length > 0 && this.suggestionPrefix.startsWith("@")) {
+				this.acceptSuggestion(this.suggestionIdx);
+				return { action: "handled" };
+			}
 			if (
 				this.suggestions.length > 0 &&
 				this.text.startsWith("/") &&

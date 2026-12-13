@@ -1,4 +1,4 @@
-import { compositeTuiLine, type Component, visibleWidth } from "@earendil-works/pi-tui";
+import { compositeTuiLine, type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, padRight, paint, renderBoxPane } from "./ansi.ts";
 import type { PanelContentRect } from "./mouse.ts";
 import type { Checkpoint, FuzzyCommandSuggestion, HitRegion } from "./types.ts";
@@ -12,7 +12,7 @@ export interface ActiveSubmenuBounds {
 }
 
 export function highlightQueryChars(text: string, query: string, isSelected: boolean): string {
-	const q = query.trim().replace(/^[/ @]+/, "").toLowerCase();
+	const q = query.trim().replace(/^[/ @"]+/, "").toLowerCase();
 	if (!q) {
 		return isSelected ? text : paint(text, PALETTE.ink);
 	}
@@ -134,10 +134,18 @@ export function compositeAutocompletePopup(options: {
 
 	const innerW = popWidth - 2;
 	const rows: string[] = [];
-	const maxVisible = popHeight - 2;
-	for (let i = 0; i < Math.min(maxVisible, items.length); i++) {
+	const maxVisible = Math.max(1, popHeight - 2);
+	const clampedSel = Math.max(0, Math.min(selIdx, items.length - 1));
+	const scrollStart = Math.max(
+		0,
+		Math.min(clampedSel - maxVisible + 1, Math.max(0, items.length - maxVisible)),
+	);
+	const visibleCount = Math.min(maxVisible, items.length - scrollStart);
+
+	for (let rowIdx = 0; rowIdx < visibleCount; rowIdx++) {
+		const i = scrollStart + rowIdx;
 		const item = items[i]!;
-		const isSel = i === selIdx;
+		const isSel = i === clampedSel;
 		const kindText =
 			item.kind === "model"
 				? "[MODEL]"
@@ -145,13 +153,24 @@ export function compositeAutocompletePopup(options: {
 					? "[SKILL]"
 					: item.kind === "checkpoint"
 						? "[CKPT] "
-						: "[CMD]  ";
+						: item.kind === "dir"
+							? "[DIR]  "
+							: item.kind === "file"
+								? "[FILE] "
+								: "[CMD]  ";
+		const cleanDesc = item.description.replace(/\s+/g, " ").trim();
 
 		if (isSel) {
 			const labelHl = highlightQueryChars(item.label, rawQuery, true);
-			const rightPlain = `${item.description} `;
 			const leftPlain = ` ▶ ${kindText} ${labelHl}`;
-			const rowText = fillRow(leftPlain, rightPlain, innerW);
+			const leftW = visibleWidth(leftPlain);
+			// Always preserve the full skill/command/file name on the left; truncate description to fit remaining space
+			const descBudget = innerW - leftW - 3;
+			const rightPlain =
+				cleanDesc && descBudget >= 8
+					? `${truncateToWidth(cleanDesc, descBudget, "…")} `
+					: "";
+			const rowText = rightPlain ? fillRow(leftPlain, rightPlain, innerW) : padRight(leftPlain, innerW);
 			rows.push(`${PALETTE.inverse}${PALETTE.bold}${rowText}${PALETTE.reset}`);
 		} else {
 			const kindTag =
@@ -161,24 +180,40 @@ export function compositeAutocompletePopup(options: {
 						? paint(kindText, PALETTE.success)
 						: item.kind === "checkpoint"
 							? paint(kindText, PALETTE.info)
-							: paint(kindText, PALETTE.inkMuted);
+							: item.kind === "dir"
+								? paint(kindText, PALETTE.info, PALETTE.bold)
+								: item.kind === "file"
+									? paint(kindText, PALETTE.success)
+									: paint(kindText, PALETTE.inkMuted);
 			const labelHl = highlightQueryChars(item.label, rawQuery, false);
 			const left = `   ${kindTag} ${labelHl}`;
-			const right = paint(`${item.description} `, PALETTE.inkMuted);
-			rows.push(fillRow(left, right, innerW));
+			const leftW = visibleWidth(left);
+			const descBudget = innerW - leftW - 3;
+			const right =
+				cleanDesc && descBudget >= 8
+					? paint(`${truncateToWidth(cleanDesc, descBudget, "…")} `, PALETTE.inkMuted)
+					: "";
+			rows.push(right ? fillRow(left, right, innerW) : padRight(left, innerW));
 		}
 
 		hitRegions.push({
 			x: startCol + 1,
-			y: startRow + 1 + i,
+			y: startRow + 1 + rowIdx,
 			width: innerW,
 			height: 1,
 			action: { type: "accept_autocomplete", index: i },
 		});
 	}
 
+	const isAtRefPopup =
+		rawQuery.startsWith("@") ||
+		items[0]?.kind === "file" ||
+		items[0]?.kind === "dir" ||
+		items[0]?.kind === "checkpoint";
 	const box = renderBoxPane({
-		title: "Fuzzy Match (Tab complete · Enter run)",
+		title: isAtRefPopup
+			? "@ Tag File / Folder (Tab/Enter select · Esc close)"
+			: "Fuzzy Match (Tab complete · Enter run)",
 		rightLabel: `${items.length} matches`,
 		width: popWidth,
 		height: popHeight,

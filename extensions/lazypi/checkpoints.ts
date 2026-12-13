@@ -281,6 +281,100 @@ export function buildDiffFromToolCall(
 	return null;
 }
 
+function isCodemodeTool(name: string): boolean {
+	const lower = name.toLowerCase();
+	return lower === "codemode" || lower.endsWith("_codemode");
+}
+
+function extractTruncatedJsonPath(rawArgs: string): string | undefined {
+	const m = rawArgs.match(/"(?:path|Path)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+	if (!m || !m[1]) return undefined;
+	try {
+		return JSON.parse(`"${m[1]}"`) as string;
+	} catch {
+		return m[1];
+	}
+}
+
+/**
+ * Extract one or more per-file diff records from a tool call, including nested
+ * `edit` / `write` sub-calls inside `codemode` tool results (`details.calls`).
+ */
+export function buildDiffsFromToolCall(
+	name: string,
+	args: Record<string, unknown>,
+	details?: unknown,
+): FileDiffRecord[] {
+	const single = buildDiffFromToolCall(name, args, details);
+	if (single) return [single];
+
+	if (!isCodemodeTool(name) || !details || typeof details !== "object") {
+		return [];
+	}
+
+	const calls = (details as { calls?: unknown }).calls;
+	if (!Array.isArray(calls)) return [];
+
+	const out: FileDiffRecord[] = [];
+	for (const rawCall of calls) {
+		if (!rawCall || typeof rawCall !== "object") continue;
+		const call = rawCall as {
+			name?: unknown;
+			args?: unknown;
+			status?: unknown;
+			details?: unknown;
+		};
+		if (typeof call.name !== "string") continue;
+		if (call.status === "error") continue;
+		if (!isEditLikeTool(call.name) && !isWriteLikeTool(call.name)) continue;
+
+		if (call.args && typeof call.args === "object") {
+			const parsedDiff = buildDiffFromToolCall(
+				call.name,
+				call.args as Record<string, unknown>,
+				call.details,
+			);
+			if (parsedDiff) {
+				out.push(parsedDiff);
+				continue;
+			}
+		}
+
+		if (typeof call.args === "string") {
+			try {
+				const parsedObj = JSON.parse(call.args);
+				if (parsedObj && typeof parsedObj === "object") {
+					const parsedDiff = buildDiffFromToolCall(
+						call.name,
+						parsedObj as Record<string, unknown>,
+						call.details,
+					);
+					if (parsedDiff) {
+						out.push(parsedDiff);
+						continue;
+					}
+				}
+			} catch {
+				// Pi truncates codemode details.calls[].args at 200 chars; recover path
+			}
+
+			const filePath = extractTruncatedJsonPath(call.args);
+			if (filePath) {
+				out.push({
+					path: filePath,
+					status: isWriteLikeTool(call.name) ? "A" : "M",
+					source: "checkpoint",
+					added: 0,
+					removed: 0,
+					lines: [],
+				});
+			}
+		}
+	}
+
+	return out;
+}
+
 export function parseUnifiedDiff(path: string, diffText: string): FileDiffRecord {
 	const lines: DiffHunkLine[] = [];
 	let added = 0;
@@ -604,10 +698,18 @@ export class CheckpointStore {
 								firstLine.length > 40 ? `${firstLine.slice(0, 37)}…` : firstLine;
 
 							if (savedArgs) {
-								const diff = buildDiffFromToolCall(savedArgs.name, savedArgs.args, msg.details);
-								if (diff) {
-									mergeDiff(bound.ckpt.diffs, diff);
-									bound.record.summary = `+${diff.added} -${diff.removed}`;
+								const diffs = buildDiffsFromToolCall(savedArgs.name, savedArgs.args, msg.details);
+								if (diffs.length > 0) {
+									let addSum = 0;
+									let delSum = 0;
+									for (const diff of diffs) {
+										mergeDiff(bound.ckpt.diffs, diff);
+										addSum += diff.added;
+										delSum += diff.removed;
+									}
+									if (addSum > 0 || delSum > 0) {
+										bound.record.summary = `+${addSum} -${delSum}`;
+									}
 								}
 							}
 						}
@@ -930,11 +1032,17 @@ export class CheckpointStore {
 		}
 
 		if (saved && !isError && !isAskUserQuestionTool(toolName)) {
-			const diff = buildDiffFromToolCall(saved.name, saved.args, resObj.details);
-			if (diff) {
-				mergeDiff(ckpt.diffs, diff);
-				if (rec) {
-					rec.summary = `+${diff.added} -${diff.removed} · ${rec.durationMs ?? 1}ms`;
+			const diffs = buildDiffsFromToolCall(saved.name, saved.args, resObj.details);
+			if (diffs.length > 0) {
+				let addSum = 0;
+				let delSum = 0;
+				for (const diff of diffs) {
+					mergeDiff(ckpt.diffs, diff);
+					addSum += diff.added;
+					delSum += diff.removed;
+				}
+				if (rec && (addSum > 0 || delSum > 0)) {
+					rec.summary = `+${addSum} -${delSum} · ${rec.durationMs ?? 1}ms`;
 				}
 			}
 		}

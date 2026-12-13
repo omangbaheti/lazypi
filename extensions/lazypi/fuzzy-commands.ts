@@ -4,6 +4,7 @@ import type {
 	AutocompleteSuggestions,
 } from "@earendil-works/pi-tui";
 import { fuzzyMatch } from "@earendil-works/pi-tui";
+import { WorkspaceFileIndex, extractAtTokenBeforeCursor } from "./file-search.ts";
 import type { Checkpoint, FuzzyCommandSuggestion } from "./types.ts";
 
 export interface ModelCandidate {
@@ -22,6 +23,7 @@ export interface FuzzyCommandSource {
 	getCommands(): CommandCandidate[];
 	getModels(): ModelCandidate[];
 	getCheckpoints(): Checkpoint[];
+	getCwd?: () => string;
 }
 
 const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
@@ -65,6 +67,8 @@ const KIND_BIAS: Record<FuzzyCommandSuggestion["kind"], number> = {
 	thinking: -4,
 	prompt: -2,
 	checkpoint: 0,
+	dir: -2,
+	file: 0,
 };
 
 interface IndexedEntry {
@@ -123,9 +127,14 @@ function scoreTokens(tokens: readonly string[], entry: IndexedEntry): number | n
 
 export class FuzzyCommandEngine {
 	private readonly source: FuzzyCommandSource;
+	private readonly fileIndex = new WorkspaceFileIndex();
 
 	constructor(source: FuzzyCommandSource) {
 		this.source = source;
+	}
+
+	invalidateFileIndex(): void {
+		this.fileIndex.invalidate();
 	}
 
 	private buildEntries(): IndexedEntry[] {
@@ -175,13 +184,16 @@ export class FuzzyCommandEngine {
 					? "prompt"
 					: "command";
 			const shortKey = isSkill ? cleanName.slice("skill:".length) : cleanName;
+			const cleanDesc = (cmd.description ?? (isSkill ? "skill" : "command"))
+				.replace(/\s+/g, " ")
+				.trim();
 			push(
 				`/${cleanName}`,
 				`/${cleanName}`,
-				cmd.description ?? (isSkill ? "skill" : "command"),
+				cleanDesc,
 				kind,
 				shortKey,
-				`${cleanName} ${shortKey} ${cmd.description ?? ""}`,
+				`${cleanName} ${shortKey} ${cleanDesc}`,
 			);
 		}
 
@@ -307,6 +319,54 @@ export class FuzzyCommandEngine {
 	}
 
 	/**
+	 * Fuzzy-search workspace files and folders for `@path` tagging.
+	 */
+	searchFiles(
+		rawQuery: string,
+		options?: { isQuoted?: boolean; limit?: number },
+	): FuzzyCommandSuggestion[] {
+		const cwd = this.source.getCwd?.();
+		if (!cwd) return [];
+		return this.fileIndex.search(cwd, rawQuery, options);
+	}
+
+	/**
+	 * Unified `@` reference fuzzy search combining workspace files/folders and `@c05` checkpoints.
+	 */
+	searchAtReferences(rawToken: string, limit = 10): FuzzyCommandSuggestion[] {
+		const parsed = extractAtTokenBeforeCursor(rawToken);
+		const query = parsed ? parsed.query : rawToken.replace(/^@"?/, "");
+		const isQuoted = parsed ? parsed.isQuoted : rawToken.startsWith('@"');
+		const cwd = this.source.getCwd?.();
+
+		if (!cwd) {
+			return this.searchCheckpointRefs(query, limit);
+		}
+
+		const fileMatches = this.fileIndex.search(cwd, query, { isQuoted, limit });
+
+		// When query explicitly targets a checkpoint id like "@c01" / "@c02", surface checkpoints first
+		if (/^c\d/i.test(query)) {
+			const ckptMatches = this.searchCheckpointRefs(query, Math.min(4, limit));
+			if (ckptMatches.length > 0) {
+				const seen = new Set(ckptMatches.map((m) => m.value));
+				const merged = [...ckptMatches];
+				for (const f of fileMatches) {
+					if (!seen.has(f.value)) merged.push(f);
+				}
+				return merged.slice(0, limit);
+			}
+		}
+
+		// If no files matched a bare non-path query, fall back to checkpoint keyword search
+		if (fileMatches.length === 0 && query && !query.includes("/")) {
+			return this.searchCheckpointRefs(query, limit);
+		}
+
+		return fileMatches;
+	}
+
+	/**
 	 * Wrap Pi's built-in AutocompleteProvider so fuzzy `/neo` -> `/model gemini-4-neon`
 	 * and `@c05` checkpoint refs also work inside Pi's native / pi-open-tui editor (Zen mode!).
 	 */
@@ -339,8 +399,8 @@ export class FuzzyCommandEngine {
 					}
 				}
 
-				// Checkpoint references `@c...`
-				const ckptMatch = beforeCursor.match(/(?:^|\s)(@c[0-9a-zA-Z_-]*)$/);
+				// Checkpoint references `@c01` (let regular `@file` / `@components` pass through to Pi's file picker)
+				const ckptMatch = beforeCursor.match(/(?:^|\s)(@c\d+[0-9a-zA-Z_-]*)$/);
 				if (ckptMatch) {
 					const token = ckptMatch[1] ?? "@";
 					const hits = this.searchCheckpointRefs(token.slice(1), 8);

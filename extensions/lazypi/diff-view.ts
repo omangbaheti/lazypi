@@ -59,15 +59,51 @@ export function getAllChangedFiles(
 export function getCheckpointDiffFiles(
 	selectedCkpt: Checkpoint | undefined,
 	cwd?: string,
+	git?: GitSummary,
 ): FileDiffRecord[] {
 	if (!selectedCkpt) return [];
-	return selectedCkpt.diffs.map((d) => ({
-		...d,
-		path: normalizeDiffPath(d.path, cwd),
-		status: d.status ?? "M",
-		source: d.source ?? "checkpoint",
-		checkpointId: selectedCkpt.id,
-	}));
+	let gitByPath: Map<string, FileDiffRecord> | undefined;
+	return selectedCkpt.diffs.map((d) => {
+		const key = normalizeDiffPath(d.path, cwd);
+		if (d.lines.length === 0) {
+			if (!gitByPath && git?.diffs) {
+				gitByPath = new Map();
+				for (const gd of git.diffs) {
+					gitByPath.set(normalizeDiffPath(gd.path, cwd), gd);
+				}
+			}
+			const gitMatch = gitByPath?.get(key);
+			if (gitMatch) {
+				return {
+					...gitMatch,
+					path: key,
+					status: gitMatch.status ?? d.status ?? "M",
+					source: "checkpoint",
+					checkpointId: selectedCkpt.id,
+				};
+			}
+			return {
+				...d,
+				path: key,
+				status: d.status ?? "M",
+				source: d.source ?? "checkpoint",
+				checkpointId: selectedCkpt.id,
+				lines: [
+					{
+						kind: "hunk",
+						text: `@@ ${d.status === "A" ? "created" : "modified"} ${key} in ${selectedCkpt.id} @@`,
+					},
+				],
+			};
+		}
+		return {
+			...d,
+			path: key,
+			status: d.status ?? "M",
+			source: d.source ?? "checkpoint",
+			checkpointId: selectedCkpt.id,
+		};
+	});
 }
 
 /**
@@ -81,8 +117,8 @@ export function getActiveDiffCount(
 	git: GitSummary,
 	cwd?: string,
 ): number {
-	if (diffScope === "checkpoint") {
-		return selectedCkpt?.diffs.length ?? 0;
+	if (diffScope === "checkpoint" && selectedCkpt) {
+		return selectedCkpt.diffs.length;
 	}
 	const seen = new Set<string>();
 	for (const gd of git.diffs ?? []) {
@@ -123,23 +159,25 @@ export function renderDiffViewport(options: {
 		hitRegions,
 		panelRects,
 	} = options;
-	const files = state.diffScope === "checkpoint" ? ckptFiles : allFiles;
+	const effectiveScope: DiffScope =
+		state.diffScope === "checkpoint" && selectedCkpt ? "checkpoint" : "all";
+	const files = effectiveScope === "checkpoint" ? ckptFiles : allFiles;
 
 	const out: string[] = [];
 
-	// Row 0: Scope bar (All changed vs selected checkpoint)
-	const allRaw = `All changed (${allFiles.length})`;
+	// Row 0: Scope bar (selected checkpoint first, then All changed)
 	const ckptRaw = selectedCkpt ? `${selectedCkpt.id} (${ckptFiles.length})` : undefined;
+	const allRaw = `All changed (${allFiles.length})`;
 	const sepRaw = " · ";
-	const allStyled =
-		state.diffScope === "all"
-			? paint(allRaw, PALETTE.accent, PALETTE.bold, PALETTE.underline)
-			: paint(allRaw, PALETTE.inkMuted);
 	const ckptStyled = ckptRaw
-		? state.diffScope === "checkpoint"
+		? effectiveScope === "checkpoint"
 			? paint(ckptRaw, PALETTE.accent, PALETTE.bold, PALETTE.underline)
 			: paint(ckptRaw, PALETTE.inkMuted)
 		: "";
+	const allStyled =
+		effectiveScope === "all"
+			? paint(allRaw, PALETTE.accent, PALETTE.bold, PALETTE.underline)
+			: paint(allRaw, PALETTE.inkMuted);
 
 	let totalAdd = 0;
 	let totalDel = 0;
@@ -148,7 +186,7 @@ export function renderDiffViewport(options: {
 		totalDel += files[i]!.removed;
 	}
 	const scopeLeft = ckptRaw
-		? ` ${allStyled}${paint(sepRaw, PALETTE.border)}${ckptStyled}`
+		? ` ${ckptStyled}${paint(sepRaw, PALETTE.border)}${allStyled}`
 		: ` ${allStyled}`;
 	const hintText =
 		state.diffSubFocus === "diff" ? "Esc files · s scope" : "Enter diff · s scope";
@@ -158,20 +196,28 @@ export function renderDiffViewport(options: {
 			: `${paint("s scope", PALETTE.inkMuted)} `;
 
 	out.push(fillRow(scopeLeft, scopeRight, width));
-	hitRegions.push({
-		x: startX + 1,
-		y: startY,
-		width: allRaw.length,
-		height: 1,
-		action: { type: "select_diff_scope", scope: "all" },
-	});
 	if (ckptRaw) {
 		hitRegions.push({
-			x: startX + 1 + allRaw.length + sepRaw.length,
+			x: startX + 1,
 			y: startY,
 			width: ckptRaw.length,
 			height: 1,
 			action: { type: "select_diff_scope", scope: "checkpoint" },
+		});
+		hitRegions.push({
+			x: startX + 1 + ckptRaw.length + sepRaw.length,
+			y: startY,
+			width: allRaw.length,
+			height: 1,
+			action: { type: "select_diff_scope", scope: "all" },
+		});
+	} else {
+		hitRegions.push({
+			x: startX + 1,
+			y: startY,
+			width: allRaw.length,
+			height: 1,
+			action: { type: "select_diff_scope", scope: "all" },
 		});
 	}
 
@@ -184,8 +230,8 @@ export function renderDiffViewport(options: {
 			out.push(
 				padRight(
 					paint(
-						state.diffScope === "checkpoint" && selectedCkpt
-							? `  No file changes recorded in ${selectedCkpt.id}. Press s for all changed files.`
+						effectiveScope === "checkpoint" && selectedCkpt
+							? `  No file changes recorded in ${selectedCkpt.id}. Press s for all changed files (${allFiles.length}).`
 							: "  Working tree clean — no changed files.",
 						PALETTE.inkMuted,
 					),

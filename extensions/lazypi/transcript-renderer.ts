@@ -1,6 +1,7 @@
 import { PALETTE, fillRow, formatRelativeAge, padRight, paint, wrapPlain } from "./ansi.ts";
 import { isAskUserQuestionTool } from "./ask-user-question.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
+import { highlightRawToolArgs, highlightRawToolOutput } from "./raw-highlight.ts";
 import type { Checkpoint, DiffHunkLine, FileDiffRecord, ToolCallRecord } from "./types.ts";
 
 export interface TranscriptLine {
@@ -496,9 +497,16 @@ export class TranscriptSectionCache {
 							? "◆"
 							: "✓";
 			const dur = tool.durationMs !== undefined ? ` · ${tool.durationMs}ms` : "";
+			const railColor =
+				tool.status === "error"
+					? PALETTE.danger
+					: tool.status === "running"
+						? PALETTE.accent
+						: PALETTE.border;
+			const rail = paint("│", railColor);
 			lines.push({
 				line: fillRow(
-					`  ${paint(glyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
+					`  ${paint(glyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.accent)}`,
 					`${paint(`${tool.status}${dur}`, statusColor)}  `,
 					width,
 				),
@@ -506,24 +514,34 @@ export class TranscriptSectionCache {
 			});
 			if (snap.argsJson) {
 				lines.push({
-					line: `    ${paint("args:", PALETTE.inkMuted)}`,
+					line: `    ${paint("args:", PALETTE.info, PALETTE.dim)}`,
 					checkpointId: ckpt.id,
 				});
-				for (const al of wrapPlain(snap.argsJson, toolWrapW)) {
-					lines.push({
-						line: `    ${paint("│", PALETTE.border)} ${paint(al, PALETTE.inkMuted)}`,
-						checkpointId: ckpt.id,
-					});
+				for (const hl of highlightRawToolArgs(snap.argsJson)) {
+					for (const al of wrapPlain(hl, toolWrapW)) {
+						lines.push({
+							line: `    ${rail} ${al}`,
+							checkpointId: ckpt.id,
+						});
+					}
 				}
 			}
 			lines.push({
-				line: `    ${paint("output:", PALETTE.inkMuted)}`,
+				line: `    ${paint("output:", PALETTE.info, PALETTE.dim)}`,
 				checkpointId: ckpt.id,
 			});
-			const outBody = tool.output || "(no text output)";
-			for (const ol of wrapPlain(outBody, toolWrapW)) {
+			if (tool.output) {
+				for (const hl of highlightRawToolOutput(tool, tool.output)) {
+					for (const ol of wrapPlain(hl, toolWrapW)) {
+						lines.push({
+							line: `    ${rail} ${ol}`,
+							checkpointId: ckpt.id,
+						});
+					}
+				}
+			} else {
 				lines.push({
-					line: `    ${paint("│", PALETTE.border)} ${paint(ol, PALETTE.ink)}`,
+					line: `    ${rail} ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`,
 					checkpointId: ckpt.id,
 				});
 			}
@@ -638,9 +656,20 @@ export function buildToolsLines(
 			),
 			toolIndex: idx,
 		});
-		const body = tool.output || "(no text output)";
-		for (const l of wrapPlain(body, Math.max(10, width - 6)).slice(0, tool.expanded ? 40 : 4)) {
-			out.push({ line: `    ${paint(l, PALETTE.inkMuted)}` });
+		const maxLines = tool.expanded ? 40 : 4;
+		if (tool.output) {
+			const highlighted = highlightRawToolOutput(tool, tool.output);
+			let emitted = 0;
+			for (const hl of highlighted) {
+				if (emitted >= maxLines) break;
+				for (const l of wrapPlain(hl, Math.max(10, width - 6))) {
+					if (emitted >= maxLines) break;
+					out.push({ line: `    ${l}` });
+					emitted++;
+				}
+			}
+		} else {
+			out.push({ line: `    ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}` });
 		}
 		out.push({ line: "" });
 	}
