@@ -65,7 +65,8 @@ export function parseMultiFileGitDiff(
 		const lines: DiffHunkLine[] = [];
 		let added = 0;
 		let removed = 0;
-		let lineNo = 1;
+		let oldLineNo = 1;
+		let newLineNo = 1;
 		let truncatedCount = 0;
 
 		for (let i = 1; i < rawLines.length; i++) {
@@ -116,8 +117,17 @@ export function parseMultiFileGitDiff(
 			}
 
 			if (raw.startsWith("@@")) {
-				const match = raw.match(/\+(\d+)/);
-				if (match) lineNo = Number.parseInt(match[1] ?? "1", 10);
+				const match = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+				if (match) {
+					oldLineNo = Number.parseInt(match[1] ?? "1", 10);
+					newLineNo = Number.parseInt(match[2] ?? "1", 10);
+				} else {
+					const plusOnly = raw.match(/\+(\d+)/);
+					if (plusOnly) {
+						newLineNo = Number.parseInt(plusOnly[1] ?? "1", 10);
+						oldLineNo = newLineNo;
+					}
+				}
 				if (lines.length < MAX_LINES_PER_FILE) {
 					lines.push({ kind: "hunk", text: raw });
 				} else {
@@ -126,25 +136,27 @@ export function parseMultiFileGitDiff(
 			} else if (raw.startsWith("+")) {
 				added++;
 				if (lines.length < MAX_LINES_PER_FILE) {
-					lines.push({ kind: "add", lineNo: lineNo++, text: raw });
+					lines.push({ kind: "add", lineNo: newLineNo++, text: raw });
 				} else {
-					lineNo++;
+					newLineNo++;
 					truncatedCount++;
 				}
 			} else if (raw.startsWith("-")) {
 				removed++;
 				if (lines.length < MAX_LINES_PER_FILE) {
-					lines.push({ kind: "del", lineNo, text: raw });
+					lines.push({ kind: "del", lineNo: oldLineNo++, text: raw });
 				} else {
+					oldLineNo++;
 					truncatedCount++;
 				}
 			} else if (raw.startsWith(" ")) {
 				if (lines.length < MAX_LINES_PER_FILE) {
-					lines.push({ kind: "ctx", lineNo: lineNo++, text: raw });
+					lines.push({ kind: "ctx", lineNo: newLineNo++, text: raw });
 				} else {
-					lineNo++;
+					newLineNo++;
 					truncatedCount++;
 				}
+				oldLineNo++;
 			}
 		}
 

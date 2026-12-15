@@ -4,7 +4,11 @@ import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { readGitSummary } from "../extensions/lazypi/git.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { buildDiffFromToolCall, parseUnifiedDiff } from "../extensions/lazypi/checkpoints.ts";
+import { renderDiffViewport } from "../extensions/lazypi/diff-view.ts";
+import { parseMultiFileGitDiff, readGitSummary } from "../extensions/lazypi/git.ts";
+import { wrapDiffLine } from "../extensions/lazypi/transcript-renderer.ts";
 
 function git(cwd: string, args: string[]): string {
 	return execFileSync("git", args, {
@@ -96,4 +100,135 @@ test("readGitSummary works on an unborn branch with zero commits", async () => {
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("parseUnifiedDiff extracts single real file line-number column from Pi edit diffs without duplicate 1..N numbers", () => {
+	const piDiff = [
+		" 142 const foo = 1;",
+		"-143 const bar = 2;",
+		"+143 const bar = 3;",
+		" 144 ",
+		"     ...",
+		" 210 export const ok = true;",
+	].join("\n");
+
+	const parsed = parseUnifiedDiff("src/foo.ts", piDiff);
+	assert.equal(parsed.added, 1);
+	assert.equal(parsed.removed, 1);
+	assert.deepEqual(parsed.lines, [
+		{ kind: "ctx", lineNo: 142, text: " const foo = 1;" },
+		{ kind: "del", lineNo: 143, text: "-const bar = 2;" },
+		{ kind: "add", lineNo: 143, text: "+const bar = 3;" },
+		{ kind: "ctx", lineNo: 144, text: " " },
+		{ kind: "hunk", text: "···" },
+		{ kind: "ctx", lineNo: 210, text: " export const ok = true;" },
+	]);
+});
+
+test("buildDiffFromToolCall resolves real file line numbers on disk and never fabricates 1..N when missing", () => {
+	const dir = mkdtempSync(join(tmpdir(), "lazypi-edit-lines-"));
+	try {
+		const target = join(dir, "sample.ts");
+		const lines = Array.from({ length: 40 }, (_, i) => `export const v${i + 1} = ${i + 1};`);
+		lines[29] = "export const v30 = 999;";
+		writeFileSync(target, lines.join("\n") + "\n");
+
+		const resolved = buildDiffFromToolCall("edit", {
+			path: target,
+			edits: [{ oldText: "export const v30 = 30;", newText: "export const v30 = 999;" }],
+		});
+		assert.ok(resolved);
+		const delLine = resolved.lines.find((l) => l.kind === "del");
+		const addLine = resolved.lines.find((l) => l.kind === "add");
+		assert.equal(delLine?.lineNo, 30);
+		assert.equal(addLine?.lineNo, 30);
+
+		const unknownFile = buildDiffFromToolCall("edit", {
+			path: join(dir, "does-not-exist.ts"),
+			oldText: "old()",
+			newText: "new()",
+		});
+		assert.ok(unknownFile);
+		assert.equal(unknownFile.lines.find((l) => l.kind === "del")?.lineNo, undefined);
+		assert.equal(unknownFile.lines.find((l) => l.kind === "add")?.lineNo, undefined);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("parseMultiFileGitDiff tracks real oldLineNo for deleted files/lines and real newLineNo for additions", () => {
+	const diffText = [
+		"diff --git a/removed.ts b/removed.ts",
+		"deleted file mode 100644",
+		"--- a/removed.ts",
+		"+++ /dev/null",
+		"@@ -1,2 +0,0 @@",
+		"-const a = 1;",
+		"-const b = 2;",
+		"diff --git a/shifted.ts b/shifted.ts",
+		"--- a/shifted.ts",
+		"+++ b/shifted.ts",
+		"@@ -120,3 +145,3 @@",
+		" const ctx = true;",
+		"-const oldVal = 1;",
+		"+const newVal = 2;",
+	].join("\n");
+
+	const parsed = parseMultiFileGitDiff(diffText);
+	assert.equal(parsed.length, 2);
+	const removedLines = parsed[0]!.lines.filter((l) => l.kind === "del");
+	assert.deepEqual(
+		removedLines.map((l) => l.lineNo),
+		[1, 2],
+		"Deleted file lines must show real old-file line numbers (not 0)",
+	);
+	const shifted = parsed[1]!.lines;
+	assert.equal(shifted.find((l) => l.kind === "ctx")?.lineNo, 145);
+	assert.equal(shifted.find((l) => l.kind === "del")?.lineNo, 121);
+	assert.equal(shifted.find((l) => l.kind === "add")?.lineNo, 146);
+});
+
+test("wrapDiffLine and renderDiffViewport wrap overflowing diff lines without clipping", () => {
+	const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
+	const longLine =
+		"+const result = calculateSomethingVeryImportant(firstArgumentName, secondArgumentName, thirdArgumentName);";
+	const wrapped = wrapDiffLine({ kind: "add", lineNo: 143, text: longLine }, 44, 4);
+	assert.ok(wrapped.length >= 3, "Long diff line must wrap across multiple rows");
+	for (const row of wrapped) {
+		assert.equal(visibleWidth(row), 44);
+	}
+	const combinedPlain = wrapped.map((r) => strip(r).trim()).join(" ");
+	assert.ok(combinedPlain.includes("143"));
+	assert.ok(combinedPlain.includes("thirdArgumentName);"), "No characters should be clipped offscreen");
+
+	const res = renderDiffViewport({
+		startX: 0,
+		startY: 0,
+		width: 72,
+		height: 10,
+		allFiles: [
+			{
+				path: "src/long.ts",
+				status: "M",
+				added: 1,
+				removed: 0,
+				lines: [{ kind: "add", lineNo: 143, text: longLine }],
+			},
+		],
+		ckptFiles: [],
+		selectedCkpt: undefined,
+		state: {
+			diffScope: "all",
+			diffSubFocus: "diff",
+			diffFileIdx: 0,
+			diffListScroll: 0,
+			outputScroll: 0,
+			diffFilesWidthRatio: 0.34,
+			isOutputFocused: true,
+		},
+		hitRegions: [],
+	});
+	const plainViewport = strip(res.lines.join("\n"));
+	assert.ok(plainViewport.includes("143"), "Real file line number should appear once");
+	assert.ok(plainViewport.includes("thirdArgumentName);"), "Wrapped tail must remain visible in viewport");
 });

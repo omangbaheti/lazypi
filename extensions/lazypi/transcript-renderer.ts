@@ -1,3 +1,4 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, formatRelativeAge, padRight, paint, wrapPlain } from "./ansi.ts";
 import { isAskUserQuestionTool } from "./ask-user-question.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
@@ -23,18 +24,82 @@ export function paintDiffStatus(status: FileDiffRecord["status"]): string {
 	return paint(status ?? "M", PALETTE.accent, PALETTE.bold);
 }
 
-export function formatDiffLine(dl: DiffHunkLine, width: number): string {
-	const ln = dl.lineNo !== undefined ? String(dl.lineNo).padStart(4, " ") : "    ";
+function wrapPlainTextChunks(text: string, maxWidth: number): string[] {
+	const safeW = Math.max(4, maxWidth);
+	if (visibleWidth(text) <= safeW) return [text];
+	const chunks: string[] = [];
+	let pos = 0;
+	while (pos < text.length) {
+		const rest = text.slice(pos);
+		if (visibleWidth(rest) <= safeW) {
+			chunks.push(rest);
+			break;
+		}
+		// Advance by code points until adding the next code point would exceed safeW display columns
+		let end = pos;
+		let cols = 0;
+		let lastBreak = -1;
+		const minBreakCols = Math.max(1, Math.floor(safeW * 0.35));
+		while (end < text.length) {
+			const cp = text.codePointAt(end)!;
+			const charLen = cp > 0xffff ? 2 : 1;
+			const ch = text.slice(end, end + charLen);
+			const cw = Math.max(0, visibleWidth(ch));
+			if (cols + cw > safeW && end > pos) break;
+			cols += cw;
+			end += charLen;
+			if (
+				cols >= minBreakCols &&
+				(ch === " " || ch === "," || ch === "/" || ch === "(" || ch === ";")
+			) {
+				lastBreak = end;
+			}
+		}
+		if (end === pos) end = Math.min(text.length, pos + 1);
+		const splitAt = lastBreak > pos ? lastBreak : end;
+		chunks.push(text.slice(pos, splitAt));
+		pos = splitAt;
+	}
+	return chunks;
+}
+
+export function wrapDiffLine(dl: DiffHunkLine, width: number, gutterWidth = 4): string[] {
+	const expanded = dl.text.replace(/\t/g, "  ");
 	if (dl.kind === "hunk") {
-		return padRight(`  ${paint(dl.text, PALETTE.info)}`, width);
+		const chunks = wrapPlainTextChunks(expanded, Math.max(6, width - 2));
+		return chunks.map((chunk) => padRight(`  ${paint(chunk, PALETTE.info)}`, width));
 	}
-	if (dl.kind === "add") {
-		return padRight(`  ${paint(ln, PALETTE.inkMuted)} ${paint(dl.text, PALETTE.success)}`, width);
-	}
-	if (dl.kind === "del") {
-		return padRight(`  ${paint(ln, PALETTE.inkMuted)} ${paint(dl.text, PALETTE.danger)}`, width);
-	}
-	return padRight(`  ${paint(ln, PALETTE.inkMuted)} ${paint(dl.text, PALETTE.inkMuted)}`, width);
+
+	const gw = Math.max(4, gutterWidth);
+	const ln = dl.lineNo !== undefined ? String(dl.lineNo).padStart(gw, " ") : " ".repeat(gw);
+	const blankLn = " ".repeat(gw);
+	const color =
+		dl.kind === "add"
+			? PALETTE.success
+			: dl.kind === "del"
+				? PALETTE.danger
+				: PALETTE.inkMuted;
+
+	// Separate the 1-char diff sign (+/-/space) so wrapped continuation rows align directly under code
+	const hasSign =
+		expanded.startsWith("+") || expanded.startsWith("-") || expanded.startsWith(" ");
+	const sign = hasSign ? expanded[0]! : " ";
+	const body = hasSign ? expanded.slice(1) : expanded;
+
+	// Prefix layout: " " + ln(gw) + " " + sign(1)  =>  gw + 3 chars
+	const bodyWidth = Math.max(6, width - (gw + 3));
+	const chunks = wrapPlainTextChunks(body, bodyWidth);
+
+	return chunks.map((chunk, idx) => {
+		if (idx === 0) {
+			return padRight(` ${paint(ln, PALETTE.inkMuted)} ${paint(`${sign}${chunk}`, color)}`, width);
+		}
+		return padRight(` ${blankLn} ${paint(` ${chunk}`, color)}`, width);
+	});
+}
+
+export function formatDiffLine(dl: DiffHunkLine, width: number, gutterWidth = 4): string {
+	return wrapDiffLine(dl, width, gutterWidth)[0] ?? padRight("", width);
 }
 
 function getToolStatusColor(status: ToolCallRecord["status"]): string {

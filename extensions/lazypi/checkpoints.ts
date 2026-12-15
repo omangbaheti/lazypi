@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from "node:fs";
 import {
 	describeAskUserTarget,
 	formatAskUserResult,
@@ -223,21 +224,68 @@ export function buildDiffFromToolCall(
 					? [{ oldText: String(args.Target ?? ""), newText: String(args.Replacement ?? "") }]
 					: [];
 
-		let ln = 1;
-		for (const edit of edits) {
+		// Resolve real 1-based file line numbers when possible (never fabricate 1..N!)
+		const detailFirstLine =
+			details &&
+			typeof details === "object" &&
+			typeof (details as { firstChangedLine?: unknown }).firstChangedLine === "number"
+				? (details as { firstChangedLine: number }).firstChangedLine
+				: undefined;
+		let fileContent: string | undefined;
+		try {
+			const st = statSync(filePath);
+			if (st.isFile() && st.size <= 512 * 1024) {
+				fileContent = readFileSync(filePath, "utf8");
+			}
+		} catch {
+			// File may be unavailable or deleted; omit line numbers instead of faking 1..N
+		}
+		const locateSnippetLine = (snippet: string | undefined): number | undefined => {
+			if (!fileContent || !snippet) return undefined;
+			const idx = fileContent.indexOf(snippet);
+			if (idx === -1) return undefined;
+			let lineNum = 1;
+			for (let k = 0; k < idx; k++) {
+				if (fileContent.charCodeAt(k) === 10) lineNum++;
+			}
+			return lineNum;
+		};
+
+		for (let editIdx = 0; editIdx < edits.length; editIdx++) {
+			const edit = edits[editIdx]!;
 			const oldLines = (edit.oldText ?? "").split("\n");
 			const newLines = (edit.newText ?? "").split("\n");
-			lines.push({ kind: "hunk", text: `@@ edit ${filePath} @@` });
+			const resolvedStart =
+				locateSnippetLine(edit.newText) ??
+				locateSnippetLine(edit.oldText) ??
+				(editIdx === 0 ? detailFirstLine : undefined);
+
+			lines.push({
+				kind: "hunk",
+				text:
+					resolvedStart !== undefined
+						? `@@ ${filePath}:${resolvedStart} @@`
+						: `@@ edit ${filePath} @@`,
+			});
+			let delLn = resolvedStart;
 			for (const l of oldLines) {
 				if (l.length === 0 && oldLines.length === 1) continue;
 				removed++;
-				lines.push({ kind: "del", lineNo: ln++, text: `- ${l}` });
+				lines.push({
+					kind: "del",
+					lineNo: delLn !== undefined ? delLn++ : undefined,
+					text: `-${l}`,
+				});
 			}
-			let addLn = Math.max(1, ln - oldLines.length);
+			let addLn = resolvedStart;
 			for (const l of newLines) {
 				if (l.length === 0 && newLines.length === 1) continue;
 				added++;
-				lines.push({ kind: "add", lineNo: addLn++, text: `+ ${l}` });
+				lines.push({
+					kind: "add",
+					lineNo: addLn !== undefined ? addLn++ : undefined,
+					text: `+${l}`,
+				});
 			}
 		}
 		if (added > 0 || removed > 0) {
@@ -375,11 +423,34 @@ export function buildDiffsFromToolCall(
 	return out;
 }
 
+const PI_NUMBERED_DIFF_LINE_RE = /^([+\- ]) *(\d+)(?: (.*))?$/;
+const PI_DIFF_ELLIPSIS_RE = /^ +\.\.\.$/;
+
+/**
+ * Detect Pi's display-oriented edit diff format (e.g. "+143 code", "-143 old", " 144 ctx", "    ...")
+ * which embeds real file line numbers directly after the +/-/' ' prefix without @@ headers.
+ */
+function isPiNumberedDiff(rawLines: readonly string[]): boolean {
+	let matched = 0;
+	for (const raw of rawLines) {
+		if (!raw) continue;
+		if (raw.startsWith("@@ ")) return false;
+		if (PI_DIFF_ELLIPSIS_RE.test(raw)) continue;
+		if (PI_NUMBERED_DIFF_LINE_RE.test(raw)) {
+			matched++;
+		} else {
+			return false;
+		}
+	}
+	return matched > 0;
+}
+
 export function parseUnifiedDiff(path: string, diffText: string): FileDiffRecord {
 	const lines: DiffHunkLine[] = [];
 	let added = 0;
 	let removed = 0;
-	let lineNo = 1;
+	let oldLineNo: number | undefined;
+	let newLineNo: number | undefined;
 	let truncatedCount = 0;
 
 	const pushLine = (entry: DiffHunkLine) => {
@@ -390,19 +461,63 @@ export function parseUnifiedDiff(path: string, diffText: string): FileDiffRecord
 		}
 	};
 
-	for (const raw of diffText.split("\n")) {
-		if (raw.startsWith("@@")) {
-			const match = raw.match(/\+(\d+)/);
-			if (match) lineNo = Number.parseInt(match[1] ?? "1", 10);
-			pushLine({ kind: "hunk", text: raw });
-		} else if (raw.startsWith("+") && !raw.startsWith("+++")) {
-			added++;
-			pushLine({ kind: "add", lineNo: lineNo++, text: raw });
-		} else if (raw.startsWith("-") && !raw.startsWith("---")) {
-			removed++;
-			pushLine({ kind: "del", lineNo, text: raw });
-		} else if (raw.trim().length > 0 && !raw.startsWith("---") && !raw.startsWith("+++")) {
-			pushLine({ kind: "ctx", lineNo: lineNo++, text: raw });
+	const rawLines = diffText.split("\n");
+	if (isPiNumberedDiff(rawLines)) {
+		for (const raw of rawLines) {
+			if (!raw) continue;
+			if (PI_DIFF_ELLIPSIS_RE.test(raw)) {
+				pushLine({ kind: "hunk", text: "···" });
+				continue;
+			}
+			const m = raw.match(PI_NUMBERED_DIFF_LINE_RE);
+			if (!m) continue;
+			const sign = m[1]!;
+			const fileLineNo = Number.parseInt(m[2]!, 10);
+			const code = m[3] ?? "";
+			if (sign === "+") {
+				added++;
+				pushLine({ kind: "add", lineNo: fileLineNo, text: `+${code}` });
+			} else if (sign === "-") {
+				removed++;
+				pushLine({ kind: "del", lineNo: fileLineNo, text: `-${code}` });
+			} else {
+				pushLine({ kind: "ctx", lineNo: fileLineNo, text: ` ${code}` });
+			}
+		}
+	} else {
+		for (const raw of rawLines) {
+			if (raw.startsWith("@@")) {
+				const match = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+				if (match) {
+					oldLineNo = Number.parseInt(match[1] ?? "1", 10);
+					newLineNo = Number.parseInt(match[2] ?? "1", 10);
+				} else {
+					const plusOnly = raw.match(/\+(\d+)/);
+					if (plusOnly) {
+						newLineNo = Number.parseInt(plusOnly[1] ?? "1", 10);
+						oldLineNo = newLineNo;
+					}
+				}
+				pushLine({ kind: "hunk", text: raw });
+			} else if (raw.startsWith("+") && !raw.startsWith("+++")) {
+				added++;
+				pushLine({
+					kind: "add",
+					lineNo: newLineNo !== undefined ? newLineNo++ : undefined,
+					text: raw,
+				});
+			} else if (raw.startsWith("-") && !raw.startsWith("---")) {
+				removed++;
+				pushLine({
+					kind: "del",
+					lineNo: oldLineNo !== undefined ? oldLineNo++ : undefined,
+					text: raw,
+				});
+			} else if (raw.trim().length > 0 && !raw.startsWith("---") && !raw.startsWith("+++")) {
+				const ctxLn = newLineNo !== undefined ? newLineNo++ : undefined;
+				if (oldLineNo !== undefined) oldLineNo++;
+				pushLine({ kind: "ctx", lineNo: ctxLn, text: raw });
+			}
 		}
 	}
 

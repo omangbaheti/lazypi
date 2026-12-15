@@ -3,7 +3,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { CheckpointStore } from "./checkpoints.ts";
 import { normalizeDiffPath } from "./git.ts";
 import type { PanelContentRect } from "./mouse.ts";
-import { formatDiffLine, paintDiffStatus } from "./transcript-renderer.ts";
+import { paintDiffStatus, wrapDiffLine } from "./transcript-renderer.ts";
 import type { Checkpoint, DiffScope, FileDiffRecord, GitSummary, HitRegion } from "./types.ts";
 
 export interface DiffViewportState {
@@ -380,14 +380,19 @@ export function renderDiffViewport(options: {
 			lines: fileLines,
 		});
 
-		// Only format the visible slice of diff lines (O(viewportHeight) instead of O(totalLines))!
-		const maxScroll = Math.max(0, selectedFile.lines.length - diffBodyHeight);
-		const outputScroll = Math.max(0, Math.min(maxScroll, state.outputScroll));
-		const visibleDiff: string[] = [];
-		const sliceEnd = Math.min(selectedFile.lines.length, outputScroll + diffBodyHeight);
-		for (let i = outputScroll; i < sliceEnd; i++) {
-			visibleDiff.push(formatDiffLine(selectedFile.lines[i]!, diffInnerW));
+		// Compute dynamic gutter width from real file line numbers & wrap overflowing lines
+		let maxLineNo = 0;
+		for (const dl of selectedFile.lines) {
+			if (dl.lineNo !== undefined && dl.lineNo > maxLineNo) maxLineNo = dl.lineNo;
 		}
+		const gutterWidth = Math.max(4, String(maxLineNo).length);
+		const wrappedDiff: string[] = [];
+		for (const dl of selectedFile.lines) {
+			wrappedDiff.push(...wrapDiffLine(dl, diffInnerW, gutterWidth));
+		}
+		const maxScroll = Math.max(0, wrappedDiff.length - diffBodyHeight);
+		const outputScroll = Math.max(0, Math.min(maxScroll, state.outputScroll));
+		const visibleDiff = wrappedDiff.slice(outputScroll, outputScroll + diffBodyHeight);
 
 		const scrollLabel =
 			maxScroll > 0 ? `${Math.round((outputScroll / maxScroll) * 100)}%` : undefined;
@@ -479,11 +484,20 @@ export function renderDiffViewport(options: {
 		width,
 		height: diffBodyHeight,
 	});
-	const maxScroll = Math.max(0, selectedFile.lines.length - diffBodyHeight);
+	let maxLineNo = 0;
+	for (const dl of selectedFile.lines) {
+		if (dl.lineNo !== undefined && dl.lineNo > maxLineNo) maxLineNo = dl.lineNo;
+	}
+	const gutterWidth = Math.max(4, String(maxLineNo).length);
+	const wrappedDiff: string[] = [];
+	for (const dl of selectedFile.lines) {
+		wrappedDiff.push(...wrapDiffLine(dl, width, gutterWidth));
+	}
+	const maxScroll = Math.max(0, wrappedDiff.length - diffBodyHeight);
 	const outputScroll = Math.max(0, Math.min(maxScroll, state.outputScroll));
-	const sliceEnd = Math.min(selectedFile.lines.length, outputScroll + diffBodyHeight);
-	for (let i = outputScroll; i < sliceEnd && out.length < height; i++) {
-		out.push(formatDiffLine(selectedFile.lines[i]!, width));
+	const visibleDiff = wrappedDiff.slice(outputScroll, outputScroll + diffBodyHeight);
+	for (let i = 0; i < visibleDiff.length && out.length < height; i++) {
+		out.push(visibleDiff[i]!);
 	}
 	while (out.length < height) out.push(padRight("", width));
 	return {
