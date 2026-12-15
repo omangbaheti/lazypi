@@ -299,6 +299,32 @@ export function renderExtensionsPane(options: {
 			action: { type: "toggle_skill_sort" },
 		});
 		rowOffsetY++;
+
+		// Clickable master toggle to disable or re-enable all skills at once
+		if (counts.totalSkills > 0 && height >= 6) {
+			const activeSkills = counts.enabledSkills + (counts.modelDisabledSkills ?? 0);
+			const anyActive = activeSkills > 0;
+			const statusGlyph = !anyActive
+				? paint("○", PALETTE.danger)
+				: counts.enabledSkills > 0
+					? paint("●", PALETTE.success, PALETTE.bold)
+					: paint(getGlyphs().modelOff, PALETTE.accent, PALETTE.bold);
+			const labelText = extInnerW < 28 ? "All" : "All skills";
+			const countText = `(${activeSkills}/${counts.totalSkills})`;
+			const leftToggle = ` ${statusGlyph} ${paint(labelText, anyActive ? PALETTE.ink : PALETTE.inkMuted, PALETTE.bold)} ${paint(countText, PALETTE.inkMuted)}`;
+			const actionBadge = anyActive
+				? `${paint("[Off]", PALETTE.danger, PALETTE.bold)}${paint(" (A) ", PALETTE.inkMuted)}`
+				: `${paint("[On]", PALETTE.success, PALETTE.bold)}${paint(" (A) ", PALETTE.inkMuted)}`;
+			extBody.push(fillRow(leftToggle, actionBadge, extInnerW));
+			hitRegions.push({
+				x: 1,
+				y: startY + rowOffsetY,
+				width: extInnerW,
+				height: 1,
+				action: { type: "toggle_all_skills" },
+			});
+			rowOffsetY++;
+		}
 	}
 
 	// MCP scope (Global/Project mcp.json) compact clickable toolbar
@@ -702,7 +728,7 @@ export function renderExtensionInspector(options: {
 				`  ${paint("path    ", PALETTE.inkMuted)}${paint(full.filePath || "(runtime)", PALETTE.inkMuted)}`,
 				"",
 				`  ${paint("Space", PALETTE.accent, PALETTE.bold)} ${paint(`cycle ● Visible (model catalog) → ${getGlyphs().modelOff} Model-off (/skill only) → ○ Disabled`, PALETTE.inkMuted)}`,
-				`  ${paint("Enter", PALETTE.accent, PALETTE.bold)} ${paint("read skill (j/k scroll · Esc back) · ", PALETTE.inkMuted)}${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("scope · ", PALETTE.inkMuted)}${paint("s", PALETTE.accent, PALETTE.bold)} ${paint("sort · ", PALETTE.inkMuted)}${paint("u", PALETTE.accent, PALETTE.bold)} ${paint("unset", PALETTE.inkMuted)}`,
+				`  ${paint("Enter", PALETTE.accent, PALETTE.bold)} ${paint("read skill (j/k scroll · Esc back) · ", PALETTE.inkMuted)}${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("scope · ", PALETTE.inkMuted)}${paint("s", PALETTE.accent, PALETTE.bold)} ${paint("sort · ", PALETTE.inkMuted)}${paint("A", PALETTE.accent, PALETTE.bold)} ${paint("all off/on · ", PALETTE.inkMuted)}${paint("u", PALETTE.accent, PALETTE.bold)} ${paint("unset", PALETTE.inkMuted)}`,
 			);
 
 			const bodyText = readSkillMarkdownBody(full.filePath, skillContentCache);

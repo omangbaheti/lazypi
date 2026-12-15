@@ -411,7 +411,7 @@ export function buildContextTreemapSnapshot(
 			const raw = allEntries[i]!;
 			if (raw.type === "message" && raw.message && typeof raw.message === "object") {
 				const role = (raw.message as Record<string, unknown>).role;
-				if (role === "user") {
+				if (role === "user" || role === "bashExecution") {
 					turnIdx++;
 					if (turnIdx > ckpt.index) break;
 				} else if (role === "assistant" && turnIdx === 0) {
@@ -478,7 +478,23 @@ export function buildContextTreemapSnapshot(
 			const role = msg.role;
 			const content = msg.content;
 
-			if (role === "user") {
+			if (role === "bashExecution") {
+				turnNum++;
+				if (msg.excludeFromContext !== true) {
+					const cmd = typeof msg.command === "string" ? msg.command : "";
+					const out = typeof msg.output === "string" ? msg.output : "";
+					const tok = estimateTextTokens(`Ran \`${cmd}\`\n${out}`);
+					if (tok > 0) {
+						userItems.push({
+							id: `bash:${i}`,
+							label: `!${cmd.slice(0, 32)}`,
+							tokens: tok,
+							color: "\x1b[96m",
+							detail: `!${cmd}`,
+						});
+					}
+				}
+			} else if (role === "user") {
 				turnNum++;
 				let txtTok = 0;
 				let preview = "";

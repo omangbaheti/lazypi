@@ -28,8 +28,10 @@ import {
 	PIN_ENTRY_TYPE,
 	UI_ENTRY_TYPE,
 	extractPlainMessageText,
+	formatDurationCompact,
 	resolveCheckpointForkEntryId,
 } from "./checkpoints.ts";
+import { getGlyphs } from "./terminal.ts";
 import { buildContextTreemapSnapshot } from "./context-treemap.ts";
 import { ExtensionsManager } from "./extensions-manager.ts";
 import { FuzzyCommandEngine, THINKING_LEVELS } from "./fuzzy-commands.ts";
@@ -107,6 +109,64 @@ function inferSubmenuTitle(component: Component, fallbackTitle: string): string 
 	return fallbackTitle || "Submenu";
 }
 
+interface PiBashExecutionComponentLike {
+	command: string;
+	outputLines: string[];
+	status: string;
+	exitCode?: number | null;
+	truncationResult?: { truncated?: boolean };
+	fullOutputPath?: string;
+	fullOutputError?: string;
+}
+
+function isBashExecutionComponent(value: unknown): value is PiBashExecutionComponentLike {
+	if (!value || typeof value !== "object") return false;
+	const obj = value as Record<string, unknown>;
+	return (
+		typeof obj.command === "string" &&
+		Array.isArray(obj.outputLines) &&
+		typeof obj.status === "string" &&
+		typeof obj.appendOutput === "function" &&
+		typeof obj.setComplete === "function"
+	);
+}
+
+function collectBashExecutionComponents(
+	root: unknown,
+	out: PiBashExecutionComponentLike[] = [],
+	visited = new Set<unknown>(),
+): PiBashExecutionComponentLike[] {
+	if (!root || typeof root !== "object" || visited.has(root)) return out;
+	visited.add(root);
+	if (isBashExecutionComponent(root)) {
+		out.push(root);
+	}
+	const obj = root as Record<string, unknown>;
+	if (Array.isArray(obj.children)) {
+		for (const child of obj.children) {
+			collectBashExecutionComponents(child, out, visited);
+		}
+	}
+	if (Array.isArray(obj.items)) {
+		for (const item of obj.items) {
+			if (item && typeof item === "object" && "component" in item) {
+				collectBashExecutionComponents((item as { component: unknown }).component, out, visited);
+			}
+		}
+	}
+	if (obj.child && typeof obj.child === "object") {
+		collectBashExecutionComponents(obj.child, out, visited);
+	}
+	return out;
+}
+
+function summarizeBashCommandForToast(command: string, excludeFromContext: boolean): string {
+	const prefix = excludeFromContext ? "!!" : "!";
+	const compact = command.replace(/\s+/g, " ").trim();
+	const short = compact.length > 44 ? `${compact.slice(0, 41)}…` : compact;
+	return `${prefix}${short}`;
+}
+
 function formatCwdLabel(cwd: string): string {
 	const home = process.env.HOME;
 	if (home && cwd.startsWith(home)) {
@@ -141,6 +201,18 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let zenMode = config.zenMode;
 	let lazyPiEnabled = config.autoOpen;
 	let isStreaming = false;
+	interface ActiveUserBashState {
+		command: string;
+		excludeFromContext: boolean;
+		startedAt: number;
+		branchLenBefore: number;
+		existingComponents: Set<PiBashExecutionComponentLike>;
+		component?: PiBashExecutionComponentLike;
+		lastOutput: string;
+		pollTimer?: ReturnType<typeof setInterval>;
+		fromPromptSubmit: boolean;
+	}
+	let activeUserBash: ActiveUserBashState | undefined;
 	let pendingForkRequest:
 		| { checkpointId: string; entryId: string; name: string }
 		| undefined;
@@ -319,6 +391,192 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let gitRefreshSeq = 0;
 	let streamRenderTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastStreamRenderAt = 0;
+
+	const getBranchEntries = (ctx?: ExtensionContext): Array<Record<string, unknown>> => {
+		try {
+			return ((ctx ?? lastCtx)?.sessionManager?.getBranch?.() ?? []) as unknown as Array<
+				Record<string, unknown>
+			>;
+		} catch {
+			return [];
+		}
+	};
+
+	const findNewBashExecutionEntry = (
+		ctx: ExtensionContext | undefined,
+		branchLenBefore: number,
+		command: string,
+	): { entryId?: string; message: Record<string, unknown> } | undefined => {
+		const branch = getBranchEntries(ctx);
+		const start = Math.max(0, Math.min(branchLenBefore, branch.length));
+		let fallback: { entryId?: string; message: Record<string, unknown> } | undefined;
+		for (let i = branch.length - 1; i >= start; i--) {
+			const raw = branch[i];
+			if (!raw || raw.type !== "message" || !raw.message || typeof raw.message !== "object") {
+				continue;
+			}
+			const msg = raw.message as Record<string, unknown>;
+			if (msg.role !== "bashExecution") continue;
+			const hit = {
+				entryId: typeof raw.id === "string" ? raw.id : undefined,
+				message: msg,
+			};
+			if (msg.command === command) return hit;
+			if (!fallback) fallback = hit;
+		}
+		return fallback;
+	};
+
+	const isActiveUserBash = (run: ActiveUserBashState): boolean => activeUserBash === run;
+
+	const clearActiveUserBashTimer = () => {
+		if (activeUserBash?.pollTimer) {
+			clearInterval(activeUserBash.pollTimer);
+			activeUserBash.pollTimer = undefined;
+		}
+	};
+
+	const syncActiveUserBashComponent = (run: ActiveUserBashState): boolean => {
+		if (!run.component && overlayTui) {
+			const comps = collectBashExecutionComponents(overlayTui);
+			for (let i = comps.length - 1; i >= 0; i--) {
+				const c = comps[i]!;
+				if (run.existingComponents.has(c)) continue;
+				if (c.command === run.command) {
+					run.component = c;
+					break;
+				}
+			}
+		}
+		if (!run.component) return false;
+		const nextOut = run.component.outputLines.join("\n");
+		if (nextOut !== run.lastOutput) {
+			run.lastOutput = nextOut;
+			checkpoints.onUserBashUpdate(nextOut);
+			scheduleStreamRender();
+		}
+		return run.component.status !== "running";
+	};
+
+	const finishUserBash = (
+		ctx?: ExtensionContext,
+		override?: { errorMessage?: string; cancelled?: boolean },
+	) => {
+		const run = activeUserBash;
+		if (!run) return;
+		clearActiveUserBashTimer();
+		syncActiveUserBashComponent(run);
+		activeUserBash = undefined;
+
+		const targetCtx = ctx ?? lastCtx;
+		const entryHit = findNewBashExecutionEntry(targetCtx, run.branchLenBefore, run.command);
+		const msg = entryHit?.message;
+		const comp = run.component;
+
+		const output =
+			typeof msg?.output === "string"
+				? msg.output
+				: comp
+					? comp.outputLines.join("\n")
+					: run.lastOutput || undefined;
+		const exitCode =
+			typeof msg?.exitCode === "number"
+				? msg.exitCode
+				: typeof comp?.exitCode === "number"
+					? comp.exitCode
+					: undefined;
+		const cancelled =
+			override?.cancelled === true ||
+			msg?.cancelled === true ||
+			comp?.status === "cancelled";
+		const truncated =
+			msg?.truncated === true || comp?.truncationResult?.truncated === true;
+		const fullOutputPath =
+			typeof msg?.fullOutputPath === "string"
+				? msg.fullOutputPath
+				: comp?.fullOutputPath;
+		const fullOutputError =
+			typeof msg?.fullOutputError === "string"
+				? msg.fullOutputError
+				: comp?.fullOutputError;
+		const errorMessage =
+			override?.errorMessage ??
+			(comp?.status === "error" && exitCode === undefined ? "Bash command failed" : undefined);
+
+		const ckpt = checkpoints.onUserBashEnd({
+			output,
+			exitCode,
+			cancelled,
+			truncated,
+			fullOutputPath,
+			fullOutputError,
+			errorMessage,
+			entryId: entryHit?.entryId,
+		});
+
+		flushStreamRender();
+		updateZenStatusBar(targetCtx);
+
+		const g = getGlyphs();
+		const label = summarizeBashCommandForToast(run.command, run.excludeFromContext);
+		const dur = formatDurationCompact(ckpt?.userBash?.durationMs ?? Date.now() - run.startedAt);
+		if (cancelled) {
+			view?.showToast(`${g.cross} Cancelled ${label}`);
+		} else if (ckpt?.userBash?.status === "error") {
+			const codeSuffix = exitCode !== undefined ? ` (exit ${exitCode})` : " (failed)";
+			view?.showToast(`${g.cross} ${label}${codeSuffix}`);
+		} else {
+			view?.showToast(`${g.check} ${label}${dur ? ` (${dur})` : ""}`);
+		}
+
+		if (targetCtx) {
+			void refreshAll(targetCtx);
+		}
+	};
+
+	const beginUserBash = (
+		command: string,
+		excludeFromContext: boolean,
+		ctx: ExtensionContext | undefined,
+		fromPromptSubmit: boolean,
+	): ActiveUserBashState => {
+		clearActiveUserBashTimer();
+		const existingComponents = new Set<PiBashExecutionComponentLike>(
+			overlayTui ? collectBashExecutionComponents(overlayTui) : [],
+		);
+		const branchLenBefore = getBranchEntries(ctx).length;
+		checkpoints.onUserBashStart(command, excludeFromContext);
+		view?.onNewTurnStarted();
+
+		const run: ActiveUserBashState = {
+			command,
+			excludeFromContext,
+			startedAt: Date.now(),
+			branchLenBefore,
+			existingComponents,
+			lastOutput: "",
+			fromPromptSubmit,
+		};
+		activeUserBash = run;
+
+		run.pollTimer = setInterval(() => {
+			if (activeUserBash !== run) return;
+			const compDone = syncActiveUserBashComponent(run);
+			if (!run.fromPromptSubmit) {
+				const entryHit = findNewBashExecutionEntry(ctx, run.branchLenBefore, run.command);
+				if (compDone || entryHit) {
+					finishUserBash(ctx);
+				}
+			}
+		}, 60);
+		run.pollTimer.unref?.();
+
+		const label = summarizeBashCommandForToast(command, excludeFromContext);
+		view?.showToast(`Running ${label}…`, 2500);
+		flushStreamRender();
+		updateZenStatusBar(ctx);
+		return run;
+	};
 
 	const flushStreamRender = () => {
 		if (streamRenderTimer) {
@@ -607,10 +865,45 @@ export default function lazypi(pi: ExtensionAPI): void {
 			}
 		}
 
-		// 4. Built-in / extension slash commands via Pi's real editor.onSubmit
-		//    Submenus (/settings, /model, /tree, /resume, /supi-settings, etc.) mount into
-		//    Pi's editorContainer and render directly inside LazyPi's framed modal!
-		if (text.startsWith("/") || text.startsWith("!")) {
+		// 4a. Direct shell commands (!cmd / !!cmd) via Pi's real editor.onSubmit,
+		//     with live status, streaming output, completion indicator, and checkpoint tracking.
+		if (text.startsWith("!")) {
+			const excludeFromContext = text.startsWith("!!");
+			const command = (excludeFromContext ? text.slice(2) : text.slice(1)).trim();
+			if (command) {
+				if (activeUserBash) {
+					view?.showToast("A bash command is already running (Ctrl+C to cancel)");
+					return;
+				}
+				resolveEditorContainer();
+				if (!capturedEditor?.onSubmit) {
+					view?.showToast("Shell command unavailable (Pi editor not attached)");
+					return;
+				}
+				const run = beginUserBash(command, excludeFromContext, ctx, true);
+				let submitError: string | undefined;
+				try {
+					await Promise.resolve(capturedEditor.onSubmit(text));
+				} catch (err) {
+					submitError = err instanceof Error ? err.message : String(err);
+				} finally {
+					if (isActiveUserBash(run)) {
+						syncActiveUserBashComponent(run);
+						if (!submitError && run.component?.status === "running") {
+							run.fromPromptSubmit = false;
+						} else {
+							finishUserBash(ctx, submitError ? { errorMessage: submitError } : undefined);
+						}
+					}
+				}
+				return;
+			}
+		}
+
+		// 4b. Built-in / extension slash commands via Pi's real editor.onSubmit
+		//     Submenus (/settings, /model, /tree, /resume, /supi-settings, etc.) mount into
+		//     Pi's editorContainer and render directly inside LazyPi's framed modal!
+		if (text.startsWith("/")) {
 			lastSubmenuCommand = text.split(/\s+/)[0] ?? text;
 			resolveEditorContainer();
 			if (capturedEditor?.onSubmit) {
@@ -761,7 +1054,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 								if (capturedEditor?.onSubmit) capturedEditor.onSubmit("/reload");
 							},
 							onAbortStreaming: () => {
-								lastCtx?.abort();
+								if (isStreaming) {
+									lastCtx?.abort();
+								} else if (activeUserBash) {
+									(capturedEditor as unknown as { onEscape?: () => void } | undefined)?.onEscape?.();
+								}
 							},
 							onRequestExit: () => {
 								lastCtx?.shutdown();
@@ -830,7 +1127,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 									thinkingLevel: pi.getThinkingLevel(),
 									contextLabel: `ctx ${pct}`,
 									costLabel: `$${totalCost.toFixed(2)}`,
-									streaming: isStreaming,
+									streaming: isStreaming || Boolean(activeUserBash),
+									agentStreaming: isStreaming,
+									bashRunning: Boolean(activeUserBash),
 									awaitingUserAnswer: askUser.isBlocked(),
 									askUserHeaders: askUser.getActiveHeaders(),
 									askUserCount: askUser.getActivePrompts().length,
@@ -1053,6 +1352,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 	};
 
 	const restoreSessionState = (ctx: ExtensionContext): SessionUiStateEntry | undefined => {
+		clearActiveUserBashTimer();
+		activeUserBash = undefined;
 		const entries = ctx.sessionManager.getBranch() as unknown as Array<Record<string, unknown>>;
 		checkpoints.loadFromSessionEntries(entries);
 
@@ -1406,6 +1707,16 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 	});
 
+	// Observe direct `!` / `!!` shell commands without intercepting execution so
+	// other extensions (e.g. SSH/remote bash) continue to handle user_bash unimpeded.
+	pi.on("user_bash", (event, ctx) => {
+		lastCtx = ctx;
+		if (!activeUserBash || activeUserBash.command !== event.command) {
+			beginUserBash(event.command, event.excludeFromContext, ctx, false);
+		}
+		return undefined;
+	});
+
 	pi.on("model_select", async (_event, ctx) => {
 		lastCtx = ctx;
 		overlayTui?.requestRender();
@@ -1431,6 +1742,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
+		clearActiveUserBashTimer();
+		activeUserBash = undefined;
 		disableMainScreenMouse();
 		unsubAskPrompt?.();
 		unsubAskBlocked?.();

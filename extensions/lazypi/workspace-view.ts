@@ -142,6 +142,8 @@ export interface WorkspaceCallbacks {
 		contextLabel: string;
 		costLabel: string;
 		streaming: boolean;
+		agentStreaming?: boolean;
+		bashRunning?: boolean;
 		awaitingUserAnswer?: boolean;
 		askUserHeaders?: string[];
 		askUserCount?: number;
@@ -390,6 +392,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		} else if (this.outputTab === "thinking" && ckpt?.thinkingText) {
 			this.copyTextWithToast(ckpt.thinkingText);
+			return;
+		} else if (ckpt?.userBash?.output) {
+			this.copyTextWithToast(ckpt.userBash.output);
 			return;
 		} else if (ckpt?.assistantText) {
 			this.copyTextWithToast(ckpt.assistantText);
@@ -965,6 +970,22 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.showToast(`Skills sort → ${next === "group" ? "By Group" : "Alphabetical (A-Z)"}`);
 	}
 
+	private toggleAllSkills(): void {
+		const counts = this.extensions.getCounts();
+		if (counts.totalSkills === 0) {
+			this.showToast("No skills to toggle");
+			return;
+		}
+		const anyActive = counts.enabledSkills + (counts.modelDisabledSkills ?? 0) > 0;
+		const nextEnabled = !anyActive;
+		this.extensions.setAllSkills(nextEnabled);
+		const scopeLabel = this.getSkillScope() === "project" ? "Project" : "Global";
+		this.showToast(
+			`${nextEnabled ? "Enabled" : "Disabled"} all ${counts.totalSkills} skills (${scopeLabel})`,
+		);
+		this.tui.requestRender();
+	}
+
 	private getFilteredExtensions(): FilteredExtensionItem[] {
 		return getFilteredExtensions(
 			this.extensions,
@@ -1029,9 +1050,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					return;
 				}
 			}
-			if (this.callbacks.getSessionMeta().streaming) {
+			const meta = this.callbacks.getSessionMeta();
+			if (meta.streaming) {
 				this.callbacks.onAbortStreaming();
-				this.showToast("Aborted active generation");
+				this.showToast(
+					meta.bashRunning && !meta.agentStreaming
+						? "Cancelled bash command"
+						: "Aborted active generation",
+				);
 				return;
 			}
 			if (this.activeFocus === "prompt" && this.prompt.getText().length > 0) {
@@ -1511,6 +1537,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.toggleSkillSort();
 				return;
 			}
+			if (ch === "A") {
+				this.toggleAllSkills();
+				return;
+			}
+			if (ch === "a") {
+				this.extensions.setAllSkills(true);
+				this.showToast("Enabled all skills");
+				return;
+			}
+			if (ch === "n") {
+				this.extensions.setAllSkills(false);
+				this.showToast("Disabled all skills");
+				return;
+			}
 			if (ch === "u") {
 				const itemsNow = this.getFilteredExtensions();
 				const target = itemsNow[this.extCursor];
@@ -1640,6 +1680,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			if (ch === "s") {
 				this.toggleSkillSort();
+				return;
+			}
+			if (ch === "A") {
+				this.toggleAllSkills();
 				return;
 			}
 			if (ch === "u") {
@@ -2349,6 +2393,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.focusPane("extensions");
 				this.toggleSkillSort();
 				return;
+			case "toggle_all_skills":
+				this.focusPane("extensions");
+				this.toggleAllSkills();
+				return;
 			case "toggle_mcp_scope":
 				this.focusPane("extensions");
 				this.toggleMcpScope();
@@ -2473,7 +2521,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const selectedCkpt = this.syncSelectedCheckpoint();
 		const counts = this.extensions.getCounts();
 		const latestCkpt = this.checkpoints.getLatest();
-		const livePhase = latestCkpt?.streaming ? latestCkpt.livePhase : undefined;
+		const livePhase = latestCkpt?.streaming
+			? latestCkpt.livePhase
+			: meta.bashRunning
+				? "bash"
+				: undefined;
 		this.syncStreamAnimation(Boolean(meta.streaming && !meta.awaitingUserAnswer));
 
 		const narrow = safeWidth < 76;
@@ -2629,9 +2681,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const leftMeta =
 				dockedAboveOverlay && meta.awaitingUserAnswer
 					? `${paint("? Ask User Question", PALETTE.accent, PALETTE.bold)}${askHeaders ? paint(askHeaders, PALETTE.ink) : ""}${toast}`
-					: safeWidth < 96
-						? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${pendingTag}`, PALETTE.inkMuted)}${liveDot}${toast}`
-						: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${pendingTag}`, PALETTE.inkMuted)}${liveDot}${toast}`;
+					: toast
+						? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)}${liveDot}${toast}`
+						: safeWidth < 96
+							? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
+							: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
 			const zenBtn = paint(this.zenMode ? "[z Sidebar]" : "[z Zen]", PALETTE.accent);
 			const piTuiBtn =
 				safeWidth >= 104 && this.callbacks.onDisableLazyPi
@@ -3092,26 +3146,38 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const ckpt = filtered[this.ckptScroll + i];
 				if (!ckpt) break;
 				const isSel = ckpt.id === selectedCkpt?.id;
-				const mark = ckpt.streaming ? g.diamond : ckpt.pinned ? g.star : " ";
+				const bashMark = ckpt.userBash
+					? ckpt.userBash.status === "ok"
+						? g.check
+						: ckpt.userBash.status === "error" || ckpt.userBash.status === "cancelled"
+							? g.cross
+							: g.diamond
+					: undefined;
+				const mark = ckpt.streaming ? g.diamond : ckpt.pinned ? g.star : (bashMark ?? " ");
+
+				const colorMark = (): string => {
+					if (ckpt.streaming) {
+						return paint(g.diamond, ckpt.userBash ? PALETTE.info : PALETTE.success);
+					}
+					if (ckpt.pinned) return paint(g.star, PALETTE.accent);
+					if (ckpt.userBash) {
+						if (ckpt.userBash.status === "ok") return paint(g.check, PALETTE.success);
+						if (ckpt.userBash.status === "error") return paint(g.cross, PALETTE.danger);
+						return paint(g.cross, PALETTE.inkMuted);
+					}
+					return " ";
+				};
 
 				if (isSel && isFocused) {
 					const rawLine = ` ${mark}${ckpt.id}  ${ckpt.title}`;
 					const fitted = padRight(truncateToWidth(rawLine, ckptInnerW, "…"), ckptInnerW);
 					ckptBody.push(`${PALETTE.inverse}${PALETTE.bold}${fitted}${PALETTE.reset}`);
 				} else if (isSel) {
-					const markColored = ckpt.streaming
-						? paint(g.diamond, PALETTE.success)
-						: ckpt.pinned
-							? paint(g.star, PALETTE.accent)
-							: " ";
+					const markColored = colorMark();
 					const row = `${paint("▌", PALETTE.accent)}${markColored}${paint(ckpt.id, PALETTE.accent, PALETTE.bold)}  ${paint(ckpt.title, PALETTE.ink, PALETTE.bold)}`;
 					ckptBody.push(padRight(truncateToWidth(row, ckptInnerW, "…"), ckptInnerW));
 				} else {
-					const markColored = ckpt.streaming
-						? paint(g.diamond, PALETTE.success)
-						: ckpt.pinned
-							? paint(g.star, PALETTE.accent)
-							: " ";
+					const markColored = colorMark();
 					const hashColor = ckpt.streaming ? PALETTE.success : PALETTE.info;
 					const row = ` ${markColored}${paint(ckpt.id, hashColor)}  ${paint(ckpt.title, PALETTE.ink)}`;
 					ckptBody.push(padRight(truncateToWidth(row, ckptInnerW, "…"), ckptInnerW));
@@ -3701,6 +3767,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 									k("Enter", "read skill"),
 									k("t", "scope"),
 									k("s", "sort"),
+									k("A", "all off/on"),
 									k("u", "unset"),
 									k("/", "filter"),
 									k("[/]", "tab"),

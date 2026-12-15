@@ -34,13 +34,19 @@ export function formatStreamingBadge(
 		STREAM_WAVE_POSITIONS.length;
 	const activeCells = STREAM_WAVE_POSITIONS[safeIdx]!;
 	const color =
-		phase === "thinking" ? PALETTE.accent : phase === "tool" ? PALETTE.info : PALETTE.success;
+		phase === "thinking"
+			? PALETTE.accent
+			: phase === "tool" || phase === "bash"
+				? PALETTE.info
+				: PALETTE.success;
 	const label =
 		phase === "thinking"
 			? "thinking"
-			: phase === "tool"
-				? "running tool"
-				: "streaming";
+			: phase === "bash"
+				? "running bash"
+				: phase === "tool"
+					? "running tool"
+					: "streaming";
 
 	const g = getGlyphs();
 	let wave = "";
@@ -760,10 +766,20 @@ export class PromptInput {
 			bodyLines.push(fillRow(` ${prefix}${lineDisplay}`, "", innerW));
 		}
 
+		const trimmedDraft = this.text.trimStart();
+		const isBashDraft = trimmedDraft.startsWith("!");
+		const isExcludedBashDraft = trimmedDraft.startsWith("!!");
+		const bashDraftBadge = isBashDraft
+			? paint(
+					isExcludedBashDraft ? "! bash (no context)" : "! bash",
+					isExcludedBashDraft ? PALETTE.inkMuted : PALETTE.info,
+					PALETTE.bold,
+				)
+			: undefined;
 		const streamingLeft =
 			options.streaming && !options.awaitingUserAnswer
 				? formatStreamingBadge(options.streamingPhase, options.spinnerFrame ?? 0, width < 68)
-				: undefined;
+				: bashDraftBadge;
 
 		const bottomRight =
 			visualLines.length > visibleCount

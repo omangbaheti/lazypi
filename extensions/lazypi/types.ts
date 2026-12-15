@@ -46,6 +46,19 @@ export type RawTimelineEntry =
 	| { kind: "assistant"; text: string }
 	| { kind: "error"; text: string; aborted?: boolean };
 
+export interface UserBashRecord {
+	command: string;
+	excludeFromContext: boolean;
+	status: "running" | "ok" | "error" | "cancelled";
+	output: string;
+	exitCode?: number;
+	cancelled?: boolean;
+	truncated?: boolean;
+	fullOutputPath?: string;
+	fullOutputError?: string;
+	durationMs?: number;
+}
+
 export interface Checkpoint {
 	id: string; // e.g. "c01", "c02"
 	index: number;
@@ -56,13 +69,15 @@ export interface Checkpoint {
 	tailEntryId?: string;
 	pinned: boolean;
 	streaming: boolean;
-	livePhase?: "thinking" | "text" | "tool" | "waiting_user";
+	livePhase?: "thinking" | "text" | "tool" | "waiting_user" | "bash";
 	createdAt: number;
 	userPrompt: string;
 	assistantText: string;
 	thinkingText: string;
 	tools: ToolCallRecord[];
 	diffs: FileDiffRecord[];
+	/** Populated when this checkpoint represents a direct `!` / `!!` shell command. */
+	userBash?: UserBashRecord;
 	/** Chronological event stream for the Raw tab (thinking / assistant / tool / error in actual order). */
 	timeline?: RawTimelineEntry[];
 	tokensUsed?: number;
@@ -226,6 +241,7 @@ export interface HitRegion {
 		| { type: "select_ext_row"; index: number; toggle: boolean }
 		| { type: "toggle_skill_scope" }
 		| { type: "toggle_skill_sort" }
+		| { type: "toggle_all_skills" }
 		| { type: "toggle_mcp_scope" }
 		| { type: "select_mcp_tool"; serverName: string; toolIndex: number; toggle: boolean }
 		| { type: "focus_ext_inspector" }

@@ -15,6 +15,7 @@ import type {
 	SessionCheckpointEntry,
 	SessionPinEntry,
 	ToolCallRecord,
+	UserBashRecord,
 } from "./types.ts";
 
 export const CHECKPOINT_ENTRY_TYPE = "lazypi:checkpoint";
@@ -151,7 +152,7 @@ export function resolveCheckpointForkEntryId(
 		if (!entryId) continue;
 		if (raw.type === "message" && raw.message && typeof raw.message === "object") {
 			const role = (raw.message as Record<string, unknown>).role;
-			if (role === "user") {
+			if (role === "user" || role === "bashExecution") {
 				turnIdx++;
 				if (turnIdx > checkpointIndex) break;
 				if (turnIdx === checkpointIndex) targetEntryId = entryId;
@@ -549,10 +550,35 @@ function mergeDiff(diffs: FileDiffRecord[], incoming: FileDiffRecord): void {
  * - Updates live during streaming turns and tool calls (even while sidebar/zen is collapsed!).
  * - Supports explicit model-emitted `checkpoint` tool calls without duplicate spam.
  */
+export function formatDurationCompact(ms: number | undefined): string {
+	if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "";
+	if (ms < 1000) return `${Math.round(ms)}ms`;
+	const sec = ms / 1000;
+	if (sec < 60) return `${sec.toFixed(1)}s`;
+	const mins = Math.floor(sec / 60);
+	const rem = Math.round(sec % 60);
+	return `${mins}m ${rem}s`;
+}
+
+export function formatUserBashSummary(
+	bash: Pick<UserBashRecord, "status" | "exitCode" | "cancelled" | "durationMs">,
+): string {
+	if (bash.status === "running") return "running…";
+	const dur = formatDurationCompact(bash.durationMs);
+	const suffix = dur ? ` · ${dur}` : "";
+	if (bash.status === "cancelled" || bash.cancelled) return `cancelled${suffix}`;
+	if (bash.status === "error") {
+		return bash.exitCode !== undefined ? `exit ${bash.exitCode}${suffix}` : `failed${suffix}`;
+	}
+	return `exit ${bash.exitCode ?? 0}${suffix}`;
+}
+
 export class CheckpointStore {
 	private checkpoints: Checkpoint[] = [];
 	private checkpointsById = new Map<string, Checkpoint>();
 	private activeTurn: Checkpoint | null = null;
+	private activeUserBash: { ckpt: Checkpoint; toolId: string; startedAt: number } | null = null;
+	private userBashSeq = 0;
 	private committedAssistantText = "";
 	private committedThinkingText = "";
 	private streamingAssistantText = "";
@@ -689,6 +715,7 @@ export class CheckpointStore {
 		this.checkpoints = [];
 		this.checkpointsById.clear();
 		this.activeTurn = null;
+		this.activeUserBash = null;
 		this.committedAssistantText = "";
 		this.committedThinkingText = "";
 		this.streamingAssistantText = "";
@@ -748,7 +775,52 @@ export class CheckpointStore {
 				if (role === "user") {
 					// Start a new turn checkpoint for each user prompt
 					current = null;
-					ensureCurrent(ts, parsed.text, entryId);
+					current = ensureCurrent(ts, parsed.text, entryId);
+				} else if (role === "bashExecution") {
+					const command = typeof msg.command === "string" ? msg.command : "";
+					const excludeFromContext = msg.excludeFromContext === true;
+					const output = typeof msg.output === "string" ? msg.output : "";
+					const exitCode = typeof msg.exitCode === "number" ? msg.exitCode : undefined;
+					const cancelled = msg.cancelled === true;
+					const truncated = msg.truncated === true;
+					const fullOutputPath =
+						typeof msg.fullOutputPath === "string" ? msg.fullOutputPath : undefined;
+					const fullOutputError =
+						typeof msg.fullOutputError === "string" ? msg.fullOutputError : undefined;
+					const status: UserBashRecord["status"] = cancelled
+						? "cancelled"
+						: exitCode !== undefined && exitCode !== 0
+							? "error"
+							: "ok";
+					const prefix = excludeFromContext ? "!!" : "!";
+					current = null;
+					const ckpt = ensureCurrent(ts, `${prefix}${command}`, entryId);
+					const bashRec: UserBashRecord = {
+						command,
+						excludeFromContext,
+						status,
+						output,
+						exitCode,
+						cancelled,
+						truncated,
+						fullOutputPath,
+						fullOutputError,
+					};
+					ckpt.userBash = bashRec;
+					const toolId = entryId ? `user-bash-${entryId}` : `user-bash-${ckpt.index}`;
+					ckpt.tools.push({
+						id: toolId,
+						name: excludeFromContext ? "!!bash" : "!bash",
+						target: command,
+						status,
+						summary: formatUserBashSummary(bashRec),
+						output,
+						startedAt: ts,
+						expanded: true,
+						args: { command, excludeFromContext },
+					});
+					this.appendTimelineTool(ckpt, toolId);
+					current = null;
 				} else if (role === "assistant") {
 					const ckpt = ensureCurrent(ts, "", entryId);
 					const tl = this.ensureTimeline(ckpt);
@@ -1306,10 +1378,134 @@ export class CheckpointStore {
 		return ckpt;
 	}
 
+	onUserBashStart(command: string, excludeFromContext = false): Checkpoint {
+		if (this.activeUserBash) {
+			this.onUserBashEnd({ cancelled: true });
+		}
+		const now = Date.now();
+		const index = this.checkpoints.length + 1;
+		const prefix = excludeFromContext ? "!!" : "!";
+		const promptText = `${prefix}${command}`;
+		const toolId = `user-bash-live-${++this.userBashSeq}`;
+		const bashRec: UserBashRecord = {
+			command,
+			excludeFromContext,
+			status: "running",
+			output: "",
+		};
+		const ckpt: Checkpoint = {
+			id: formatCheckpointId(index),
+			index,
+			title: summarizePromptTitle(promptText),
+			explicitTitle: false,
+			pinned: false,
+			streaming: true,
+			livePhase: "bash",
+			createdAt: now,
+			userPrompt: promptText,
+			assistantText: "",
+			thinkingText: "",
+			tools: [
+				{
+					id: toolId,
+					name: excludeFromContext ? "!!bash" : "!bash",
+					target: command,
+					status: "running",
+					summary: "running…",
+					output: "",
+					startedAt: now,
+					expanded: true,
+					args: { command, excludeFromContext },
+				},
+			],
+			diffs: [],
+			userBash: bashRec,
+			timeline: [{ kind: "tool", toolId }],
+		};
+		this.pushCheckpoint(ckpt);
+		this.activeUserBash = { ckpt, toolId, startedAt: now };
+		return ckpt;
+	}
+
+	onUserBashUpdate(output: string): Checkpoint | undefined {
+		const active = this.activeUserBash;
+		if (!active) return undefined;
+		const { ckpt, toolId } = active;
+		if (ckpt.userBash) {
+			ckpt.userBash.output = output;
+		}
+		const rec = ckpt.tools.find((t) => t.id === toolId);
+		if (rec) {
+			rec.output = output;
+			const lastLine = lastNonEmptyLine(output);
+			if (lastLine) {
+				const short = lastLine.length > 36 ? `${lastLine.slice(0, 33)}…` : lastLine;
+				rec.summary = `… ${short}`;
+			}
+		}
+		return ckpt;
+	}
+
+	onUserBashEnd(result: {
+		output?: string;
+		exitCode?: number;
+		cancelled?: boolean;
+		truncated?: boolean;
+		fullOutputPath?: string;
+		fullOutputError?: string;
+		errorMessage?: string;
+		entryId?: string;
+	}): Checkpoint | undefined {
+		const active = this.activeUserBash;
+		if (!active) return undefined;
+		this.activeUserBash = null;
+		const { ckpt, toolId, startedAt } = active;
+		const durationMs = Math.max(0, Date.now() - startedAt);
+		const cancelled = result.cancelled === true;
+		const exitCode = result.exitCode;
+		const failed = Boolean(result.errorMessage) || (exitCode !== undefined && exitCode !== 0);
+		const status: UserBashRecord["status"] = cancelled ? "cancelled" : failed ? "error" : "ok";
+		const finalOutput =
+			result.output !== undefined
+				? result.output
+				: result.errorMessage && !ckpt.userBash?.output
+					? result.errorMessage
+					: (ckpt.userBash?.output ?? "");
+
+		ckpt.streaming = false;
+		ckpt.livePhase = undefined;
+		if (result.entryId) {
+			if (!ckpt.firstEntryId) ckpt.firstEntryId = result.entryId;
+			ckpt.tailEntryId = result.entryId;
+		}
+		if (ckpt.userBash) {
+			ckpt.userBash.status = status;
+			ckpt.userBash.output = finalOutput;
+			ckpt.userBash.exitCode = exitCode;
+			ckpt.userBash.cancelled = cancelled;
+			ckpt.userBash.truncated = result.truncated === true;
+			ckpt.userBash.fullOutputPath = result.fullOutputPath;
+			ckpt.userBash.fullOutputError = result.fullOutputError;
+			ckpt.userBash.durationMs = durationMs;
+		}
+		const rec = ckpt.tools.find((t) => t.id === toolId);
+		if (rec && ckpt.userBash) {
+			rec.status = status;
+			rec.durationMs = durationMs;
+			rec.output = finalOutput;
+			rec.summary = formatUserBashSummary(ckpt.userBash);
+		}
+		return ckpt;
+	}
+
+	getActiveUserBash(): Checkpoint | undefined {
+		return this.activeUserBash?.ckpt;
+	}
+
 	private ensureActiveTurn(): Checkpoint {
 		if (this.activeTurn) return this.activeTurn;
 		const latest = this.checkpoints.at(-1);
-		if (latest && latest.streaming) {
+		if (latest && latest.streaming && !latest.userBash) {
 			this.activeTurn = latest;
 			return latest;
 		}

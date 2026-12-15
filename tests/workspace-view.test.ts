@@ -1741,3 +1741,69 @@ test("Context treemap tab sits between Thinking and Raw in [4] and Zen, supports
 		view.dispose();
 	}
 });
+
+test("[3] Skills pane provides clickable All skills toggle row and Shift+A shortcut to turn all skills off and back on", () => {
+	const { view, skills } = makeHarness(140, 36);
+	try {
+		view.focusPane("extensions");
+		const initialLines = view.render(140);
+		const toggleRowY = initialLines.findIndex((l) => {
+			const leftCol = stripAnsi(l).slice(0, 48);
+			return leftCol.includes("All skills") && leftCol.includes("[Off]");
+		});
+		assert.ok(toggleRowY > 0, "should render clickable All skills [Off] (A) toggle row");
+		assert.equal(skills.some((s) => s.enabled), true);
+
+		// Clicking the toggle row disables all skills at once
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: 6,
+			y: toggleRowY,
+			screenX: 6,
+			screenY: toggleRowY,
+			width: 140,
+			height: 36,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(skills.every((s) => !s.enabled), true);
+
+		const offLines = view.render(140);
+		const offRowPlain = stripAnsi(offLines[toggleRowY]!).slice(0, 48);
+		assert.ok(
+			offRowPlain.includes("0/2") && offRowPlain.includes("[On]"),
+			`expected All skills (0/2) [On] row after disabling all, got: ${offRowPlain}`,
+		);
+
+		// Clicking again re-enables all skills
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: 6,
+			y: toggleRowY,
+			screenX: 6,
+			screenY: toggleRowY,
+			width: 140,
+			height: 36,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(skills.every((s) => s.enabled), true);
+
+		// Shift+A in [3] Skills toggles all skills off and back on
+		view.handleInput("A");
+		assert.equal(skills.every((s) => !s.enabled), true);
+		view.handleInput("A");
+		assert.equal(skills.every((s) => s.enabled), true);
+
+		// Shift+A while inspecting a skill in [4] Skill also toggles all skills off
+		view.handleInput("\r");
+		view.handleInput("A");
+		assert.equal(skills.every((s) => !s.enabled), true);
+	} finally {
+		view.dispose();
+	}
+});

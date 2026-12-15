@@ -1,10 +1,18 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, formatRelativeAge, padRight, paint, wrapPlain } from "./ansi.ts";
 import { isAskUserQuestionTool } from "./ask-user-question.ts";
+import { formatDurationCompact, formatUserBashSummary } from "./checkpoints.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
 import { highlightRawToolArgs, highlightRawToolOutput } from "./raw-highlight.ts";
 import { getGlyphs } from "./terminal.ts";
-import type { Checkpoint, DiffHunkLine, FileDiffRecord, RawTimelineEntry, ToolCallRecord } from "./types.ts";
+import type {
+	Checkpoint,
+	DiffHunkLine,
+	FileDiffRecord,
+	RawTimelineEntry,
+	ToolCallRecord,
+	UserBashRecord,
+} from "./types.ts";
 
 export interface TranscriptLine {
 	line: string;
@@ -131,6 +139,15 @@ interface CachedBody {
 	activeToolName: string | undefined;
 	activeToolTarget: string | undefined;
 	activeToolSummary: string | undefined;
+	userBashStatus: UserBashRecord["status"] | undefined;
+	userBashOutput: string | undefined;
+	userBashExitCode: number | undefined;
+	userBashCancelled: boolean | undefined;
+	userBashTruncated: boolean | undefined;
+	userBashFullOutputPath: string | undefined;
+	userBashFullOutputError: string | undefined;
+	userBashDurationMs: number | undefined;
+	userBashExcluded: boolean | undefined;
 	lines: TranscriptLine[];
 }
 
@@ -251,6 +268,7 @@ function matchesCachedBody(
 	glyphSig: string,
 	activeTool: ToolCallRecord | undefined,
 ): boolean {
+	const ub = ckpt.userBash;
 	return (
 		cached.width === width &&
 		cached.glyphSig === glyphSig &&
@@ -262,7 +280,16 @@ function matchesCachedBody(
 		cached.thinkingText === ckpt.thinkingText &&
 		cached.activeToolName === activeTool?.name &&
 		cached.activeToolTarget === activeTool?.target &&
-		cached.activeToolSummary === activeTool?.summary
+		cached.activeToolSummary === activeTool?.summary &&
+		cached.userBashStatus === ub?.status &&
+		cached.userBashOutput === ub?.output &&
+		cached.userBashExitCode === ub?.exitCode &&
+		cached.userBashCancelled === ub?.cancelled &&
+		cached.userBashTruncated === ub?.truncated &&
+		cached.userBashFullOutputPath === ub?.fullOutputPath &&
+		cached.userBashFullOutputError === ub?.fullOutputError &&
+		cached.userBashDurationMs === ub?.durationMs &&
+		cached.userBashExcluded === ub?.excludeFromContext
 	);
 }
 
@@ -366,7 +393,29 @@ export class TranscriptSectionCache {
 				paint(`${ckpt.diffs.length} ${ckpt.diffs.length === 1 ? "file" : "files"}`, PALETTE.inkMuted),
 			);
 		}
-		if (ckpt.tools.length > 0) {
+		if (ckpt.userBash) {
+			const ub = ckpt.userBash;
+			const badgeColor =
+				ub.status === "running"
+					? PALETTE.info
+					: ub.status === "error"
+						? PALETTE.danger
+						: ub.status === "cancelled"
+							? PALETTE.inkMuted
+							: PALETTE.success;
+			const icon =
+				ub.status === "running"
+					? g.diamond
+					: ub.status === "error"
+						? g.cross
+						: ub.status === "cancelled"
+							? g.cross
+							: g.check;
+			metaParts.push(paint(`${icon} ${formatUserBashSummary(ub)}`, badgeColor, PALETTE.bold));
+			if (ub.excludeFromContext) {
+				metaParts.push(paint("excluded", PALETTE.inkMuted));
+			}
+		} else if (ckpt.tools.length > 0) {
 			metaParts.push(
 				paint(`${ckpt.tools.length} ${ckpt.tools.length === 1 ? "tool" : "tools"}`, PALETTE.inkMuted),
 			);
@@ -400,7 +449,7 @@ export class TranscriptSectionCache {
 		markdown: TranscriptMarkdownRenderer,
 	): TranscriptLine[] {
 		const g = getGlyphs();
-		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}`;
+		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}${g.check}${g.cross}`;
 		const activeTool = getActiveRunningTool(ckpt);
 		const cached = this.bodyCache.get(ckpt.id);
 		if (cached && matchesCachedBody(cached, ckpt, width, glyphSig, activeTool)) {
@@ -434,6 +483,73 @@ export class TranscriptSectionCache {
 			lines.push({ line: "", checkpointId: ckpt.id });
 		}
 
+		if (ckpt.userBash) {
+			const ub = ckpt.userBash;
+			const innerWrapW = Math.max(10, width - 6);
+			const cleanOut = ub.output.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
+
+			if (ub.status !== "running") {
+				const dur = formatDurationCompact(ub.durationMs);
+				const durPart = dur ? ` · ${dur}` : "";
+				let statusLabel: string;
+				let statusColor: string;
+				if (ub.status === "cancelled" || ub.cancelled) {
+					statusLabel = `${g.cross} Command cancelled${dur ? ` (${dur})` : ""}`;
+					statusColor = PALETTE.inkMuted;
+				} else if (ub.status === "error") {
+					const codePart = ub.exitCode !== undefined ? `exit ${ub.exitCode}${durPart}` : (dur || "failed");
+					statusLabel = `${g.cross} Command failed (${codePart})`;
+					statusColor = PALETTE.danger;
+				} else {
+					statusLabel = `${g.check} Ran command (exit ${ub.exitCode ?? 0}${durPart})`;
+					statusColor = PALETTE.success;
+				}
+				const exclSuffix = ub.excludeFromContext
+					? paint(" · not sent to model", PALETTE.inkMuted)
+					: "";
+				lines.push({
+					line: `  ${paint(statusLabel, statusColor, PALETTE.bold)}${exclSuffix}`,
+					checkpointId: ckpt.id,
+				});
+			}
+
+			if (cleanOut.length > 0) {
+				const wrappedOut = wrapPlain(cleanOut, innerWrapW);
+				const maxLines = ub.status === "running" ? 24 : 80;
+				const visibleOut =
+					wrappedOut.length > maxLines ? wrappedOut.slice(-maxLines) : wrappedOut;
+				if (wrappedOut.length > maxLines) {
+					lines.push({
+						line: `  ${paint("│", PALETTE.border)} ${paint(`… ${wrappedOut.length - maxLines} earlier lines (see Raw tab for full output)`, PALETTE.inkMuted, PALETTE.italic)}`,
+						checkpointId: ckpt.id,
+					});
+				}
+				for (const ol of visibleOut) {
+					lines.push({
+						line: `  ${paint("│", PALETTE.border)} ${paint(ol, PALETTE.inkSecondary)}`,
+						checkpointId: ckpt.id,
+					});
+				}
+			} else if (ub.status !== "running") {
+				lines.push({
+					line: `  ${paint("(no output)", PALETTE.inkMuted, PALETTE.italic)}`,
+					checkpointId: ckpt.id,
+				});
+			}
+
+			if (ub.truncated) {
+				const note = ub.fullOutputPath
+					? `Output truncated · full log: ${ub.fullOutputPath}`
+					: ub.fullOutputError
+						? `Output truncated (${ub.fullOutputError})`
+						: "Output truncated";
+				lines.push({
+					line: `  ${paint(note, PALETTE.inkMuted, PALETTE.italic)}`,
+					checkpointId: ckpt.id,
+				});
+			}
+		}
+
 		if (ckpt.assistantText) {
 			const mdLines = markdown.render(ckpt.assistantText, width, 2, ckpt.streaming);
 			for (const ml of mdLines) {
@@ -443,7 +559,17 @@ export class TranscriptSectionCache {
 
 		if (ckpt.streaming) {
 			const phase = ckpt.livePhase ?? (ckpt.assistantText ? "text" : "thinking");
-			if (phase === "thinking" && ckpt.thinkingText) {
+			if (phase === "bash") {
+				const cmd = ckpt.userBash?.command ?? activeTool?.target ?? "";
+				const prefix = ckpt.userBash?.excludeFromContext ? "!!" : "!";
+				const liveLabel = cmd
+					? `${g.diamond} Running ${prefix}${cmd}…`
+					: `${g.diamond} Running bash command…`;
+				lines.push({
+					line: `  ${paint(liveLabel, PALETTE.info, PALETTE.bold)}`,
+					checkpointId: ckpt.id,
+				});
+			} else if (phase === "thinking" && ckpt.thinkingText) {
 				if (ckpt.assistantText) lines.push({ line: "", checkpointId: ckpt.id });
 				lines.push({
 					line: `  ${paint(`${g.diamond} Thinking…`, PALETTE.accent, PALETTE.bold)}`,
@@ -508,6 +634,15 @@ export class TranscriptSectionCache {
 			activeToolName: activeTool?.name,
 			activeToolTarget: activeTool?.target,
 			activeToolSummary: activeTool?.summary,
+			userBashStatus: ckpt.userBash?.status,
+			userBashOutput: ckpt.userBash?.output,
+			userBashExitCode: ckpt.userBash?.exitCode,
+			userBashCancelled: ckpt.userBash?.cancelled,
+			userBashTruncated: ckpt.userBash?.truncated,
+			userBashFullOutputPath: ckpt.userBash?.fullOutputPath,
+			userBashFullOutputError: ckpt.userBash?.fullOutputError,
+			userBashDurationMs: ckpt.userBash?.durationMs,
+			userBashExcluded: ckpt.userBash?.excludeFromContext,
 			lines,
 		});
 		return lines;

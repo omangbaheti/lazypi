@@ -411,7 +411,7 @@ export function compositeHelpModal(
 		`  ${paint("b / Ctrl+B      ", PALETTE.ink, PALETTE.bold)}${paint("Collapse / expand [3] Skills, Plugins & MCP (auto-refreshes)", PALETTE.inkMuted)}`,
 		`  ${paint("z / Ctrl+\\      ", PALETTE.ink, PALETTE.bold)}${paint("Zen mode: hide entire sidebar (looks like open-tui)", PALETTE.inkMuted)}`,
 		`  ${paint("Q / Alt+L       ", PALETTE.ink, PALETTE.bold)}${paint("Disable LazyPi overlay & view Pi TUI (/lazypi on/off)", PALETTE.inkMuted)}`,
-		`  ${paint("Space · Enter   ", PALETTE.ink, PALETTE.bold)}${paint("[3] Skills & MCP: Space cycle/toggle · Enter read/tools · e exposure · t scope", PALETTE.inkMuted)}`,
+		`  ${paint("Space · Enter   ", PALETTE.ink, PALETTE.bold)}${paint("[3] Skills & MCP: Space cycle/toggle · A all skills off/on · Enter read/tools · t scope", PALETTE.inkMuted)}`,
 		"",
 		`  ${paint("PROMPT & FUZZY COMMANDS", PALETTE.accent, PALETTE.bold)}`,
 		`  ${paint("i / Esc         ", PALETTE.ink, PALETTE.bold)}${paint("Focus bottom prompt / return to NAV mode", PALETTE.inkMuted)}`,
