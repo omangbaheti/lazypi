@@ -1,4 +1,5 @@
 import { PALETTE, fillRow, joinColumns, padRight, paint, renderBoxPane } from "./ansi.ts";
+import { getGlyphs } from "./terminal.ts";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { CheckpointStore } from "./checkpoints.ts";
 import { normalizeDiffPath } from "./git.ts";
@@ -447,13 +448,14 @@ export function renderDiffViewport(options: {
 		const f = files[fileIdx]!;
 		const isSel = fileIdx === diffFileIdx;
 		const st = f.status ?? "M";
+		const g = getGlyphs();
 		if (isSel && filesFocused) {
-			const raw = fillRow(` ▸ ${st} ${f.path}`, `+${f.added} -${f.removed} `, width);
+			const raw = fillRow(` ${g.caretRight} ${st} ${f.path}`, `+${f.added} -${f.removed} `, width);
 			out.push(`${PALETTE.inverse}${PALETTE.bold}${raw}${PALETTE.reset}`);
 		} else {
 			out.push(
 				fillRow(
-					` ${isSel ? paint("▸", PALETTE.accent) : " "} ${paintDiffStatus(st)} ${paint(f.path, isSel ? PALETTE.accent : PALETTE.ink)}`,
+					` ${isSel ? paint(g.caretRight, PALETTE.accent) : " "} ${paintDiffStatus(st)} ${paint(f.path, isSel ? PALETTE.accent : PALETTE.ink)}`,
 					`${paint(`+${f.added}`, PALETTE.success)} ${paint(`-${f.removed}`, PALETTE.danger)} `,
 					width,
 				),
@@ -470,7 +472,7 @@ export function renderDiffViewport(options: {
 	if (out.length < height) {
 		out.push(
 			fillRow(
-				` ${paint("━", diffFocused ? PALETTE.accent : PALETTE.border)} ${paintDiffStatus(selSt)} ${paint(selectedFile.path, PALETTE.accent, PALETTE.bold)}`,
+				` ${paint(getGlyphs().heavyRule, diffFocused ? PALETTE.accent : PALETTE.border)} ${paintDiffStatus(selSt)} ${paint(selectedFile.path, PALETTE.accent, PALETTE.bold)}`,
 				`${paint(`${diffFileIdx + 1}/${files.length}`, PALETTE.inkMuted)} `,
 				width,
 			),

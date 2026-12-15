@@ -5,11 +5,13 @@ import {
 	isAskUserQuestionTool,
 } from "./ask-user-question.ts";
 import { normalizeDiffPath } from "./git.ts";
+import { normalizeLineEndings, normalizeWslPath } from "./terminal.ts";
 import type {
 	Checkpoint,
 	CheckpointFilter,
 	DiffHunkLine,
 	FileDiffRecord,
+	RawTimelineEntry,
 	SessionCheckpointEntry,
 	SessionPinEntry,
 	ToolCallRecord,
@@ -231,18 +233,20 @@ export function buildDiffFromToolCall(
 			typeof (details as { firstChangedLine?: unknown }).firstChangedLine === "number"
 				? (details as { firstChangedLine: number }).firstChangedLine
 				: undefined;
+		const fsPath = normalizeWslPath(filePath);
 		let fileContent: string | undefined;
 		try {
-			const st = statSync(filePath);
+			const st = statSync(fsPath);
 			if (st.isFile() && st.size <= 512 * 1024) {
-				fileContent = readFileSync(filePath, "utf8");
+				fileContent = normalizeLineEndings(readFileSync(fsPath, "utf8"));
 			}
 		} catch {
 			// File may be unavailable or deleted; omit line numbers instead of faking 1..N
 		}
 		const locateSnippetLine = (snippet: string | undefined): number | undefined => {
 			if (!fileContent || !snippet) return undefined;
-			const idx = fileContent.indexOf(snippet);
+			const normSnippet = normalizeLineEndings(snippet);
+			const idx = fileContent.indexOf(normSnippet);
 			if (idx === -1) return undefined;
 			let lineNum = 1;
 			for (let k = 0; k < idx; k++) {
@@ -253,8 +257,8 @@ export function buildDiffFromToolCall(
 
 		for (let editIdx = 0; editIdx < edits.length; editIdx++) {
 			const edit = edits[editIdx]!;
-			const oldLines = (edit.oldText ?? "").split("\n");
-			const newLines = (edit.newText ?? "").split("\n");
+			const oldLines = normalizeLineEndings(edit.oldText ?? "").split("\n");
+			const newLines = normalizeLineEndings(edit.newText ?? "").split("\n");
 			const resolvedStart =
 				locateSnippetLine(edit.newText) ??
 				locateSnippetLine(edit.oldText) ??
@@ -300,7 +304,7 @@ export function buildDiffFromToolCall(
 				? args.Content
 				: undefined;
 	if (isWriteLikeTool(name) && writeContent !== undefined) {
-		const rawLines = writeContent.split("\n");
+		const rawLines = normalizeLineEndings(writeContent).split("\n");
 		const preview = rawLines.slice(0, 200);
 		const lines: DiffHunkLine[] = [
 			{ kind: "hunk", text: `@@ new file ${filePath} (${rawLines.length} lines) @@` },
@@ -461,7 +465,7 @@ export function parseUnifiedDiff(path: string, diffText: string): FileDiffRecord
 		}
 	};
 
-	const rawLines = diffText.split("\n");
+	const rawLines = normalizeLineEndings(diffText).split("\n");
 	if (isPiNumberedDiff(rawLines)) {
 		for (const raw of rawLines) {
 			if (!raw) continue;
@@ -553,7 +557,21 @@ export class CheckpointStore {
 	private committedThinkingText = "";
 	private streamingAssistantText = "";
 	private streamingThinkingText = "";
+	private liveThinkingEntry: Extract<RawTimelineEntry, { kind: "thinking" }> | null = null;
+	private liveAssistantEntry: Extract<RawTimelineEntry, { kind: "assistant" }> | null = null;
 	private toolArgsById = new Map<string, { name: string; args: Record<string, unknown> }>();
+
+	private ensureTimeline(ckpt: Checkpoint): RawTimelineEntry[] {
+		if (!ckpt.timeline) ckpt.timeline = [];
+		return ckpt.timeline;
+	}
+
+	private appendTimelineTool(ckpt: Checkpoint, toolId: string): void {
+		const tl = this.ensureTimeline(ckpt);
+		if (!tl.some((e) => e.kind === "tool" && e.toolId === toolId)) {
+			tl.push({ kind: "tool", toolId });
+		}
+	}
 
 	private pushCheckpoint(ckpt: Checkpoint): void {
 		this.checkpoints.push(ckpt);
@@ -675,6 +693,8 @@ export class CheckpointStore {
 		this.committedThinkingText = "";
 		this.streamingAssistantText = "";
 		this.streamingThinkingText = "";
+		this.liveThinkingEntry = null;
+		this.liveAssistantEntry = null;
 		this.toolArgsById.clear();
 
 		const pendingPins = new Map<string, boolean>();
@@ -704,6 +724,7 @@ export class CheckpointStore {
 				thinkingText: "",
 				tools: [],
 				diffs: [],
+				timeline: [],
 			};
 			this.pushCheckpoint(current);
 			return current;
@@ -730,15 +751,28 @@ export class CheckpointStore {
 					ensureCurrent(ts, parsed.text, entryId);
 				} else if (role === "assistant") {
 					const ckpt = ensureCurrent(ts, "", entryId);
-					if (parsed.text) {
-						ckpt.assistantText = ckpt.assistantText
-							? `${ckpt.assistantText}\n\n${parsed.text}`
-							: parsed.text;
-					}
+					const tl = this.ensureTimeline(ckpt);
 					if (parsed.thinking) {
 						ckpt.thinkingText = ckpt.thinkingText
 							? `${ckpt.thinkingText}\n\n${parsed.thinking}`
 							: parsed.thinking;
+						tl.push({ kind: "thinking", text: parsed.thinking });
+					}
+					if (parsed.text) {
+						ckpt.assistantText = ckpt.assistantText
+							? `${ckpt.assistantText}\n\n${parsed.text}`
+							: parsed.text;
+						tl.push({ kind: "assistant", text: parsed.text });
+					}
+					if (
+						(msg.stopReason === "error" || msg.stopReason === "aborted") &&
+						typeof msg.errorMessage === "string" &&
+						msg.errorMessage.trim()
+					) {
+						const aborted = msg.stopReason === "aborted";
+						const notice = aborted ? `_${msg.errorMessage}_` : `**Error:** ${msg.errorMessage}`;
+						ckpt.assistantText = ckpt.assistantText ? `${ckpt.assistantText}\n\n${notice}` : notice;
+						tl.push({ kind: "error", text: msg.errorMessage, aborted });
 					}
 					if (msg.usage && typeof msg.usage === "object") {
 						const u = msg.usage as {
@@ -781,6 +815,7 @@ export class CheckpointStore {
 							args: tc.arguments,
 						};
 						ckpt.tools.push(rec);
+						this.appendTimelineTool(ckpt, tc.id);
 						toolById.set(tc.id, { ckpt, record: rec });
 					}
 				} else if (role === "toolResult") {
@@ -877,6 +912,8 @@ export class CheckpointStore {
 		this.committedThinkingText = "";
 		this.streamingAssistantText = "";
 		this.streamingThinkingText = "";
+		this.liveThinkingEntry = null;
+		this.liveAssistantEntry = null;
 		const index = this.checkpoints.length + 1;
 		const ckpt: Checkpoint = {
 			id: formatCheckpointId(index),
@@ -892,6 +929,7 @@ export class CheckpointStore {
 			thinkingText: "",
 			tools: [],
 			diffs: [],
+			timeline: [],
 		};
 		this.pushCheckpoint(ckpt);
 		this.activeTurn = ckpt;
@@ -917,6 +955,8 @@ export class CheckpointStore {
 			);
 			this.streamingThinkingText = "";
 		}
+		this.liveThinkingEntry = null;
+		this.liveAssistantEntry = null;
 		ckpt.livePhase = "thinking";
 		if (content !== undefined) {
 			return this.onAssistantUpdate(content);
@@ -953,6 +993,24 @@ export class CheckpointStore {
 			this.streamingThinkingText += evDelta;
 		}
 
+		const tl = this.ensureTimeline(ckpt);
+		if (this.streamingThinkingText) {
+			if (!this.liveThinkingEntry) {
+				this.liveThinkingEntry = { kind: "thinking", text: this.streamingThinkingText };
+				tl.push(this.liveThinkingEntry);
+			} else {
+				this.liveThinkingEntry.text = this.streamingThinkingText;
+			}
+		}
+		if (this.streamingAssistantText) {
+			if (!this.liveAssistantEntry) {
+				this.liveAssistantEntry = { kind: "assistant", text: this.streamingAssistantText };
+				tl.push(this.liveAssistantEntry);
+			} else {
+				this.liveAssistantEntry.text = this.streamingAssistantText;
+			}
+		}
+
 		if (evType === "text_delta" || evType === "text_start" || parsed.text) {
 			ckpt.livePhase = "text";
 		} else if (evType === "thinking_delta" || evType === "thinking_start" || parsed.thinking) {
@@ -980,6 +1038,7 @@ export class CheckpointStore {
 				} else if (existing.status === "running" && target && target !== tc.name) {
 					existing.target = target;
 				}
+				this.appendTimelineTool(ckpt, tc.id);
 			}
 		} else if (evType === "toolcall_start" || evType === "toolcall_delta") {
 			ckpt.livePhase = "tool";
@@ -1006,31 +1065,43 @@ export class CheckpointStore {
 		const finalText = parsed.text || this.streamingAssistantText;
 		const finalThinking = parsed.thinking || this.streamingThinkingText;
 
-		if (finalText) {
-			this.committedAssistantText = CheckpointStore.joinParagraphs(
-				this.committedAssistantText,
-				finalText,
-			);
-		}
+		const tl = this.ensureTimeline(ckpt);
 		if (finalThinking) {
 			this.committedThinkingText = CheckpointStore.joinParagraphs(
 				this.committedThinkingText,
 				finalThinking,
 			);
+			if (this.liveThinkingEntry) {
+				this.liveThinkingEntry.text = finalThinking;
+			} else {
+				tl.push({ kind: "thinking", text: finalThinking });
+			}
+		}
+		if (finalText) {
+			this.committedAssistantText = CheckpointStore.joinParagraphs(
+				this.committedAssistantText,
+				finalText,
+			);
+			if (this.liveAssistantEntry) {
+				this.liveAssistantEntry.text = finalText;
+			} else {
+				tl.push({ kind: "assistant", text: finalText });
+			}
 		}
 		if ((meta?.stopReason === "error" || meta?.stopReason === "aborted") && meta.errorMessage) {
-			const notice =
-				meta.stopReason === "aborted"
-					? `_${meta.errorMessage}_`
-					: `**Error:** ${meta.errorMessage}`;
+			const aborted = meta.stopReason === "aborted";
+			const notice = aborted ? `_${meta.errorMessage}_` : `**Error:** ${meta.errorMessage}`;
 			this.committedAssistantText = CheckpointStore.joinParagraphs(
 				this.committedAssistantText,
 				notice,
 			);
+			tl.push({ kind: "error", text: meta.errorMessage, aborted });
 		}
 
 		this.streamingAssistantText = "";
 		this.streamingThinkingText = "";
+		this.liveThinkingEntry = null;
+		this.liveAssistantEntry = null;
 		ckpt.assistantText = this.committedAssistantText;
 		ckpt.thinkingText = this.committedThinkingText;
 
@@ -1071,6 +1142,9 @@ export class CheckpointStore {
 			existing.summary = initialSummary;
 			existing.args = args;
 		}
+		this.appendTimelineTool(ckpt, toolCallId);
+		this.liveThinkingEntry = null;
+		this.liveAssistantEntry = null;
 		return ckpt;
 	}
 
@@ -1182,6 +1256,14 @@ export class CheckpointStore {
 				this.activeTurn.thinkingText = this.committedThinkingText;
 				this.streamingThinkingText = "";
 			}
+			for (const tool of this.activeTurn.tools) {
+				if (tool.status === "running") {
+					tool.status = "cancelled";
+					if (!tool.output) tool.summary = "interrupted";
+				}
+			}
+			this.liveThinkingEntry = null;
+			this.liveAssistantEntry = null;
 			this.activeTurn.streaming = false;
 			this.activeTurn.livePhase = undefined;
 		}

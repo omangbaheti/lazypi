@@ -1,4 +1,5 @@
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { normalizeLineEndings } from "./terminal.ts";
 
 /**
  * Terminal-native adaptive ANSI palette.
@@ -9,6 +10,80 @@ import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works
  * - Semantic hues map to standard terminal ANSI slots so every accent follows the user's theme.
  */
 const RESET = "\x1b[0m";
+const SGR_SEQUENCE_RE = /\x1b\[([0-9;:]*)m/g;
+// Strip non-SGR escape sequences (CSI cursor/clear, OSC, APC/DCS/PM, 2-byte ESC) while preserving SGR & Pi cursor marker.
+const NON_SGR_ESCAPE_RE =
+	/\x1b_pi:c\x07|\x1b\[[0-9;:]*m|\x1b\][\s\S]*?(?:\x07|\x1b\\)|\x1b[PX^_][\s\S]*?(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+const UNSAFE_C0_RE = /[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g;
+
+/**
+ * Parameter-aware forced RGB/256 background stripper.
+ * Handles standalone (`\x1b[48;2;r;g;bm`, `\x1b[48;5;nm`), colon (`\x1b[48:2:...m`),
+ * and compound SGR (`\x1b[1;38;2;255;0;0;48;2;10;20;30m`) while keeping foregrounds intact.
+ */
+export function stripForcedBg(text: string): string {
+	if (!text.includes("\x1b[") || (!text.includes("48;") && !text.includes("48:"))) {
+		return text;
+	}
+	return text.replace(SGR_SEQUENCE_RE, (_full, paramsStr: string) => {
+		if (!paramsStr) return "\x1b[m";
+		const tokens = paramsStr.split(";");
+		const kept: string[] = [];
+		for (let i = 0; i < tokens.length; i++) {
+			const tok = tokens[i]!;
+			if (tok === "48") {
+				const mode = tokens[i + 1];
+				if (mode === "5") {
+					i += 2;
+					continue;
+				}
+				if (mode === "2") {
+					i += 4;
+					continue;
+				}
+				continue;
+			}
+			if (tok.startsWith("48:")) {
+				continue;
+			}
+			kept.push(tok);
+		}
+		return kept.length > 0 ? `\x1b[${kept.join(";")}m` : "";
+	});
+}
+
+/**
+ * Strips raw CR (`\r`), dangerous C0 controls, and non-SGR escape sequences that could
+ * jump the cursor or corrupt box borders in Windows Terminal / ConPTY.
+ * Preserves valid ANSI SGR styling and Pi's cursor marker (`\x1b_pi:c\x07`).
+ */
+const CURSOR_MARKER_SENTINEL = "\uE000PI_CUR\uE001";
+
+export function sanitizeTerminalLine(line: string): string {
+	if (!line) return "";
+	let out = line;
+	const hasCursorMarker = out.includes("\x1b_pi:c\x07");
+	if (hasCursorMarker) {
+		out = out.replaceAll("\x1b_pi:c\x07", CURSOR_MARKER_SENTINEL);
+	}
+	if (out.includes("\x1b")) {
+		out = out.replace(NON_SGR_ESCAPE_RE, (seq) => {
+			if (seq.startsWith("\x1b[") && seq.endsWith("m")) return seq;
+			return "";
+		});
+	}
+	if (out.includes("\r")) {
+		out = out.replace(/\r/g, "");
+	}
+	if (UNSAFE_C0_RE.test(out)) {
+		UNSAFE_C0_RE.lastIndex = 0;
+		out = out.replace(UNSAFE_C0_RE, "");
+	}
+	if (hasCursorMarker) {
+		out = out.replaceAll(CURSOR_MARKER_SENTINEL, "\x1b_pi:c\x07");
+	}
+	return out;
+}
 
 export const PALETTE = {
 	// Always inherit terminal default background (no forced black slabs)
@@ -98,12 +173,13 @@ export function wrapPlain(text: string, width: number): string[] {
 	if (width <= 0) return [""];
 	if (!text) return [""];
 	const out: string[] = [];
-	for (const rawLine of text.split("\n")) {
-		if (rawLine.length === 0) {
+	for (const rawLine of normalizeLineEndings(text).split("\n")) {
+		const safeLine = sanitizeTerminalLine(rawLine);
+		if (safeLine.length === 0) {
 			out.push("");
 			continue;
 		}
-		const wrapped = wrapTextWithAnsi(rawLine, width);
+		const wrapped = wrapTextWithAnsi(safeLine, width);
 		for (const w of wrapped) out.push(w);
 	}
 	return out.length > 0 ? out : [""];
@@ -158,7 +234,7 @@ export function renderBoxPane(opts: BoxFrameOptions): string[] {
 		`${borderFg}╭${clippedTitle ? "─" : ""}${RESET}` +
 		`${clippedTitle}${RESET}` +
 		`${borderFg}${"─".repeat(dashCount)}${RESET}` +
-		rightRendered +
+		`${rightRendered}${RESET}` +
 		`${borderFg}╮${RESET}`;
 
 	if (opts.collapsed || opts.height <= 1) {
@@ -169,11 +245,12 @@ export function renderBoxPane(opts: BoxFrameOptions): string[] {
 	const bodyHeight = Math.max(0, opts.height - 2);
 	const blankRow = `${borderFg}│${RESET}${" ".repeat(innerW)}${borderFg}│${RESET}`;
 	for (let i = 0; i < bodyHeight; i++) {
-		const raw = opts.lines[i];
-		if (!raw) {
+		const rawLine = opts.lines[i];
+		if (!rawLine) {
 			result.push(blankRow);
 			continue;
 		}
+		const raw = rawLine.includes("\r") ? sanitizeTerminalLine(rawLine) : rawLine;
 		let fitted = raw;
 		let w = visibleWidth(raw);
 		if (w > innerW) {

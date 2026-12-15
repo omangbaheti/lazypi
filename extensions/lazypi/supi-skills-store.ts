@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveAgentDir } from "./persistence.ts";
+import { stripUtf8Bom } from "./terminal.ts";
 import type {
 	SkillConfigScope,
 	SkillInvocationState,
@@ -32,7 +33,7 @@ export function getSupiConfigPath(
 function readJsonObject(filePath: string): Record<string, unknown> {
 	if (!existsSync(filePath)) return {};
 	try {
-		const raw = JSON.parse(readFileSync(filePath, "utf8"));
+		const raw = JSON.parse(stripUtf8Bom(readFileSync(filePath, "utf8")));
 		if (raw && typeof raw === "object" && !Array.isArray(raw)) {
 			return raw as Record<string, unknown>;
 		}

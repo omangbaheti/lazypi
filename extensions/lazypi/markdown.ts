@@ -1,14 +1,9 @@
 import { highlightCode, type Theme } from "@earendil-works/pi-coding-agent";
 import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
-import { PALETTE, paint } from "./ansi.ts";
+import { PALETTE, paint, stripForcedBg } from "./ansi.ts";
+import { normalizeLineEndings } from "./terminal.ts";
 
-// Strip only forced RGB/256 background sequences so custom terminal backgrounds stay intact
-const FORCED_BG_RE = /\x1b\[48;(?:2;\d+;\d+;\d+|5;\d+)m/g;
 const FENCE_RE = /^\s*```/gm;
-
-function stripForcedBg(text: string): string {
-	return text.includes("\x1b[48;") ? text.replace(FORCED_BG_RE, "") : text;
-}
 
 /** Fast dual-32-bit FNV-1a content hash so equal-length edits never collide in the LRU cache. */
 function hashString64(text: string): string {
@@ -44,7 +39,7 @@ function buildFallbackMarkdownTheme(): MarkdownTheme {
 			try {
 				return highlightCode(code, lang).map(stripForcedBg);
 			} catch {
-				return code.split("\n").map((l) => paint(l, PALETTE.info));
+				return normalizeLineEndings(code).split("\n").map((l) => paint(l, PALETTE.info));
 			}
 		},
 	};
@@ -80,7 +75,7 @@ export function buildPiMarkdownTheme(theme?: Theme): MarkdownTheme {
 			try {
 				return highlightCode(code, lang).map(stripForcedBg);
 			} catch {
-				return code.split("\n").map((l) => safeFg("mdCodeBlock", l));
+				return normalizeLineEndings(code).split("\n").map((l) => safeFg("mdCodeBlock", l));
 			}
 		},
 	};
@@ -148,7 +143,7 @@ export class TranscriptMarkdownRenderer {
 			lines = md.render(safeW).map(stripForcedBg);
 		} catch {
 			const pad = " ".repeat(paddingX);
-			lines = prepared.split("\n").map((l) => `${pad}${l}`);
+			lines = normalizeLineEndings(prepared).split("\n").map((l) => `${pad}${l}`);
 		}
 
 		if (streaming) {

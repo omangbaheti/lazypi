@@ -3,10 +3,12 @@ import {
 	decodeKittyPrintable,
 	matchesKey,
 	truncateToWidth,
+	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, paint, renderBoxPane } from "./ansi.ts";
 import { extractAtTokenBeforeCursor } from "./file-search.ts";
 import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
+import { getGlyphs } from "./terminal.ts";
 import type { Checkpoint, FuzzyCommandSuggestion } from "./types.ts";
 
 export const STREAM_WAVE_POSITIONS = [
@@ -40,11 +42,12 @@ export function formatStreamingBadge(
 				? "running tool"
 				: "streaming";
 
+	const g = getGlyphs();
 	let wave = "";
 	for (let i = 0; i < 5; i++) {
 		wave += activeCells.includes(i as never)
-			? paint("▰", color, PALETTE.bold)
-			: paint("▱", PALETTE.inkMuted);
+			? paint(g.waveOn, color, PALETTE.bold)
+			: paint(g.waveOff, PALETTE.inkMuted);
 	}
 	const suffix = compact ? "" : paint(" · Ctrl+C stop", PALETTE.inkMuted);
 	return `${wave} ${paint(label, color, PALETTE.bold)}${suffix}`;
@@ -55,6 +58,41 @@ const KITTY_RELEASE_RE = /^\x1b\[[0-9:]+;[0-9]+:3[u~]$/;
 const CTRL_OR_ALT_BS_KITTY_RE = /^\x1b\[(?:8|127);(?:3|5)(?::[12])?u$/;
 const CTRL_OR_ALT_BS_MOK_RE = /^\x1b\[27;(?:3|5);(?:8|127)~$/;
 const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+const HAS_NON_ASCII_RE = /[^\x00-\x7f]/;
+
+/** Step one full Unicode code point backward (never splits surrogate pairs like Windows Win+. emoji). */
+export function prevCodePointIndex(text: string, index: number): number {
+	const i = Math.max(0, Math.min(text.length, index));
+	if (i <= 0) return 0;
+	if (i >= 2) {
+		const lo = text.charCodeAt(i - 1);
+		const hi = text.charCodeAt(i - 2);
+		if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) {
+			return i - 2;
+		}
+	}
+	return i - 1;
+}
+
+/** Step one full Unicode code point forward (never splits surrogate pairs). */
+export function nextCodePointIndex(text: string, index: number): number {
+	const i = Math.max(0, Math.min(text.length, index));
+	if (i >= text.length) return text.length;
+	const cp = text.codePointAt(i)!;
+	return Math.min(text.length, i + (cp > 0xffff ? 2 : 1));
+}
+
+/**
+ * Extract pasted text from a bracketed-paste chunk (`\x1b[200~...\x1b[201~`),
+ * normalizing CRLF/CR line endings for Windows Terminal / WSL.
+ */
+export function extractBracketedPasteText(data: string): string | undefined {
+	if (!data.includes("\x1b[200~") && !data.includes("\x1b[201~")) return undefined;
+	return data
+		.replace(/\x1b\[200~/g, "")
+		.replace(/\x1b\[201~/g, "")
+		.replace(/\r\n?/g, "\n");
+}
 
 function isWordChar(ch: string): boolean {
 	return WORD_CHAR_RE.test(ch);
@@ -138,34 +176,68 @@ export function wrapPromptVisualLines(text: string, maxWidth: number): VisualPro
 		if (lineStart === lineEnd) {
 			out.push({ text: "", start: lineStart, end: lineEnd, logicalIndex });
 		} else {
+			const logicalText = text.slice(lineStart, lineEnd);
+			const nonAscii = HAS_NON_ASCII_RE.test(logicalText);
 			let pos = lineStart;
 			while (pos < lineEnd) {
-				if (lineEnd - pos <= safeW) {
-					out.push({
-						text: text.slice(pos, lineEnd),
-						start: pos,
-						end: lineEnd,
-						logicalIndex,
-					});
-					break;
-				}
-				// Prefer wrapping cleanly after whitespace so words stay intact
-				const hardEnd = pos + safeW;
-				let splitAt = hardEnd;
-				const minWordSplit = pos + Math.max(1, Math.floor(safeW * 0.3));
-				for (let k = hardEnd; k > minWordSplit; k--) {
-					if (text[k - 1] === " " || text[k - 1] === "\t") {
-						splitAt = k;
+				if (!nonAscii) {
+					if (lineEnd - pos <= safeW) {
+						out.push({
+							text: text.slice(pos, lineEnd),
+							start: pos,
+							end: lineEnd,
+							logicalIndex,
+						});
 						break;
 					}
+					// Prefer wrapping cleanly after whitespace so words stay intact
+					const hardEnd = pos + safeW;
+					let splitAt = hardEnd;
+					const minWordSplit = pos + Math.max(1, Math.floor(safeW * 0.3));
+					for (let k = hardEnd; k > minWordSplit; k--) {
+						if (text[k - 1] === " " || text[k - 1] === "\t") {
+							splitAt = k;
+							break;
+						}
+					}
+					out.push({
+						text: text.slice(pos, splitAt),
+						start: pos,
+						end: splitAt,
+						logicalIndex,
+					});
+					pos = splitAt;
+				} else {
+					const rest = text.slice(pos, lineEnd);
+					if (visibleWidth(rest) <= safeW) {
+						out.push({ text: rest, start: pos, end: lineEnd, logicalIndex });
+						break;
+					}
+					let end = pos;
+					let cols = 0;
+					let lastWordSplit = -1;
+					const minBreakCols = Math.max(1, Math.floor(safeW * 0.3));
+					while (end < lineEnd) {
+						const next = nextCodePointIndex(text, end);
+						const ch = text.slice(end, next);
+						const cw = Math.max(0, visibleWidth(ch));
+						if (cols + cw > safeW && end > pos) break;
+						cols += cw;
+						end = next;
+						if (cols >= minBreakCols && (ch === " " || ch === "\t")) {
+							lastWordSplit = end;
+						}
+					}
+					if (end === pos) end = nextCodePointIndex(text, pos);
+					const splitAt = lastWordSplit > pos ? lastWordSplit : end;
+					out.push({
+						text: text.slice(pos, splitAt),
+						start: pos,
+						end: splitAt,
+						logicalIndex,
+					});
+					pos = splitAt;
 				}
-				out.push({
-					text: text.slice(pos, splitAt),
-					start: pos,
-					end: splitAt,
-					logicalIndex,
-				});
-				pos = splitAt;
 			}
 		}
 
@@ -250,6 +322,7 @@ export class PromptInput {
 	private suggestionIdx = 0;
 	private suggestionPrefix = "";
 	private lastWrapWidth = 76;
+	private inBracketedPaste = false;
 
 	private readonly fuzzy: FuzzyCommandEngine;
 
@@ -369,13 +442,25 @@ export class PromptInput {
 		| { action: "blur" }
 		| { action: "submit"; event: PromptSubmitEvent }
 		| { action: "handled" } {
-		// Bracketed paste stripping (normalize CRLF/CR so pasted multiline prompts grow cleanly)
-		if (data.startsWith("\x1b[200~")) {
-			const pasted = data
-				.replace(/^\x1b\[200~/, "")
-				.replace(/\x1b\[201~$/, "")
-				.replace(/\r\n?/g, "\n");
-			this.insertText(pasted);
+		// Stateful bracketed paste handling (supports ConPTY/WSL pastes split across multiple stdin chunks)
+		if (this.inBracketedPaste || data.includes("\x1b[200~")) {
+			let chunk = data;
+			if (!this.inBracketedPaste) {
+				const startIdx = chunk.indexOf("\x1b[200~");
+				chunk = chunk.slice(startIdx + 6);
+				this.inBracketedPaste = true;
+			}
+			const endIdx = chunk.indexOf("\x1b[201~");
+			if (endIdx !== -1) {
+				chunk = chunk.slice(0, endIdx);
+				this.inBracketedPaste = false;
+			}
+			const pasted = chunk.replace(/\x1b\[200~/g, "").replace(/\x1b\[201~/g, "").replace(/\r\n?/g, "\n");
+			if (pasted.length > 0) this.insertText(pasted);
+			return { action: "handled" };
+		}
+		if (data === "\x1b[201~") {
+			this.inBracketedPaste = false;
 			return { action: "handled" };
 		}
 
@@ -406,8 +491,15 @@ export class PromptInput {
 			}
 		}
 
-		// Alt+Enter -> queue follow-up
-		if (matchesKey(data, "alt+enter") || data === "\x1b\r" || data === "\x1b\n") {
+		// Alt+Enter or Ctrl+Enter -> queue follow-up (Ctrl+Enter works when Windows Terminal intercepts Alt+Enter for fullscreen)
+		if (
+			matchesKey(data, "alt+enter") ||
+			matchesKey(data, "ctrl+enter") ||
+			data === "\x1b\r" ||
+			data === "\x1b\n" ||
+			data === "\x1b[13;5u" ||
+			data === "\x1b[27;5;13~"
+		) {
 			const trimmed = this.text.trim();
 			if (trimmed) {
 				this.pushHistory(trimmed);
@@ -483,14 +575,14 @@ export class PromptInput {
 			return { action: "handled" };
 		}
 
-		// Cursor movement & readline shortcuts
+		// Cursor movement & readline shortcuts (code-point safe for emoji / astral chars)
 		if (matchesKey(data, "left") || matchesKey(data, "ctrl+b")) {
-			this.cursor = Math.max(0, this.cursor - 1);
+			this.cursor = prevCodePointIndex(this.text, this.cursor);
 			this.refreshSuggestions();
 			return { action: "handled" };
 		}
 		if (matchesKey(data, "right") || matchesKey(data, "ctrl+f")) {
-			this.cursor = Math.min(this.text.length, this.cursor + 1);
+			this.cursor = nextCodePointIndex(this.text, this.cursor);
 			this.refreshSuggestions();
 			return { action: "handled" };
 		}
@@ -522,15 +614,17 @@ export class PromptInput {
 		}
 		if (matchesKey(data, "backspace") || data === "\x7f") {
 			if (this.cursor > 0) {
-				this.text = this.text.slice(0, this.cursor - 1) + this.text.slice(this.cursor);
-				this.cursor--;
+				const prev = prevCodePointIndex(this.text, this.cursor);
+				this.text = this.text.slice(0, prev) + this.text.slice(this.cursor);
+				this.cursor = prev;
 				this.refreshSuggestions();
 			}
 			return { action: "handled" };
 		}
 		if (matchesKey(data, "delete")) {
 			if (this.cursor < this.text.length) {
-				this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + 1);
+				const next = nextCodePointIndex(this.text, this.cursor);
+				this.text = this.text.slice(0, this.cursor) + this.text.slice(next);
 				this.refreshSuggestions();
 			}
 			return { action: "handled" };
@@ -623,7 +717,7 @@ export class PromptInput {
 				? PALETTE.success
 				: PALETTE.border;
 
-		const chevron = paint("❯ ", options.focused ? PALETTE.accent : PALETTE.inkMuted, PALETTE.bold);
+		const chevron = paint(`${getGlyphs().promptChevron} `, options.focused ? PALETTE.accent : PALETTE.inkMuted, PALETTE.bold);
 		const contPrefix = "  ";
 		const wrapW = this.computeWrapWidth(width);
 		this.lastWrapWidth = wrapW;
@@ -650,8 +744,9 @@ export class PromptInput {
 			let lineDisplay: string;
 			if (options.focused && rowIdx === curPos.row) {
 				const leftPart = vline.text.slice(0, curPos.col);
-				const cursorChar = vline.text[curPos.col] ?? " ";
-				const rightPart = vline.text.slice(curPos.col + 1);
+				const cursorEnd = curPos.col < vline.text.length ? nextCodePointIndex(vline.text, curPos.col) : curPos.col;
+				const cursorChar = curPos.col < vline.text.length ? vline.text.slice(curPos.col, cursorEnd) : " ";
+				const rightPart = vline.text.slice(cursorEnd);
 				lineDisplay =
 					`${paint(leftPart, PALETTE.ink)}` +
 					`${CURSOR_MARKER}${paint(cursorChar, PALETTE.inverse)}` +

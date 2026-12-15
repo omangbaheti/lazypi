@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, padRight, paint } from "./ansi.ts";
 import { GROUP_COLOR_PALETTE } from "./skill-groups.ts";
+import { getGlyphs, normalizeLineEndings } from "./terminal.ts";
 import type {
 	Checkpoint,
 	HitRegion,
@@ -312,7 +313,7 @@ export function buildContextTreemapSnapshot(
 			label: tool.name,
 			tokens: tok,
 			color: "\x1b[35m",
-			detail: tool.description?.split("\n")[0]?.slice(0, 72) || groupName,
+			detail: (tool.description ? normalizeLineEndings(tool.description).split("\n")[0] : "")?.slice(0, 72) || groupName,
 		});
 		schemaGroups.set(groupName, bucket);
 	}
@@ -838,7 +839,7 @@ function renderNcduBar(ratio: number, barWidth: number, hasTokens: boolean): str
 		return `${"█".repeat(Math.min(barWidth, filled))}${"░".repeat(Math.max(0, barWidth - filled))}`;
 	}
 	if (hasTokens && barWidth >= 2) {
-		return `▏${"░".repeat(barWidth - 1)}`;
+		return `${getGlyphs().barTiny}${"░".repeat(barWidth - 1)}`;
 	}
 	return "░".repeat(barWidth);
 }
@@ -874,7 +875,7 @@ function renderNcduRow(options: {
 	const barRaw = renderNcduBar(share, barWidth, tokens > 0);
 	const displayLabel = isDir ? `${label}/` : label;
 
-	const leftPlain = ` ▶ ${tokStr} ${pctStr} [${barRaw}]  ${displayLabel}`;
+	const leftPlain = ` ${getGlyphs().play} ${tokStr} ${pctStr} [${barRaw}]  ${displayLabel}`;
 	const availDetailW = width - visibleWidth(leftPlain) - 5;
 	const fittedDetail =
 		detail && width >= 68 && availDetailW >= 8
@@ -1024,7 +1025,7 @@ export function renderContextTreemapViewport(
 			height: 1,
 			action: { type: "toggle_context_window_mode" },
 		});
-		out.push(padRight(` ${paint("┄".repeat(Math.max(4, width - 2)), PALETTE.border)}`, width));
+		out.push(padRight(` ${paint(getGlyphs().dashRule.repeat(Math.max(4, width - 2)), PALETTE.border)}`, width));
 	}
 
 	// Build selectable ncdu item list (prepend classic /.. row when drilled in)
@@ -1088,7 +1089,7 @@ export function renderContextTreemapViewport(
 		if (item.id === PARENT_DIR_ITEM_ID) {
 			const padPrefix = " ".repeat(6 + 1 + 5 + 1 + barWidth + 2 + 2);
 			const row = isSel
-				? `${PALETTE.inverse}${PALETTE.bold}${fillRow(` ▶ ${padPrefix}/..`, " Esc back ", width)}${PALETTE.reset}`
+				? `${PALETTE.inverse}${PALETTE.bold}${fillRow(` ${getGlyphs().play} ${padPrefix}/..`, " Esc back ", width)}${PALETTE.reset}`
 				: fillRow(
 						`   ${padPrefix}${paint("/..", PALETTE.info, PALETTE.bold)}`,
 						paint(" Esc back ", PALETTE.inkMuted),

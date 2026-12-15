@@ -379,7 +379,7 @@ export function applyPanelSelectionHighlight(
 		const before = colStart > 0 ? sliceByColumn(rawLine, 0, colStart, true) : "";
 		const middle = stripTerminalSequences(
 			sliceByColumn(rawLine, colStart, colEnd - colStart, true),
-		);
+		).replace(/\r/g, "");
 		const after = colEnd < totalW ? sliceByColumn(rawLine, colEnd, totalW - colEnd, true) : "";
 		screenLines[row] = `${before}\x1b[0m\x1b[7m${middle}\x1b[0m${after}`;
 	}

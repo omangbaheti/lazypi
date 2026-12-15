@@ -1,6 +1,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
+import { stripUtf8Bom } from "./terminal.ts";
 
 /** Read at most `maxBytes` from the start of a UTF-8 file without loading huge files into memory. */
 export function readFileHead(filePath: string, maxBytes: number): string | undefined {
@@ -10,7 +11,7 @@ export function readFileHead(filePath: string, maxBytes: number): string | undef
 		fd = openSync(filePath, "r");
 		const buf = Buffer.allocUnsafe(maxBytes);
 		const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
-		return buf.subarray(0, bytesRead).toString("utf8");
+		return stripUtf8Bom(buf.subarray(0, bytesRead).toString("utf8"));
 	} catch {
 		return undefined;
 	} finally {
@@ -62,7 +63,7 @@ function readSkillLockSources(paths: string[]): Map<string, string> {
 	for (const lockPath of paths) {
 		if (!existsSync(lockPath)) continue;
 		try {
-			const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as {
+			const parsed = JSON.parse(stripUtf8Bom(readFileSync(lockPath, "utf8"))) as {
 				skills?: Record<string, { source?: string; sourceUrl?: string }>;
 			};
 			if (!parsed?.skills || typeof parsed.skills !== "object") continue;

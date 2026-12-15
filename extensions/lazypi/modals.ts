@@ -1,6 +1,7 @@
 import { compositeTuiLine, type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, padRight, paint, renderBoxPane } from "./ansi.ts";
 import type { PanelContentRect } from "./mouse.ts";
+import { getGlyphs, isWindowsTerminal } from "./terminal.ts";
 import type { Checkpoint, FuzzyCommandSuggestion, HitRegion } from "./types.ts";
 
 export interface ActiveSubmenuBounds {
@@ -162,7 +163,7 @@ export function compositeAutocompletePopup(options: {
 
 		if (isSel) {
 			const labelHl = highlightQueryChars(item.label, rawQuery, true);
-			const leftPlain = ` ▶ ${kindText} ${labelHl}`;
+			const leftPlain = ` ${getGlyphs().play} ${kindText} ${labelHl}`;
 			const leftW = visibleWidth(leftPlain);
 			// Always preserve the full skill/command/file name on the left; truncate description to fit remaining space
 			const descBudget = innerW - leftW - 3;
@@ -246,10 +247,11 @@ export function compositeQuickJumpModal(options: {
 	const startCol = Math.max(2, Math.floor((totalWidth - modalW) / 2));
 	const innerW = modalW - 2;
 
+	const g = getGlyphs();
 	const rows: string[] = [];
 	rows.push(
 		fillRow(
-			` ${paint("JUMP", PALETTE.accent, PALETTE.bold)} ${paint("❯", PALETTE.accent)} ${paint(quickJumpQuery || "type checkpoint id or keyword…", quickJumpQuery ? PALETTE.ink : PALETTE.inkMuted)}`,
+			` ${paint("JUMP", PALETTE.accent, PALETTE.bold)} ${paint(g.promptChevron, PALETTE.accent)} ${paint(quickJumpQuery || "type checkpoint id or keyword…", quickJumpQuery ? PALETTE.ink : PALETTE.inkMuted)}`,
 			paint(`${matches.length} matches `, PALETTE.inkMuted),
 			innerW,
 		),
@@ -268,12 +270,12 @@ export function compositeQuickJumpModal(options: {
 		const c = matches[realIdx]!;
 		const isSel = realIdx === clampedIdx;
 		if (isSel) {
-			const rowText = fillRow(` ▶ ${c.pinned ? "★" : " "} ${c.id}  ${c.title}`, "", innerW);
+			const rowText = fillRow(` ${g.play} ${c.pinned ? g.star : " "} ${c.id}  ${c.title}`, "", innerW);
 			rows.push(`${PALETTE.inverse}${PALETTE.bold}${rowText}${PALETTE.reset}`);
 		} else {
 			rows.push(
 				fillRow(
-					`   ${paint(c.pinned ? "★" : " ", PALETTE.accent)} ${paint(c.id, PALETTE.info)}  ${paint(c.title, PALETTE.ink)}`,
+					`   ${paint(c.pinned ? g.star : " ", PALETTE.accent)} ${paint(c.id, PALETTE.info)}  ${paint(c.title, PALETTE.ink)}`,
 					"",
 					innerW,
 				),
@@ -337,7 +339,7 @@ export function compositeForkModal(options: {
 			innerW,
 		),
 		fillRow(
-			` ${paint("NAME", PALETTE.accent, PALETTE.bold)} ${paint("❯", PALETTE.accent)} ${paint(forkName || `type name (Enter → "${defaultName}")`, forkName ? PALETTE.ink : PALETTE.inkMuted)}`,
+			` ${paint("NAME", PALETTE.accent, PALETTE.bold)} ${paint(getGlyphs().promptChevron, PALETTE.accent)} ${paint(forkName || `type name (Enter → "${defaultName}")`, forkName ? PALETTE.ink : PALETTE.inkMuted)}`,
 			"",
 			innerW,
 		),
@@ -387,8 +389,12 @@ export function compositeHelpModal(
 	termHeight: number,
 	hitRegions: HitRegion[],
 	panelRects?: PanelContentRect[],
+	helpScroll = 0,
 ): void {
+	const g = getGlyphs();
+	const wt = isWindowsTerminal();
 	const modalW = Math.min(totalWidth - 4, 74);
+	const newlineKeyLabel = wt ? "Ctrl+J · Ctrl+←/→ " : `Shift+${g.returnKey} · Ctrl+←/→`;
 	const lines = [
 		`  ${paint("PANES & VIM NAVIGATION", PALETTE.accent, PALETTE.bold)}`,
 		`  ${paint("1 · 2 · 3 · 4   ", PALETTE.ink, PALETTE.bold)}${paint("Focus Status / Checkpoints / Extensions / Output", PALETTE.inkMuted)}`,
@@ -398,7 +404,7 @@ export function compositeHelpModal(
 		`  ${paint("Shift+[ / ]     ", PALETTE.ink, PALETTE.bold)}${paint("Resize panel width (outer sidebar or Diff file list)", PALETTE.inkMuted)}`,
 		`  ${paint("Diff: Enter/Esc ", PALETTE.ink, PALETTE.bold)}${paint("j/k choose file · Enter focus diff · Esc back to files · s scope", PALETTE.inkMuted)}`,
 		`  ${paint("Context: c / f  ", PALETTE.ink, PALETTE.bold)}${paint("ncdu usage bars: j/k move · Enter open · Esc back · f Window/Used", PALETTE.inkMuted)}`,
-		`  ${paint("m · n · Ctrl+P  ", PALETTE.ink, PALETTE.bold)}${paint("Pin ★ · Fork checkpoint (n) · Quick-jump (Ctrl+P)", PALETTE.inkMuted)}`,
+		`  ${paint("m · n · Ctrl+P  ", PALETTE.ink, PALETTE.bold)}${paint(`Pin ${g.star} · Fork checkpoint (n) · Quick-jump (Ctrl+P)`, PALETTE.inkMuted)}`,
 		`  ${paint("Forks sub-tab   ", PALETTE.ink, PALETTE.bold)}${paint("j/k preview in [4] · Enter switch · r rename", PALETTE.inkMuted)}`,
 		"",
 		`  ${paint("COLLAPSIBLE PANELS & ZEN MODE", PALETTE.accent, PALETTE.bold)}`,
@@ -409,21 +415,25 @@ export function compositeHelpModal(
 		"",
 		`  ${paint("PROMPT & FUZZY COMMANDS", PALETTE.accent, PALETTE.bold)}`,
 		`  ${paint("i / Esc         ", PALETTE.ink, PALETTE.bold)}${paint("Focus bottom prompt / return to NAV mode", PALETTE.inkMuted)}`,
-		`  ${paint("Shift+⏎ · Ctrl+←/→", PALETTE.ink, PALETTE.bold)}${paint("Newline (auto-grows box) · Skip words · Ctrl+Bksp delete word", PALETTE.inkMuted)}`,
+		`  ${paint(newlineKeyLabel, PALETTE.ink, PALETTE.bold)}${paint("Newline (auto-grows box) · Skip words · Ctrl+Bksp delete word", PALETTE.inkMuted)}`,
 		`  ${paint("/neo            ", PALETTE.ink, PALETTE.bold)}${paint("Fuzzy match commands & models (/model gemini-4-neon)", PALETTE.inkMuted)}`,
 		`  ${paint("@c05 · Mouse    ", PALETTE.ink, PALETTE.bold)}${paint("Reference checkpoint · Click panes/tabs/rows & wheel", PALETTE.inkMuted)}`,
 	];
-	const modalH = Math.min(termHeight - 4, lines.length + 2);
+	const modalH = Math.max(6, Math.min(termHeight - 4, lines.length + 2));
+	const bodyH = Math.max(1, modalH - 2);
+	const maxScroll = Math.max(0, lines.length - bodyH);
+	const safeScroll = Math.max(0, Math.min(helpScroll, maxScroll));
+	const visibleLines = maxScroll > 0 ? lines.slice(safeScroll, safeScroll + bodyH) : lines;
 	const startRow = Math.max(1, Math.floor((termHeight - modalH) / 2));
 	const startCol = Math.max(2, Math.floor((totalWidth - modalW) / 2));
 
 	const box = renderBoxPane({
 		title: "LazyPi Keybindings & Mouse Controls",
-		rightLabel: "Esc / ? close",
+		rightLabel: maxScroll > 0 ? "j/k scroll · Esc / ? close" : "Esc / ? close",
 		width: modalW,
 		height: modalH,
 		focused: true,
-		lines,
+		lines: visibleLines,
 	});
 
 	hitRegions.push({

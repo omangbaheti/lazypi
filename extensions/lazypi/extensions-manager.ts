@@ -21,6 +21,7 @@ import {
 	writeMcpToolExposureBatch,
 } from "./mcp-store.ts";
 import { resolveSkillGroups } from "./skill-groups.ts";
+import { normalizeWslPath, stripUtf8Bom } from "./terminal.ts";
 import {
 	cycleSkillState,
 	formatSkillStateLabel,
@@ -67,9 +68,10 @@ function parsePackageSource(raw: string): {
 				?.replace(/\.git$/, "") ?? url;
 		return { type: "git", name, version: ver };
 	}
+	const normLocal = normalizeWslPath(raw).replace(/[\\/]+$/, "");
 	return {
 		type: "local",
-		name: basename(raw.replace(/\/+$/, "")) || raw,
+		name: basename(normLocal) || raw,
 	};
 }
 
@@ -80,18 +82,18 @@ function resolvePackageMetadata(
 ): { version: string; description: string } {
 	const parsed = parsePackageSource(source);
 	const candidates: string[] = [];
-	if (installedPath) candidates.push(join(installedPath, "package.json"));
+	if (installedPath) candidates.push(join(normalizeWslPath(installedPath), "package.json"));
 	if (parsed.type === "npm") {
 		candidates.push(join(agentDir, "npm", "node_modules", parsed.name, "package.json"));
 	}
 	if (parsed.type === "local") {
-		candidates.push(join(source, "package.json"));
+		candidates.push(join(normalizeWslPath(source), "package.json"));
 	}
 
 	for (const pkgPath of candidates) {
 		if (!existsSync(pkgPath)) continue;
 		try {
-			const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+			const pkg = JSON.parse(stripUtf8Bom(readFileSync(pkgPath, "utf8"))) as {
 				version?: string;
 				description?: string;
 			};
@@ -363,10 +365,12 @@ export class ExtensionsManager {
 				const meta = resolvePackageMetadata(entry.source, agentDir, entry.installedPath);
 				const key = normalizePluginMatchKey(entry.source);
 				const toolBucket = toolsByKey.get(key);
+				const lowerName = parsed.name.toLowerCase();
+				const lowerSource = entry.source.toLowerCase();
 				const isSelf =
-					parsed.name === "lazypi" ||
-					entry.source.includes("lazypi") ||
-					entry.source.includes("pi-frontend");
+					lowerName === "lazypi" ||
+					lowerSource.includes("lazypi") ||
+					lowerSource.includes("pi-frontend");
 				const id = entry.source;
 				const enabled = isSelf
 					? true

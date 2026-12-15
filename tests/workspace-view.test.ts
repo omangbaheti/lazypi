@@ -1338,8 +1338,18 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 		const rawBottom = stripAnsi(view.render(130).join("\n"));
 		assert.equal(view.getSelectedCheckpointId(), "c02");
 		assert.ok(rawBottom.includes("Second turn reply."));
+		const bottomCursor = view.getTranscriptCursor();
+		assert.ok(bottomCursor > 0);
 		view.handleInput("k");
-		assert.ok(view.getTranscriptCursor() >= 0);
+		view.render(130);
+		assert.equal(view.getTranscriptCursor(), bottomCursor - 1, "k from last line must move cursor up by 1 and NOT snap back on render");
+		view.handleInput("k");
+		view.render(130);
+		assert.equal(view.getTranscriptCursor(), bottomCursor - 2);
+		view.handleInput("j");
+		view.handleInput("j");
+		view.render(130);
+		assert.equal(view.getTranscriptCursor(), bottomCursor, "j back to last line restores bottom cursor");
 
 		view.handleInput("g");
 		view.render(130);

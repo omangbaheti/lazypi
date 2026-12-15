@@ -40,6 +40,12 @@ export interface ToolCallRecord {
 	args?: Record<string, unknown>;
 }
 
+export type RawTimelineEntry =
+	| { kind: "thinking"; text: string }
+	| { kind: "tool"; toolId: string }
+	| { kind: "assistant"; text: string }
+	| { kind: "error"; text: string; aborted?: boolean };
+
 export interface Checkpoint {
 	id: string; // e.g. "c01", "c02"
 	index: number;
@@ -57,6 +63,8 @@ export interface Checkpoint {
 	thinkingText: string;
 	tools: ToolCallRecord[];
 	diffs: FileDiffRecord[];
+	/** Chronological event stream for the Raw tab (thinking / assistant / tool / error in actual order). */
+	timeline?: RawTimelineEntry[];
 	tokensUsed?: number;
 	costUsd?: number;
 }

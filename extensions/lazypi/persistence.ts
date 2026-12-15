@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { stripUtf8Bom } from "./terminal.ts";
 import type { PersistedLazyPiConfig } from "./types.ts";
 
 export const DEFAULT_LAZYPI_CONFIG: PersistedLazyPiConfig = {
@@ -26,7 +27,7 @@ export function loadLazyPiConfig(configPath = resolveConfigPath()): PersistedLaz
 		return structuredClone(DEFAULT_LAZYPI_CONFIG);
 	}
 	try {
-		const raw = JSON.parse(readFileSync(configPath, "utf8")) as Partial<PersistedLazyPiConfig>;
+		const raw = JSON.parse(stripUtf8Bom(readFileSync(configPath, "utf8"))) as Partial<PersistedLazyPiConfig>;
 		return {
 			version: 1,
 			autoOpen: typeof raw.autoOpen === "boolean" ? raw.autoOpen : DEFAULT_LAZYPI_CONFIG.autoOpen,

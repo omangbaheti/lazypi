@@ -74,11 +74,15 @@ import {
 } from "./mouse.ts";
 import {
 	STREAM_WAVE_POSITIONS,
+	extractBracketedPasteText,
 	extractPrintableInput,
+	findPrevWordBoundary,
 	isKittyKeyRelease,
+	prevCodePointIndex,
 	PromptInput,
 	type PromptSubmitEvent,
 } from "./prompt-input.ts";
+import { getGlyphs, isWindowsTerminal } from "./terminal.ts";
 import {
 	type TranscriptAnchor,
 	type TranscriptLine,
@@ -213,6 +217,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private forkRenameIsCurrent = false;
 	private forkNameInput = "";
 	private helpOpen = false;
+	private helpScroll = 0;
 	private wasSubmenuOpen = false;
 	private dockedOverlayHeight = 0;
 	private activeSubmenuModal: ActiveSubmenuBounds | undefined;
@@ -698,10 +703,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (this.ckptFilter === "forks" && this.getActiveForkPreview()) return;
 		if (!this.isTranscriptView() || this.transcriptAnchors.length === 0) return;
 		const maxIdx = Math.max(0, this.lastOutputTotalLines - 1);
-		if (
-			(this.lastOutputMaxScroll > 0 && this.outputScroll >= this.lastOutputMaxScroll && this.transcriptCursor >= this.outputScroll) ||
-			(maxIdx > 0 && this.transcriptCursor >= maxIdx)
-		) {
+		if (maxIdx > 0 && this.transcriptCursor >= maxIdx) {
 			const lastAnchor = this.transcriptAnchors.at(-1);
 			if (lastAnchor) this.selectedCheckpointId = lastAnchor.checkpointId;
 			this.followLive = true;
@@ -752,9 +754,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			const viewEnd = Math.min(maxIdx, this.outputScroll + vh - 1);
 			this.transcriptCursor = Math.max(this.outputScroll, Math.min(viewEnd, this.transcriptCursor));
+			if (delta > 0 && this.outputScroll >= this.lastOutputMaxScroll) {
+				this.transcriptCursor = maxIdx;
+			}
+			this.followLive =
+				this.transcriptCursor >= maxIdx &&
+				(this.lastOutputMaxScroll === 0 || this.outputScroll >= this.lastOutputMaxScroll);
+		} else {
+			this.followLive =
+				this.lastOutputMaxScroll === 0 || this.outputScroll >= this.lastOutputMaxScroll;
 		}
-		this.followLive =
-			this.lastOutputMaxScroll === 0 || this.outputScroll >= this.lastOutputMaxScroll;
 		this.syncCheckpointFromTranscriptScroll();
 	}
 
@@ -1053,7 +1062,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (this.helpOpen) {
 			if (matchesKey(data, "escape") || ch === "?" || ch === "q" || matchesKey(data, "enter")) {
 				this.helpOpen = false;
+				this.helpScroll = 0;
 				this.tui.requestRender();
+				return;
+			}
+			if (ch === "j" || matchesKey(data, "down")) {
+				this.helpScroll++;
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "k" || matchesKey(data, "up")) {
+				this.helpScroll = Math.max(0, this.helpScroll - 1);
+				this.tui.requestRender();
+				return;
 			}
 			return;
 		}
@@ -1087,6 +1108,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		if (this.activeFocus === "extensions" && this.extFilterMode) {
+			const pasted = extractBracketedPasteText(data);
+			if (pasted !== undefined) {
+				const clean = pasted.replace(/\n+/g, " ");
+				if (clean) {
+					this.extFilterQuery += clean;
+					this.extCursor = 0;
+					this.tui.requestRender();
+				}
+				return;
+			}
 			if (matchesKey(data, "escape") || matchesKey(data, "enter")) {
 				this.extFilterMode = false;
 				if (matchesKey(data, "escape")) {
@@ -1096,8 +1127,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.tui.requestRender();
 				return;
 			}
+			if (matchesKey(data, "ctrl+backspace") || matchesKey(data, "ctrl+w") || data === "\x08" || data === "\x17") {
+				const cut = findPrevWordBoundary(this.extFilterQuery, this.extFilterQuery.length);
+				this.extFilterQuery = this.extFilterQuery.slice(0, cut);
+				this.extCursor = 0;
+				this.tui.requestRender();
+				return;
+			}
 			if (matchesKey(data, "backspace") || data === "\x7f") {
-				this.extFilterQuery = this.extFilterQuery.slice(0, -1);
+				this.extFilterQuery = this.extFilterQuery.slice(0, prevCodePointIndex(this.extFilterQuery, this.extFilterQuery.length));
+				this.extCursor = 0;
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "ctrl+u")) {
+				this.extFilterQuery = "";
 				this.extCursor = 0;
 				this.tui.requestRender();
 				return;
@@ -1113,6 +1157,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		// ── NAV Mode (Lazygit + Vim) ──────────────────────────────────────────
 		if (ch === "?") {
 			this.helpOpen = true;
+			this.helpScroll = 0;
 			this.tui.requestRender();
 			return;
 		}
@@ -1127,7 +1172,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.callbacks.onToggleZen();
 			return;
 		}
-		if (ch === "Q") {
+		if (ch === "Q" || matchesKey(data, "alt+l")) {
 			this.callbacks.onDisableLazyPi?.();
 			return;
 		}
@@ -1203,7 +1248,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const pinned = this.checkpoints.togglePin(cur.id);
 				if (pinned !== undefined) {
 					this.callbacks.onPinCheckpoint(cur.id, pinned);
-					this.showToast(`${cur.id} ${pinned ? "pinned ★" : "unpinned"}`);
+					this.showToast(`${cur.id} ${pinned ? `pinned ${getGlyphs().star}` : "unpinned"}`);
 				}
 			}
 			return;
@@ -1962,8 +2007,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.tui.requestRender();
 			return;
 		}
+		const pasted = extractBracketedPasteText(data);
+		if (pasted !== undefined) {
+			const clean = pasted.replace(/\n+/g, " ");
+			if (clean) {
+				this.forkNameInput += clean;
+				this.tui.requestRender();
+			}
+			return;
+		}
+		if (matchesKey(data, "ctrl+backspace") || matchesKey(data, "ctrl+w") || data === "\x08" || data === "\x17") {
+			const cut = findPrevWordBoundary(this.forkNameInput, this.forkNameInput.length);
+			this.forkNameInput = this.forkNameInput.slice(0, cut);
+			this.tui.requestRender();
+			return;
+		}
 		if (matchesKey(data, "backspace") || data === "\x7f") {
-			this.forkNameInput = this.forkNameInput.slice(0, -1);
+			this.forkNameInput = this.forkNameInput.slice(0, prevCodePointIndex(this.forkNameInput, this.forkNameInput.length));
 			this.tui.requestRender();
 			return;
 		}
@@ -2008,8 +2068,31 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.tui.requestRender();
 			return;
 		}
+		const pasted = extractBracketedPasteText(data);
+		if (pasted !== undefined) {
+			const clean = pasted.replace(/\n+/g, " ");
+			if (clean) {
+				this.quickJumpQuery += clean;
+				this.quickJumpIdx = 0;
+				this.tui.requestRender();
+			}
+			return;
+		}
+		if (matchesKey(data, "ctrl+backspace") || matchesKey(data, "ctrl+w") || data === "\x08" || data === "\x17") {
+			const cut = findPrevWordBoundary(this.quickJumpQuery, this.quickJumpQuery.length);
+			this.quickJumpQuery = this.quickJumpQuery.slice(0, cut);
+			this.quickJumpIdx = 0;
+			this.tui.requestRender();
+			return;
+		}
 		if (matchesKey(data, "backspace") || data === "\x7f") {
-			this.quickJumpQuery = this.quickJumpQuery.slice(0, -1);
+			this.quickJumpQuery = this.quickJumpQuery.slice(0, prevCodePointIndex(this.quickJumpQuery, this.quickJumpQuery.length));
+			this.quickJumpIdx = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+u")) {
+			this.quickJumpQuery = "";
 			this.quickJumpIdx = 0;
 			this.tui.requestRender();
 			return;
@@ -2653,7 +2736,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.helpOpen) {
-					compositeHelpModal(screen, safeWidth, termHeight, this.hitRegions, this.panelRects);
+					compositeHelpModal(screen, safeWidth, termHeight, this.hitRegions, this.panelRects, this.helpScroll);
 				}
 			}
 		}
@@ -3004,11 +3087,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		} else if (filtered.length === 0) {
 			ckptBody.push(paint(" No checkpoints yet", PALETTE.inkMuted));
 		} else {
+			const g = getGlyphs();
 			for (let i = 0; i < visibleItems; i++) {
 				const ckpt = filtered[this.ckptScroll + i];
 				if (!ckpt) break;
 				const isSel = ckpt.id === selectedCkpt?.id;
-				const mark = ckpt.streaming ? "◆" : ckpt.pinned ? "★" : " ";
+				const mark = ckpt.streaming ? g.diamond : ckpt.pinned ? g.star : " ";
 
 				if (isSel && isFocused) {
 					const rawLine = ` ${mark}${ckpt.id}  ${ckpt.title}`;
@@ -3016,17 +3100,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					ckptBody.push(`${PALETTE.inverse}${PALETTE.bold}${fitted}${PALETTE.reset}`);
 				} else if (isSel) {
 					const markColored = ckpt.streaming
-						? paint("◆", PALETTE.success)
+						? paint(g.diamond, PALETTE.success)
 						: ckpt.pinned
-							? paint("★", PALETTE.accent)
+							? paint(g.star, PALETTE.accent)
 							: " ";
 					const row = `${paint("▌", PALETTE.accent)}${markColored}${paint(ckpt.id, PALETTE.accent, PALETTE.bold)}  ${paint(ckpt.title, PALETTE.ink, PALETTE.bold)}`;
 					ckptBody.push(padRight(truncateToWidth(row, ckptInnerW, "…"), ckptInnerW));
 				} else {
 					const markColored = ckpt.streaming
-						? paint("◆", PALETTE.success)
+						? paint(g.diamond, PALETTE.success)
 						: ckpt.pinned
-							? paint("★", PALETTE.accent)
+							? paint(g.star, PALETTE.accent)
 							: " ";
 					const hashColor = ckpt.streaming ? PALETTE.success : PALETTE.info;
 					const row = ` ${markColored}${paint(ckpt.id, hashColor)}  ${paint(ckpt.title, PALETTE.ink)}`;
@@ -3298,7 +3382,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				? `${effectiveCkpt ? `${effectiveCkpt.id} · ` : ""}${this.contextSelectedIdx + 1}/${this.lastContextItems.length} items`
 				: undefined;
 		const ckptLabel = forkPreview
-			? `⑂ ${forkPreview.node.name}`
+			? `${getGlyphs().fork} ${forkPreview.node.name}`
 			: (this.selectedCheckpointId ?? selectedCkpt?.id ?? "");
 		const cursorBottomTag =
 			this.isTranscriptView() && this.lastOutputTotalLines > 0
@@ -3417,7 +3501,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 		if (forkPreview) {
 			rawContentLines.push({
-				line: `  ${paint("⑂ FORK PREVIEW", PALETTE.accent, PALETTE.bold)}  ${paint(forkPreview.node.name, PALETTE.ink, PALETTE.bold)} ${paint(`(${forkPreview.node.messageCount}m · Enter switch · r rename)`, PALETTE.inkMuted)}`,
+				line: `  ${paint(`${getGlyphs().fork} FORK PREVIEW`, PALETTE.accent, PALETTE.bold)}  ${paint(forkPreview.node.name, PALETTE.ink, PALETTE.bold)} ${paint(`(${forkPreview.node.messageCount}m · Enter switch · r rename)`, PALETTE.inkMuted)}`,
 			});
 			rawContentLines.push({
 				line: `  ${paint("─".repeat(Math.max(4, width - 4)), PALETTE.border)}`,
@@ -3552,9 +3636,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	private applyTranscriptCursorMarker(line: string, width: number, focused: boolean): string {
+		const caret = getGlyphs().caretRight;
 		const marker = focused
-			? paint("▸", PALETTE.accent, PALETTE.bold)
-			: paint("▸", PALETTE.inkMuted);
+			? paint(caret, PALETTE.accent, PALETTE.bold)
+			: paint(caret, PALETTE.inkMuted);
 		if (line.startsWith(" ")) {
 			return padRight(`${marker}${line.slice(1)}`, width);
 		}
@@ -3575,14 +3660,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 		let items: string[];
 		if (this.activeFocus === "prompt") {
+			const g = getGlyphs();
+			const wt = isWindowsTerminal();
 			items =
 				width < 76
-					? [k("Esc", "nav", true), k("Tab", "complete"), k("⏎", "send"), k("Ctrl+\\", "zen")]
+					? [k("Esc", "nav", true), k("Tab", "complete"), k(g.returnKey, "send"), k("Ctrl+\\", "zen")]
 					: [
 							k("Esc", "nav", true),
 							k("Tab", "complete"),
 							k("Enter", "send"),
-							k("Alt+Enter", "queue"),
+							wt ? k("Ctrl+J", "newline") : k("Alt+Enter", "queue"),
 							k("/", "fuzzy cmd"),
 							k("@", `file / ${ckptRef}`),
 							k("Ctrl+\\", "zen"),

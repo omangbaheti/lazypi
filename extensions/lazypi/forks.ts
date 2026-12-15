@@ -1,14 +1,16 @@
 import { basename, resolve } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import { CheckpointStore } from "./checkpoints.ts";
+import { normalizeWslPath } from "./terminal.ts";
 import type { Checkpoint, ForkTreeNode } from "./types.ts";
 
 function normalizeSessionPath(p: string | undefined): string {
 	if (!p) return "";
+	const normalized = normalizeWslPath(p);
 	try {
-		return resolve(p);
+		return resolve(normalized);
 	} catch {
-		return p;
+		return normalized;
 	}
 }
 

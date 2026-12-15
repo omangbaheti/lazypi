@@ -5,6 +5,7 @@ import type { TranscriptMarkdownRenderer } from "./markdown.ts";
 import { formatMcpExposureShort } from "./mcp-store.ts";
 import { readFileHead } from "./skill-groups.ts";
 import { formatSkillStateLabel } from "./supi-skills-store.ts";
+import { getGlyphs, normalizeLineEndings, stripUtf8Bom } from "./terminal.ts";
 import type {
 	ExtensionsTab,
 	HitRegion,
@@ -129,9 +130,10 @@ export function readSkillMarkdownBody(
 	}
 	const raw = readFileHead(filePath, 65536);
 	if (raw === undefined) return undefined;
+	const normalized = normalizeLineEndings(stripUtf8Bom(raw));
 	// Strip leading YAML frontmatter (`--- ... ---`) so the reader jumps straight to the skill content
-	const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
-	const content = body || raw.trim();
+	const body = normalized.replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
+	const content = body || normalized.trim();
 	if (cache.size >= 64) {
 		const firstKey = cache.keys().next().value;
 		if (firstKey !== undefined) cache.delete(firstKey);
@@ -199,7 +201,7 @@ export function renderExtensionsPane(options: {
 		});
 		return {
 			lines: renderBoxPane({
-				title: `▸ [3] Skills - Plugins - MCP`,
+				title: `${getGlyphs().caretRight} [3] Skills - Plugins - MCP`,
 				rightLabel: `${counts.enabledSkills}/${counts.totalSkills} · b`,
 				width,
 				height: 1,
@@ -401,7 +403,7 @@ export function renderExtensionsPane(options: {
 			const isSelRow = itemIdx === extCursor;
 			const isCur = isFocused && isSelRow;
 			const state = item.state ?? (item.enabled ? "enabled" : "disabled");
-			const glyphPlain = state === "enabled" ? "●" : state === "model-disabled" ? "◐" : "○";
+			const glyphPlain = state === "enabled" ? "●" : state === "model-disabled" ? getGlyphs().modelOff : "○";
 			const grpColor = item.groupColor ?? PALETTE.info;
 			const grpLabel = item.group ?? "local";
 			const srcBadge =
@@ -477,7 +479,7 @@ export function renderExtensionsPane(options: {
 			if (!item) break;
 			const isSelRow = realIdx === extCursor;
 			const isCur = isFocused && isSelRow;
-			const glyphPlain = !item.enabled ? "○" : item.mcpConnected ? "●" : "◐";
+			const glyphPlain = !item.enabled ? "○" : item.mcpConnected ? "●" : getGlyphs().modelOff;
 			const toolCount = item.mcpToolCount ?? 0;
 			const enabledToolCount = item.mcpEnabledToolCount ?? 0;
 			const expTag = item.mcpExposure ? formatMcpExposureShort(item.mcpExposure) : "cm";
@@ -658,7 +660,7 @@ export function renderExtensionInspector(options: {
 			lines.push("", paint("  No skill selected.", PALETTE.inkMuted));
 		} else {
 			const st = full.state ?? (full.enabled ? "enabled" : "disabled");
-			const stGlyph = st === "enabled" ? "●" : st === "model-disabled" ? "◐" : "○";
+			const stGlyph = st === "enabled" ? "●" : st === "model-disabled" ? getGlyphs().modelOff : "○";
 			const stColor =
 				st === "enabled"
 					? PALETTE.success
@@ -699,7 +701,7 @@ export function renderExtensionInspector(options: {
 				`  ${paint("sort    ", PALETTE.inkMuted)}${paint(sortMode === "group" ? "By Group" : "Alphabetical (A-Z)", PALETTE.ink)}`,
 				`  ${paint("path    ", PALETTE.inkMuted)}${paint(full.filePath || "(runtime)", PALETTE.inkMuted)}`,
 				"",
-				`  ${paint("Space", PALETTE.accent, PALETTE.bold)} ${paint("cycle ● Visible (model catalog) → ◐ Model-off (/skill only) → ○ Disabled", PALETTE.inkMuted)}`,
+				`  ${paint("Space", PALETTE.accent, PALETTE.bold)} ${paint(`cycle ● Visible (model catalog) → ${getGlyphs().modelOff} Model-off (/skill only) → ○ Disabled`, PALETTE.inkMuted)}`,
 				`  ${paint("Enter", PALETTE.accent, PALETTE.bold)} ${paint("read skill (j/k scroll · Esc back) · ", PALETTE.inkMuted)}${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("scope · ", PALETTE.inkMuted)}${paint("s", PALETTE.accent, PALETTE.bold)} ${paint("sort · ", PALETTE.inkMuted)}${paint("u", PALETTE.accent, PALETTE.bold)} ${paint("unset", PALETTE.inkMuted)}`,
 			);
 
@@ -798,7 +800,7 @@ export function renderExtensionInspector(options: {
 			? paint("○ disabled", PALETTE.danger, PALETTE.bold)
 			: full.connected
 				? paint("● connected", PALETTE.success, PALETTE.bold)
-				: paint("◐ enabled (reload to connect)", PALETTE.accent, PALETTE.bold);
+				: paint(`${getGlyphs().modelOff} enabled (reload to connect)`, PALETTE.accent, PALETTE.bold);
 		const expBadge = paint(`[${full.exposure}]`, PALETTE.info, PALETTE.bold);
 
 		const headerLines: string[] = [

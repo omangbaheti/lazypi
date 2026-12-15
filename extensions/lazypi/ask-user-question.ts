@@ -6,6 +6,8 @@
  * cleanly whether or not `rpiv-ask-user-question` is installed.
  */
 
+import { getGlyphs, normalizeLineEndings } from "./terminal.ts";
+
 export const ASK_USER_QUESTION_TOOL_NAME = "ask_user_question";
 
 export const ASK_USER_PROMPT_EVENT = "rpiv:ask-user:prompt";
@@ -161,7 +163,7 @@ function formatSingleAnswerValue(answer: AskUserAnswerDetail | undefined): strin
 }
 
 function stripPreviewFences(preview: string): string[] {
-	const lines = preview.split("\n");
+	const lines = normalizeLineEndings(preview).split("\n");
 	const start = lines[0]?.trim().startsWith("```") ? 1 : 0;
 	const end =
 		lines.length > start && lines[lines.length - 1]?.trim() === "```"
@@ -190,13 +192,15 @@ export function formatAskUserResult(
 	fallbackText: string,
 	isError: boolean,
 ): FormattedAskUserResult {
-	const firstLine = firstNonEmptyTrimmed(fallbackText) ?? "done";
+	const g = getGlyphs();
+	const cleanFallback = normalizeLineEndings(fallbackText);
+	const firstLine = firstNonEmptyTrimmed(cleanFallback) ?? "done";
 
 	const parsed = isQuestionnaireDetails(details) ? details : undefined;
 	if (isError || parsed?.error) {
 		return {
-			summary: `✗ ${truncateText(firstLine, 38)}`,
-			output: fallbackText || firstLine,
+			summary: `${g.cross} ${truncateText(firstLine, 38)}`,
+			output: cleanFallback || firstLine,
 			cancelled: false,
 		};
 	}
@@ -204,25 +208,25 @@ export function formatAskUserResult(
 	if (!parsed) {
 		if (firstLine.startsWith(DECLINE_PREFIX)) {
 			return {
-				summary: "✗ no answer",
-				output: "✗ no answer",
+				summary: `${g.cross} no answer`,
+				output: `${g.cross} no answer`,
 				cancelled: true,
 			};
 		}
 		return {
-			summary: `✓ ${truncateText(firstLine, 38)}`,
-			output: fallbackText || firstLine,
+			summary: `${g.check} ${truncateText(firstLine, 38)}`,
+			output: cleanFallback || firstLine,
 			cancelled: false,
 		};
 	}
 
 	if (parsed.cancelled) {
-		const outLines = ["✗ no answer"];
+		const outLines = [`${g.cross} no answer`];
 		if (parsed.globalNote?.trim()) {
-			outLines.push(`✎ ${parsed.globalNote.trim()}`);
+			outLines.push(`${g.pencil} ${parsed.globalNote.trim()}`);
 		}
 		return {
-			summary: "✗ no answer",
+			summary: `${g.cross} no answer`,
 			output: outLines.join("\n"),
 			cancelled: true,
 		};
@@ -238,20 +242,20 @@ export function formatAskUserResult(
 		const ansText = formatSingleAnswerValue(ans);
 		const qText = q?.question || ans?.question;
 		if (qText) lines.push(qText);
-		lines.push(`✓ ${ansText}`);
+		lines.push(`${g.check} ${ansText}`);
 		if (ans?.preview?.trim()) {
 			for (const pl of stripPreviewFences(ans.preview).slice(0, 6)) {
 				lines.push(`│ ${pl}`);
 			}
 		}
 		if (ans?.notes?.trim()) {
-			lines.push(`✎ ${ans.notes.trim()}`);
+			lines.push(`${g.pencil} ${ans.notes.trim()}`);
 		}
 		if (parsed.globalNote?.trim()) {
-			lines.push(`✎ ${parsed.globalNote.trim()}`);
+			lines.push(`${g.pencil} ${parsed.globalNote.trim()}`);
 		}
 		return {
-			summary: `✓ ${truncateText(ansText, 38)}`,
+			summary: `${g.check} ${truncateText(ansText, 38)}`,
 			output: lines.join("\n"),
 			cancelled: false,
 		};
@@ -268,7 +272,7 @@ export function formatAskUserResult(
 			answeredCount++;
 			compactPairs.push(`${header}: ${ansText}`);
 		}
-		lines.push(`${header}: ${ans ? `✓ ${ansText}` : "○ not answered"}`);
+		lines.push(`${header}: ${ans ? `${g.check} ${ansText}` : "○ not answered"}`);
 		const qText = q?.question || ans?.question;
 		if (qText) lines.push(`  ${qText}`);
 		if (ans?.preview?.trim()) {
@@ -277,18 +281,18 @@ export function formatAskUserResult(
 			}
 		}
 		if (ans?.notes?.trim()) {
-			lines.push(`  ✎ ${ans.notes.trim()}`);
+			lines.push(`  ${g.pencil} ${ans.notes.trim()}`);
 		}
 	}
 	if (parsed.globalNote?.trim()) {
-		lines.push(`✎ ${parsed.globalNote.trim()}`);
+		lines.push(`${g.pencil} ${parsed.globalNote.trim()}`);
 	}
 
 	const compactJoined = compactPairs.join(" · ");
 	const summary =
 		compactJoined.length > 0 && compactJoined.length <= 40
-			? `✓ ${compactJoined}`
-			: `✓ ${answeredCount}/${totalQuestions} answered`;
+			? `${g.check} ${compactJoined}`
+			: `${g.check} ${answeredCount}/${totalQuestions} answered`;
 
 	return {
 		summary,

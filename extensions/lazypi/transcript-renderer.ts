@@ -3,7 +3,8 @@ import { PALETTE, fillRow, formatRelativeAge, padRight, paint, wrapPlain } from 
 import { isAskUserQuestionTool } from "./ask-user-question.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
 import { highlightRawToolArgs, highlightRawToolOutput } from "./raw-highlight.ts";
-import type { Checkpoint, DiffHunkLine, FileDiffRecord, ToolCallRecord } from "./types.ts";
+import { getGlyphs } from "./terminal.ts";
+import type { Checkpoint, DiffHunkLine, FileDiffRecord, RawTimelineEntry, ToolCallRecord } from "./types.ts";
 
 export interface TranscriptLine {
 	line: string;
@@ -64,7 +65,7 @@ function wrapPlainTextChunks(text: string, maxWidth: number): string[] {
 }
 
 export function wrapDiffLine(dl: DiffHunkLine, width: number, gutterWidth = 4): string[] {
-	const expanded = dl.text.replace(/\t/g, "  ");
+	const expanded = dl.text.replace(/\r/g, "").replace(/\t/g, "  ");
 	if (dl.kind === "hunk") {
 		const chunks = wrapPlainTextChunks(expanded, Math.max(6, width - 2));
 		return chunks.map((chunk) => padRight(`  ${paint(chunk, PALETTE.info)}`, width));
@@ -120,6 +121,7 @@ function getActiveRunningTool(ckpt: Checkpoint): ToolCallRecord | undefined {
 
 interface CachedBody {
 	width: number;
+	glyphSig: string;
 	streaming: boolean;
 	livePhase: Checkpoint["livePhase"];
 	userPrompt: string;
@@ -145,6 +147,7 @@ interface RawToolSnapshot {
 
 interface CachedRawBody {
 	width: number;
+	glyphSig: string;
 	streaming: boolean;
 	livePhase: Checkpoint["livePhase"];
 	userPrompt: string;
@@ -154,6 +157,7 @@ interface CachedRawBody {
 	tokensUsed: number | undefined;
 	costUsd: number | undefined;
 	tools: RawToolSnapshot[];
+	timeline: RawTimelineEntry[];
 	lines: TranscriptLine[];
 }
 
@@ -181,14 +185,22 @@ function snapshotRawTools(tools: readonly ToolCallRecord[]): RawToolSnapshot[] {
 	}));
 }
 
+function snapshotTimeline(timeline: readonly RawTimelineEntry[] | undefined): RawTimelineEntry[] {
+	if (!timeline || timeline.length === 0) return [];
+	return timeline.map((e) => ({ ...e }));
+}
+
 function matchesCachedRawBody(
 	cached: CachedRawBody,
 	ckpt: Checkpoint,
 	width: number,
+	glyphSig: string,
 	toolSnaps: readonly RawToolSnapshot[],
+	timelineSnaps: readonly RawTimelineEntry[],
 ): boolean {
 	if (
 		cached.width !== width ||
+		cached.glyphSig !== glyphSig ||
 		cached.streaming !== ckpt.streaming ||
 		cached.livePhase !== ckpt.livePhase ||
 		cached.userPrompt !== ckpt.userPrompt ||
@@ -197,9 +209,21 @@ function matchesCachedRawBody(
 		cached.thinkingText !== ckpt.thinkingText ||
 		cached.tokensUsed !== ckpt.tokensUsed ||
 		cached.costUsd !== ckpt.costUsd ||
-		cached.tools.length !== toolSnaps.length
+		cached.tools.length !== toolSnaps.length ||
+		cached.timeline.length !== timelineSnaps.length
 	) {
 		return false;
+	}
+	for (let i = 0; i < timelineSnaps.length; i++) {
+		const a = cached.timeline[i]!;
+		const b = timelineSnaps[i]!;
+		if (a.kind !== b.kind) return false;
+		if (a.kind === "tool" && b.kind === "tool") {
+			if (a.toolId !== b.toolId) return false;
+		} else if (a.kind !== "tool" && b.kind !== "tool") {
+			if (a.text !== b.text) return false;
+			if (a.kind === "error" && b.kind === "error" && a.aborted !== b.aborted) return false;
+		}
 	}
 	for (let i = 0; i < toolSnaps.length; i++) {
 		const a = cached.tools[i]!;
@@ -224,10 +248,12 @@ function matchesCachedBody(
 	cached: CachedBody,
 	ckpt: Checkpoint,
 	width: number,
+	glyphSig: string,
 	activeTool: ToolCallRecord | undefined,
 ): boolean {
 	return (
 		cached.width === width &&
+		cached.glyphSig === glyphSig &&
 		cached.streaming === ckpt.streaming &&
 		cached.livePhase === ckpt.livePhase &&
 		cached.userPrompt === ckpt.userPrompt &&
@@ -325,7 +351,8 @@ export class TranscriptSectionCache {
 			dAdd += ckpt.diffs[i]!.added;
 			dDel += ckpt.diffs[i]!.removed;
 		}
-		const glyph = ckpt.pinned ? "★ " : ckpt.streaming ? "◆ " : "";
+		const g = getGlyphs();
+		const glyph = ckpt.pinned ? `${g.star} ` : ckpt.streaming ? `${g.diamond} ` : "";
 
 		const idPaint = isCurrent
 			? paint(`${glyph}${ckpt.id}`, PALETTE.accent, PALETTE.bold)
@@ -372,9 +399,11 @@ export class TranscriptSectionCache {
 		width: number,
 		markdown: TranscriptMarkdownRenderer,
 	): TranscriptLine[] {
+		const g = getGlyphs();
+		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}`;
 		const activeTool = getActiveRunningTool(ckpt);
 		const cached = this.bodyCache.get(ckpt.id);
-		if (cached && matchesCachedBody(cached, ckpt, width, activeTool)) {
+		if (cached && matchesCachedBody(cached, ckpt, width, glyphSig, activeTool)) {
 			return cached.lines;
 		}
 
@@ -383,8 +412,8 @@ export class TranscriptSectionCache {
 
 		if (hasPrompt) {
 			const wrappedPrompt = wrapPlain(ckpt.userPrompt, Math.max(10, width - 6));
-			const bar = paint("  ▎", PALETTE.accent, PALETTE.bold);
-			const promptChevron = paint("❯ ", PALETTE.accent, PALETTE.bold);
+			const bar = paint(`  ${g.leftBarThin}`, PALETTE.accent, PALETTE.bold);
+			const promptChevron = paint(`${g.promptChevron} `, PALETTE.accent, PALETTE.bold);
 			for (let i = 0; i < Math.min(6, wrappedPrompt.length); i++) {
 				const lead = i === 0 ? promptChevron : "  ";
 				lines.push({
@@ -398,7 +427,7 @@ export class TranscriptSectionCache {
 		if (ckpt.summary) {
 			for (const l of wrapPlain(ckpt.summary, Math.max(10, width - 6))) {
 				lines.push({
-					line: `  ${paint("▎", PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
+					line: `  ${paint(g.leftBarThin, PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
 					checkpointId: ckpt.id,
 				});
 			}
@@ -417,7 +446,7 @@ export class TranscriptSectionCache {
 			if (phase === "thinking" && ckpt.thinkingText) {
 				if (ckpt.assistantText) lines.push({ line: "", checkpointId: ckpt.id });
 				lines.push({
-					line: `  ${paint("◆ Thinking…", PALETTE.accent, PALETTE.bold)}`,
+					line: `  ${paint(`${g.diamond} Thinking…`, PALETTE.accent, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 				const thoughtLines = wrapPlain(ckpt.thinkingText, Math.max(10, width - 6)).slice(-3);
@@ -429,7 +458,7 @@ export class TranscriptSectionCache {
 				}
 			} else if (phase === "waiting_user") {
 				lines.push({
-					line: `  ${paint("◆ Waiting for your answer…", PALETTE.accent, PALETTE.bold)}`,
+					line: `  ${paint(`${g.diamond} Waiting for your answer…`, PALETTE.accent, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 				if (activeTool && isAskUserQuestionTool(activeTool.name)) {
@@ -444,20 +473,20 @@ export class TranscriptSectionCache {
 				}
 			} else if (phase === "tool") {
 				const liveLabel = activeTool
-					? `◆ Running ${activeTool.name}${activeTool.target && activeTool.target !== activeTool.name ? ` ${activeTool.target}` : ""}…`
-					: "◆ Running tool…";
+					? `${g.diamond} Running ${activeTool.name}${activeTool.target && activeTool.target !== activeTool.name ? ` ${activeTool.target}` : ""}…`
+					: `${g.diamond} Running tool…`;
 				lines.push({
 					line: `  ${paint(liveLabel, PALETTE.info, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 			} else if (ckpt.assistantText) {
 				lines.push({
-					line: `  ${paint("◆ Streaming…", PALETTE.success)}`,
+					line: `  ${paint(`${g.diamond} Streaming…`, PALETTE.success)}`,
 					checkpointId: ckpt.id,
 				});
 			} else {
 				lines.push({
-					line: `  ${paint("◆ Generating response…", PALETTE.success, PALETTE.bold)}`,
+					line: `  ${paint(`${g.diamond} Generating response…`, PALETTE.success, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 			}
@@ -469,6 +498,7 @@ export class TranscriptSectionCache {
 		}
 		this.bodyCache.set(ckpt.id, {
 			width,
+			glyphSig,
 			streaming: ckpt.streaming,
 			livePhase: ckpt.livePhase,
 			userPrompt: ckpt.userPrompt,
@@ -488,9 +518,12 @@ export class TranscriptSectionCache {
 		width: number,
 		markdown: TranscriptMarkdownRenderer,
 	): TranscriptLine[] {
+		const g = getGlyphs();
+		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}${g.check}${g.cross}`;
 		const toolSnaps = snapshotRawTools(ckpt.tools);
+		const timelineSnaps = snapshotTimeline(ckpt.timeline);
 		const cached = this.rawBodyCache.get(ckpt.id);
-		if (cached && matchesCachedRawBody(cached, ckpt, width, toolSnaps)) {
+		if (cached && matchesCachedRawBody(cached, ckpt, width, glyphSig, toolSnaps, timelineSnaps)) {
 			return cached.lines;
 		}
 
@@ -510,8 +543,8 @@ export class TranscriptSectionCache {
 
 		if (ckpt.userPrompt.trim().length > 0) {
 			const wrappedPrompt = wrapPlain(ckpt.userPrompt, innerWrapW);
-			const bar = paint("  ▎", PALETTE.accent, PALETTE.bold);
-			const promptChevron = paint("❯ ", PALETTE.accent, PALETTE.bold);
+			const bar = paint(`  ${g.leftBarThin}`, PALETTE.accent, PALETTE.bold);
+			const promptChevron = paint(`${g.promptChevron} `, PALETTE.accent, PALETTE.bold);
 			for (let i = 0; i < wrappedPrompt.length; i++) {
 				const lead = i === 0 ? promptChevron : "  ";
 				lines.push({
@@ -525,42 +558,41 @@ export class TranscriptSectionCache {
 		if (ckpt.summary) {
 			for (const l of wrapPlain(ckpt.summary, innerWrapW)) {
 				lines.push({
-					line: `  ${paint("▎", PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
+					line: `  ${paint(g.leftBarThin, PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
 					checkpointId: ckpt.id,
 				});
 			}
 			lines.push({ line: "", checkpointId: ckpt.id });
 		}
 
-		if (ckpt.thinkingText) {
+		const pushThinkingBlock = (text: string) => {
+			if (!text) return;
 			lines.push({
-				line: `  ${paint("◆ THINKING", PALETTE.accent, PALETTE.bold)}`,
+				line: `  ${paint(`${g.diamond} THINKING`, PALETTE.accent, PALETTE.bold)}`,
 				checkpointId: ckpt.id,
 			});
-			for (const tl of wrapPlain(ckpt.thinkingText, innerWrapW)) {
+			for (const tl of wrapPlain(text, innerWrapW)) {
 				lines.push({
 					line: `  ${paint("│", PALETTE.border)} ${paint(tl, PALETTE.inkMuted, PALETTE.italic)}`,
 					checkpointId: ckpt.id,
 				});
 			}
 			lines.push({ line: "", checkpointId: ckpt.id });
-		}
+		};
 
-		for (let idx = 0; idx < ckpt.tools.length; idx++) {
-			const tool = ckpt.tools[idx]!;
-			const snap = toolSnaps[idx]!;
+		const pushToolBlock = (tool: ToolCallRecord, snap: RawToolSnapshot) => {
 			const statusColor = getToolStatusColor(tool.status);
 			const isAsk = isAskUserQuestionTool(tool.name);
 			const displayName = isAsk ? "Ask" : tool.name;
 			const nameColor = isAsk ? PALETTE.accent : PALETTE.info;
 			const glyph =
 				tool.status === "error"
-					? "✗"
+					? g.cross
 					: tool.status === "cancelled"
 						? "○"
 						: tool.status === "running"
-							? "◆"
-							: "✓";
+							? g.diamond
+							: g.check;
 			const dur = tool.durationMs !== undefined ? ` · ${tool.durationMs}ms` : "";
 			const railColor =
 				tool.status === "error"
@@ -611,17 +643,73 @@ export class TranscriptSectionCache {
 				});
 			}
 			lines.push({ line: "", checkpointId: ckpt.id });
-		}
+		};
 
-		if (ckpt.assistantText) {
+		const pushAssistantBlock = (text: string, isTrailing: boolean) => {
+			if (!text) return;
 			lines.push({
-				line: `  ${paint("◆ ASSISTANT", PALETTE.success, PALETTE.bold)}`,
+				line: `  ${paint(`${g.diamond} ASSISTANT`, PALETTE.success, PALETTE.bold)}`,
 				checkpointId: ckpt.id,
 			});
-			const mdLines = markdown.render(ckpt.assistantText, width, 2, ckpt.streaming);
+			const mdLines = markdown.render(text, width, 2, ckpt.streaming && isTrailing);
 			for (const ml of mdLines) {
 				lines.push({ line: ml, checkpointId: ckpt.id });
 			}
+			if (!isTrailing) lines.push({ line: "", checkpointId: ckpt.id });
+		};
+
+		const pushErrorBlock = (text: string, aborted?: boolean) => {
+			if (!text) return;
+			const title = aborted ? `${g.diamond} ABORTED` : `${g.diamond} ERROR`;
+			const color = aborted ? PALETTE.inkMuted : PALETTE.danger;
+			lines.push({
+				line: `  ${paint(title, color, PALETTE.bold)}`,
+				checkpointId: ckpt.id,
+			});
+			for (const el of wrapPlain(text, innerWrapW)) {
+				lines.push({
+					line: `  ${paint("│", color)} ${paint(el, color)}`,
+					checkpointId: ckpt.id,
+				});
+			}
+			lines.push({ line: "", checkpointId: ckpt.id });
+		};
+
+		if (timelineSnaps.length > 0) {
+			const toolById = new Map<string, { tool: ToolCallRecord; snap: RawToolSnapshot }>();
+			for (let idx = 0; idx < ckpt.tools.length; idx++) {
+				const tool = ckpt.tools[idx]!;
+				toolById.set(tool.id, { tool, snap: toolSnaps[idx]! });
+			}
+			const renderedToolIds = new Set<string>();
+			for (let i = 0; i < timelineSnaps.length; i++) {
+				const entry = timelineSnaps[i]!;
+				if (entry.kind === "thinking") {
+					pushThinkingBlock(entry.text);
+				} else if (entry.kind === "tool") {
+					const pair = toolById.get(entry.toolId);
+					if (pair && !renderedToolIds.has(entry.toolId)) {
+						renderedToolIds.add(entry.toolId);
+						pushToolBlock(pair.tool, pair.snap);
+					}
+				} else if (entry.kind === "assistant") {
+					pushAssistantBlock(entry.text, i === timelineSnaps.length - 1);
+				} else if (entry.kind === "error") {
+					pushErrorBlock(entry.text, entry.aborted);
+				}
+			}
+			for (let idx = 0; idx < ckpt.tools.length; idx++) {
+				const tool = ckpt.tools[idx]!;
+				if (!renderedToolIds.has(tool.id)) {
+					pushToolBlock(tool, toolSnaps[idx]!);
+				}
+			}
+		} else {
+			pushThinkingBlock(ckpt.thinkingText);
+			for (let idx = 0; idx < ckpt.tools.length; idx++) {
+				pushToolBlock(ckpt.tools[idx]!, toolSnaps[idx]!);
+			}
+			pushAssistantBlock(ckpt.assistantText, true);
 		}
 
 		if (ckpt.streaming) {
@@ -629,30 +717,30 @@ export class TranscriptSectionCache {
 			const activeTool = getActiveRunningTool(ckpt);
 			if (phase === "waiting_user") {
 				lines.push({
-					line: `  ${paint("◆ Waiting for your answer…", PALETTE.accent, PALETTE.bold)}`,
+					line: `  ${paint(`${g.diamond} Waiting for your answer…`, PALETTE.accent, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 			} else if (phase === "tool") {
 				const liveLabel = activeTool
-					? `◆ Running ${activeTool.name}${activeTool.target && activeTool.target !== activeTool.name ? ` ${activeTool.target}` : ""}…`
-					: "◆ Running tool…";
+					? `${g.diamond} Running ${activeTool.name}${activeTool.target && activeTool.target !== activeTool.name ? ` ${activeTool.target}` : ""}…`
+					: `${g.diamond} Running tool…`;
 				lines.push({
 					line: `  ${paint(liveLabel, PALETTE.info, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 			} else if (phase === "thinking") {
 				lines.push({
-					line: `  ${paint("◆ Thinking…", PALETTE.accent, PALETTE.bold)}`,
+					line: `  ${paint(`${g.diamond} Thinking…`, PALETTE.accent, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 			} else if (ckpt.assistantText) {
 				lines.push({
-					line: `  ${paint("◆ Streaming…", PALETTE.success)}`,
+					line: `  ${paint(`${g.diamond} Streaming…`, PALETTE.success)}`,
 					checkpointId: ckpt.id,
 				});
 			} else {
 				lines.push({
-					line: `  ${paint("◆ Generating response…", PALETTE.success, PALETTE.bold)}`,
+					line: `  ${paint(`${g.diamond} Generating response…`, PALETTE.success, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 			}
@@ -664,6 +752,7 @@ export class TranscriptSectionCache {
 		}
 		this.rawBodyCache.set(ckpt.id, {
 			width,
+			glyphSig,
 			streaming: ckpt.streaming,
 			livePhase: ckpt.livePhase,
 			userPrompt: ckpt.userPrompt,
@@ -673,6 +762,7 @@ export class TranscriptSectionCache {
 			tokensUsed: ckpt.tokensUsed,
 			costUsd: ckpt.costUsd,
 			tools: toolSnaps,
+			timeline: timelineSnaps,
 			lines,
 		});
 		return lines;
@@ -683,15 +773,39 @@ export function formatRawCheckpointText(ckpt: Checkpoint): string {
 	const parts: string[] = [`${ckpt.id} · ${ckpt.title}`];
 	if (ckpt.userPrompt.trim()) parts.push(`USER:\n${ckpt.userPrompt}`);
 	if (ckpt.summary) parts.push(`SUMMARY:\n${ckpt.summary}`);
-	if (ckpt.thinkingText) parts.push(`THINKING:\n${ckpt.thinkingText}`);
-	for (const tool of ckpt.tools) {
+	const formatTool = (tool: ToolCallRecord) => {
 		const argsJson = serializeToolArgs(tool.args);
 		const lines = [`TOOL: ${tool.name} (${tool.status}) ${tool.target}`];
 		if (argsJson) lines.push(`ARGS:\n${argsJson}`);
 		lines.push(`OUTPUT:\n${tool.output || "(no text output)"}`);
-		parts.push(lines.join("\n"));
+		return lines.join("\n");
+	};
+	if (ckpt.timeline && ckpt.timeline.length > 0) {
+		const toolMap = new Map(ckpt.tools.map((t) => [t.id, t]));
+		const seenTools = new Set<string>();
+		for (const entry of ckpt.timeline) {
+			if (entry.kind === "thinking" && entry.text) {
+				parts.push(`THINKING:\n${entry.text}`);
+			} else if (entry.kind === "tool") {
+				const t = toolMap.get(entry.toolId);
+				if (t && !seenTools.has(t.id)) {
+					seenTools.add(t.id);
+					parts.push(formatTool(t));
+				}
+			} else if (entry.kind === "assistant" && entry.text) {
+				parts.push(`ASSISTANT:\n${entry.text}`);
+			} else if (entry.kind === "error" && entry.text) {
+				parts.push(`${entry.aborted ? "ABORTED" : "ERROR"}:\n${entry.text}`);
+			}
+		}
+		for (const tool of ckpt.tools) {
+			if (!seenTools.has(tool.id)) parts.push(formatTool(tool));
+		}
+	} else {
+		if (ckpt.thinkingText) parts.push(`THINKING:\n${ckpt.thinkingText}`);
+		for (const tool of ckpt.tools) parts.push(formatTool(tool));
+		if (ckpt.assistantText) parts.push(`ASSISTANT:\n${ckpt.assistantText}`);
 	}
-	if (ckpt.assistantText) parts.push(`ASSISTANT:\n${ckpt.assistantText}`);
 	return parts.join("\n\n");
 }
 
@@ -715,7 +829,7 @@ export function buildToolsLines(
 		const nameColor = isAsk ? PALETTE.accent : PALETTE.info;
 		out.push({
 			line: fillRow(
-				`  ${paint(tool.expanded ? "▾" : "▸", PALETTE.inkMuted)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
+				`  ${paint(tool.expanded ? getGlyphs().caretDown : getGlyphs().caretRight, PALETTE.inkMuted)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
 				`${paint(tool.summary, statusColor)}  `,
 				width,
 			),

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { open } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { promisify } from "node:util";
+import { normalizeLineEndings } from "./terminal.ts";
 import type { DiffFileStatus, DiffHunkLine, FileDiffRecord, GitSummary } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -51,7 +52,8 @@ export function parseMultiFileGitDiff(
 	const results: FileDiffRecord[] = [];
 	if (!diffText.trim()) return results;
 
-	const rawBlocks = diffText.split(/^diff --git /m).filter(Boolean);
+	const normalizedDiff = normalizeLineEndings(diffText);
+	const rawBlocks = normalizedDiff.split(/^diff --git /m).filter(Boolean);
 	for (const block of rawBlocks) {
 		const rawLines = block.split("\n");
 		const header = rawLines[0] ?? "";
@@ -262,7 +264,7 @@ async function buildUntrackedFileDiff(
 			}
 		}
 
-		const text = slice.toString("utf8");
+		const text = normalizeLineEndings(slice.toString("utf8"));
 		const allLines = text.split("\n");
 		// Don't double-count trailing newline
 		if (allLines.length > 1 && allLines.at(-1) === "") {

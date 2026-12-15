@@ -71,6 +71,61 @@ test("highlightRawToolOutput syntax-highlights code, unified diffs, JSON, termin
 	assert.ok(termLines[3]!.includes("\x1b[32m"), "pass line should be green");
 });
 
+test("highlightRawToolOutput consistently highlights codemode sections, bash file reads, truncated JSON, and mixed-ANSI source files", () => {
+	// 1. Codemode multi-section output with JSON + labeled TypeScript + diff
+	const codemodeOut = [
+		"Script completed",
+		"Wall time 0.1 seconds",
+		"Output:",
+		"",
+		"==> text 1/3 <==",
+		"ansi.ts:",
+		"export const RESET = \"\\x1b[0m\";",
+		"export function paint(x: string) { return x; }",
+		"==> text 2/3 <==",
+		"{\"ok\": true, \"count\": 3}",
+		"==> text 3/3 <==",
+		"@@ -1,1 +1,1 @@",
+		"-oldLine",
+		"+newLine",
+	].join("\n");
+	const cmLines = highlightRawToolOutput(makeTool({ name: "codemode", args: { code: "text(1)" } }), codemodeOut);
+	const tsLine = cmLines.find((l) => stripAnsi(l).includes("export function paint")) ?? "";
+	const jsonLine = cmLines.find((l) => stripAnsi(l).includes('"count": 3')) ?? "";
+	const addLine = cmLines.find((l) => stripAnsi(l) === "+newLine") ?? "";
+	assert.ok(tsLine.includes("\x1b["), "codemode labeled TS section must be syntax-highlighted");
+	assert.ok(jsonLine.includes("\x1b["), "codemode JSON section must be syntax-highlighted");
+	assert.ok(addLine.includes("\x1b[32m"), "codemode diff section must be diff-highlighted");
+
+	// 2. Truncated JSON read output with trailing [N more lines...] footer
+	const truncJson = '{\n  "name": "lazypi",\n  "version": "0.1.0",\n[50 more lines in file. Use offset=5 to continue.]';
+	const tjLines = highlightRawToolOutput(makeTool({ name: "read", args: { path: "package.json" } }), truncJson);
+	assert.ok(tjLines[1]!.includes("\x1b["), "truncated JSON keys/values should still be highlighted");
+
+	// 3. Source file containing a literal ANSI escape string must NOT disable syntax highlighting for the rest of the file
+	const mixedSrc = [
+		'const RED = "\x1b[31m";',
+		"export function hello(name: string): string {",
+		"  const count = 42;",
+		"  return name;",
+		"}",
+	].join("\n");
+	const mixedLines = highlightRawToolOutput(makeTool({ name: "read", args: { path: "src/colors.ts" } }), mixedSrc);
+	assert.ok(mixedLines[1]!.includes("\x1b["), "TypeScript line after literal ANSI string must still be highlighted");
+	assert.ok(mixedLines[2]!.includes("\x1b["), "Numeric/const line must still be highlighted");
+
+	// 4. Bash reading a mid-file snippet with no args.path (content sniffing)
+	const bashOut = [
+		"// check state",
+		"const x = foo.bar();",
+		"view.render(120);",
+		"assert.equal(x, 1);",
+		"return () => x;",
+	].join("\n");
+	const bashLines = highlightRawToolOutput(makeTool({ name: "bash", args: { command: "node -e ..." } }), bashOut);
+	assert.ok(bashLines[1]!.includes("\x1b["), "content-sniffed TS/JS snippet in bash output should be highlighted");
+});
+
 test("LazyPiWorkspaceView Raw tab renders ANSI colors for tool args and outputs without forced RGB backgrounds", () => {
 	const checkpoints = new CheckpointStore();
 	checkpoints.onUserPrompt("inspect app");

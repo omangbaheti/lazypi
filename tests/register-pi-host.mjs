@@ -1,4 +1,10 @@
 import { execFileSync } from "node:child_process";
+
+// Keep existing test suite deterministic regardless of host terminal (e.g. running tests from Windows Terminal).
+if (process.env.LAZYPI_WT_COMPAT === undefined && process.env.LAZYPI_GLYPHS === undefined) {
+	delete process.env.WT_SESSION;
+	delete process.env.WT_PROFILE_ID;
+}
 import { existsSync, realpathSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { dirname, join } from "node:path";

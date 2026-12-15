@@ -162,22 +162,23 @@ function describeEndpoint(raw: Record<string, unknown>): {
 	};
 }
 
-function readJsonFile(filePath: string): { root: Record<string, unknown>; indent: string } {
+function readJsonFile(filePath: string): { root: Record<string, unknown>; indent: string; eol: "\n" | "\r\n" } {
 	if (!existsSync(filePath)) {
-		return { root: {}, indent: "  " };
+		return { root: {}, indent: "  ", eol: "\n" };
 	}
 	try {
 		const rawText = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-		const indentMatch = rawText.match(/\n([ \t]+)"/);
+		const eol: "\n" | "\r\n" = rawText.includes("\r\n") ? "\r\n" : "\n";
+		const indentMatch = rawText.match(/\r?\n([ \t]+)"/);
 		const indent = indentMatch?.[1] ?? "  ";
 		const parsed = JSON.parse(rawText);
 		if (isRecord(parsed)) {
-			return { root: parsed, indent };
+			return { root: parsed, indent, eol };
 		}
 	} catch {
 		// ignore corrupt JSON
 	}
-	return { root: {}, indent: "  " };
+	return { root: {}, indent: "  ", eol: "\n" };
 }
 
 /**
@@ -244,14 +245,15 @@ function editMcpConfigFile(
 	filePath: string,
 	mutate: (servers: Record<string, unknown>, root: Record<string, unknown>) => boolean,
 ): boolean {
-	const { root, indent } = readJsonFile(filePath);
+	const { root, indent, eol } = readJsonFile(filePath);
 	const servers = isRecord(root.mcpServers) ? { ...root.mcpServers } : {};
 	const changed = mutate(servers, root);
 	if (!changed) return false;
 	const nextRoot = { ...root, mcpServers: servers };
 	try {
 		mkdirSync(dirname(filePath), { recursive: true });
-		writeFileSync(filePath, `${JSON.stringify(nextRoot, null, indent)}\n`, "utf8");
+		const serialized = `${JSON.stringify(nextRoot, null, indent)}\n`;
+		writeFileSync(filePath, eol === "\r\n" ? serialized.replace(/\n/g, "\r\n") : serialized, "utf8");
 		return true;
 	} catch {
 		return false;
