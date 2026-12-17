@@ -107,6 +107,7 @@ export const PALETTE = {
 	success: "\x1b[32m", // user's theme green
 	danger: "\x1b[31m", // user's theme red
 	info: "\x1b[36m", // user's theme cyan
+	magenta: "\x1b[35m", // user's theme magenta
 
 	bold: "\x1b[1m",
 	dim: "\x1b[2m",

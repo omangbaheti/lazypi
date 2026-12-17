@@ -48,7 +48,19 @@ import {
 	TerminalMouseBridge,
 } from "./mouse.ts";
 import { loadLazyPiConfig, saveLazyPiConfig } from "./persistence.ts";
+import {
+	PRESET_CONTEXT_MARKER,
+	SubagentPresetStore,
+	extractReferencedPresets,
+	formatPresetContextBlock,
+	toPresetModelOption,
+} from "./presets-store.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
+import {
+	expandSkillTagMentions,
+	formatPromptForDisplay,
+	parseSkillTagMentions,
+} from "./skill-tags.ts";
 import type {
 	Checkpoint,
 	ExtensionsTab,
@@ -639,6 +651,22 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 	};
 
+	const presetStore = new SubagentPresetStore({ cwd: process.cwd() });
+	let pendingPresetsModalArg: string | undefined;
+
+	const getAvailablePresetModels = () => {
+		if (!lastCtx) return [];
+		try {
+			const avail = lastCtx.modelRegistry.getAvailable();
+			const list = avail.length > 0 ? avail : lastCtx.modelRegistry.getAll();
+			return list.map((m) =>
+				toPresetModelOption(m as unknown as Parameters<typeof toPresetModelOption>[0]),
+			);
+		} catch {
+			return [];
+		}
+	};
+
 	const fuzzyEngine = new FuzzyCommandEngine({
 		getCommands: () =>
 			pi.getCommands().map((c) => ({
@@ -661,6 +689,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 			}
 		},
 		getCheckpoints: () => checkpoints.getAll(),
+		getPresets: () => presetStore.getAll(),
+		getSkills: () => extensions.getSkills(),
 		getCwd: () => lastCtx?.cwd ?? process.cwd(),
 	});
 
@@ -703,6 +733,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			clearTimeout(gitRefreshTimer);
 			gitRefreshTimer = undefined;
 		}
+		presetStore.reload(target.cwd);
 		const seq = ++gitRefreshSeq;
 		await Promise.all([
 			extensions.refresh(target),
@@ -783,6 +814,35 @@ export default function lazypi(pi: ExtensionAPI): void {
 		);
 	};
 
+	const expandSkillTagsForPrompt = async (
+		raw: string,
+		ctx?: ExtensionContext,
+		notify?: (msg: string) => void,
+	) => {
+		const mentions = parseSkillTagMentions(raw);
+		if (mentions.length === 0) {
+			return { text: raw, changed: false };
+		}
+		if (extensions.getSkills().length === 0 && ctx) {
+			try {
+				await extensions.refresh(ctx);
+			} catch {
+				// Continue gracefully if skill refresh fails
+			}
+		}
+		const res = expandSkillTagMentions(raw, extensions.getSkills());
+		if (notify) {
+			if (res.failedSkills.length > 0) {
+				const names = res.failedSkills.map((f) => `@skill:${f.name}`).join(", ");
+				notify(`Could not read SKILL.md for ${names}`);
+			} else if (res.unknownSkills.length > 0 && res.injectedSkills.length === 0) {
+				const names = res.unknownSkills.map((n) => `@skill:${n}`).join(", ");
+				notify(`Unknown skill: ${names}`);
+			}
+		}
+		return res;
+	};
+
 	const resolveFuzzyModel = (query: string, ctx: ExtensionContext) => {
 		const clean = query.trim().toLowerCase();
 		if (!clean) return undefined;
@@ -817,6 +877,13 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (!ctx) return;
 		const text = event.text.trim();
 		if (!text) return;
+
+		// 0. Open Subagent Presets popup directly from LazyPi prompt box
+		if (text === "/presets" || text.startsWith("/presets ")) {
+			const arg = text.slice("/presets".length).trim();
+			await openPresetsPopup(arg, ctx);
+			return;
+		}
 
 		// 1. Handle /lazypi subcommands (route fork subcommands through Pi command context for ctx.fork)
 		if (text === "/lazypi" || text.startsWith("/lazypi ")) {
@@ -913,10 +980,22 @@ export default function lazypi(pi: ExtensionAPI): void {
 			}
 		}
 
-		// 5. Regular user message (expand @c05 checkpoint references cleanly)
-		const expanded = expandCheckpointRefs(text);
+		// 5. Regular user message (expand @c05 checkpoint references cleanly;
+		//    normal turns inject @<preset> context via before_agent_start, while
+		//    mid-turn steer/followUp appends it directly; also expand @skill:<name> tags)
+		const withCheckpoints = expandCheckpointRefs(text);
+		const skillExpanded = await expandSkillTagsForPrompt(withCheckpoints, ctx, (msg) =>
+			view?.showToast(msg),
+		);
+		const expanded = skillExpanded.text;
 		if (isStreaming || event.mode === "followUp") {
-			pi.sendUserMessage(expanded, {
+			const presetSource = formatPromptForDisplay(expanded);
+			const matchedPresets = extractReferencedPresets(presetSource, presetStore.getAll());
+			const finalPrompt =
+				matchedPresets.length > 0 && !expanded.includes(PRESET_CONTEXT_MARKER)
+					? `${expanded}\n\n${formatPresetContextBlock(matchedPresets, extensions.getMcpServers())}`
+					: expanded;
+			pi.sendUserMessage(finalPrompt, {
 				deliverAs: event.mode === "followUp" ? "followUp" : "steer",
 			});
 			view?.showToast(
@@ -951,6 +1030,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 						checkpoints,
 						extensions,
 						fuzzy: fuzzyEngine,
+						presets: presetStore,
 						zenMode,
 						extensionsCollapsed:
 							restoredUi?.extensionsCollapsed ?? config.extensionsCollapsed,
@@ -1068,6 +1148,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 								return true;
 							},
 							getActiveSubmenu: () => getActiveSubmenu(),
+							getAvailableModels: () => getAvailablePresetModels(),
+							getAvailableTools: () =>
+								pi.getAllTools().map((t) => ({
+									name: t.name,
+									description: t.description ?? "",
+								})),
 							getBottomOverlayHeight: () => getBottomOverlayHeight(),
 							getContextSnapshot: (targetCheckpoint, forkCheckpoints) => {
 								const c = lastCtx;
@@ -1138,6 +1224,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 							},
 						},
 					});
+					if (pendingPresetsModalArg !== undefined) {
+						const arg = pendingPresetsModalArg;
+						pendingPresetsModalArg = undefined;
+						view.openPresetsModal(arg);
+					}
 					return view;
 				},
 				{
@@ -1328,6 +1419,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 			view?.selectExtensionsTab("plugins");
 			return;
 		}
+		if (arg === "presets" || arg.startsWith("presets ")) {
+			await openPresetsPopup(trimmedRaw.slice("presets".length).trim(), ctx);
+			return;
+		}
 		if (arg === "mcp") {
 			setZenMode(false, ctx);
 			if (!overlayMounted) mountOverlay(ctx);
@@ -1418,10 +1513,42 @@ export default function lazypi(pi: ExtensionAPI): void {
 		},
 	});
 
-	// ── Register /lazypi Command & Ctrl+\ Zen Shortcut ────────────────────────
+	const openPresetsPopup = async (args: string | undefined, ctx: ExtensionContext) => {
+		presetStore.reload(ctx.cwd);
+		await extensions.refresh(ctx);
+		if (!ctx.hasUI || ctx.mode !== "tui") {
+			const names = presetStore.getAll().map((p) => `@${p.name}`);
+			ctx.ui?.notify?.(
+				names.length > 0
+					? `Subagent presets: ${names.join(", ")}`
+					: "No subagent presets configured yet (open in TUI to edit).",
+				"info",
+			);
+			return;
+		}
+		if (!lazyPiEnabled || !overlayMounted) {
+			pendingPresetsModalArg = args ?? "";
+			setLazyPiEnabled(true, ctx);
+		}
+		if (view) {
+			pendingPresetsModalArg = undefined;
+			view.openPresetsModal(args);
+			overlayTui?.requestRender();
+		}
+	};
+
+	// ── Register /lazypi & /presets Commands & Zen Shortcuts ─────────────────
+
+	pi.registerCommand("presets", {
+		description: "Configure LazyPi subagent presets (@name) in a popup modal",
+		handler: async (args, ctx) => {
+			lastCtx = ctx;
+			await openPresetsPopup(args, ctx);
+		},
+	});
 
 	pi.registerCommand("lazypi", {
-		description: "Open LazyPi TUI or run subcommand (on | off | zen | context | raw | fork | forks | skills | plugins | mcp | checkpoints | reload)",
+		description: "Open LazyPi TUI or run subcommand (on | off | zen | presets | context | raw | fork | forks | skills | plugins | mcp | checkpoints | reload)",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			await runLazyPiCommand(args, ctx);
@@ -1469,6 +1596,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		lastCtx = ctx;
 		config = loadLazyPiConfig();
+		presetStore.reload(ctx.cwd);
 		lazyPiEnabled = config.autoOpen;
 		const restoredUi = restoreSessionState(ctx);
 		zenMode = restoredUi?.zenMode ?? config.zenMode;
@@ -1581,8 +1709,27 @@ export default function lazypi(pi: ExtensionAPI): void {
 		await refreshAll(ctx);
 	});
 
-	pi.on("before_agent_start", async (event, ctx) => {
+	pi.on("input", async (event, ctx) => {
 		if (ctx) lastCtx = ctx;
+		if (!event.text || event.text.startsWith("/")) {
+			return { action: "continue" as const };
+		}
+		const res = await expandSkillTagsForPrompt(
+			event.text,
+			ctx,
+			!lazyPiEnabled && ctx?.hasUI ? (msg) => ctx.ui.notify(msg, "warning") : undefined,
+		);
+		if (res.changed) {
+			return { action: "transform" as const, text: res.text, images: event.images };
+		}
+		return { action: "continue" as const };
+	});
+
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (ctx) {
+			lastCtx = ctx;
+			presetStore.setCwd(ctx.cwd);
+		}
 		// Live SuPi-compatible skill state enforcement (global <- project):
 		// enabled -> model auto-invocation on; model-disabled -> manual /skill only; disabled -> removed
 		if (Array.isArray(event.systemPromptOptions?.skills)) {
@@ -1592,6 +1739,36 @@ export default function lazypi(pi: ExtensionAPI): void {
 			);
 		}
 		extensions.clearPendingChanges();
+
+		// Resolve @<preset-name> references in user prompts into a hidden structured preset context block
+		// Strip injected <skill>...</skill> bodies before scanning so prose inside SKILL.md never triggers a preset
+		const userPromptText =
+			"prompt" in event && typeof event.prompt === "string" ? event.prompt : undefined;
+		if (userPromptText && !userPromptText.includes(PRESET_CONTEXT_MARKER)) {
+			const matchedPresets = extractReferencedPresets(
+				formatPromptForDisplay(userPromptText),
+				presetStore.getAll(),
+			);
+			if (matchedPresets.length > 0) {
+				return {
+					message: {
+						customType: "lazypi-subagent-presets",
+						content: formatPresetContextBlock(matchedPresets, extensions.getMcpServers()),
+						display: false,
+						details: {
+							presets: matchedPresets.map((p) => ({
+								name: p.name,
+								model: p.model,
+								thinking: p.thinking,
+								skills: p.skills,
+								tools: p.tools,
+								mcpServers: p.mcpServers,
+							})),
+						},
+					},
+				};
+			}
+		}
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {

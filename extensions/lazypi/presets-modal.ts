@@ -1,0 +1,1828 @@
+import {
+	compositeTuiLine,
+	fuzzyMatch,
+	matchesKey,
+	truncateToWidth,
+	visibleWidth,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+import { PALETTE, fillRow, padRight, paint, renderBoxPane } from "./ansi.ts";
+import {
+	ALL_THINKING_LEVELS,
+	clampThinkingLevel,
+	SubagentPresetStore,
+	validatePresetName,
+} from "./presets-store.ts";
+import {
+	extractBracketedPasteText,
+	extractPrintableInput,
+	findPrevWordBoundary,
+	isKittyKeyRelease,
+	prevCodePointIndex,
+} from "./prompt-input.ts";
+import { GROUP_COLOR_PALETTE } from "./skill-groups.ts";
+import { getGlyphs } from "./terminal.ts";
+import type {
+	PresetConfigScope,
+	PresetModelOption,
+	PresetThinkingLevel,
+	SkillInvocationState,
+	SubagentPreset,
+} from "./types.ts";
+
+export interface PresetSkillChoice {
+	name: string;
+	description: string;
+	group?: string;
+	groupColor?: string;
+	enabled: boolean;
+	state?: SkillInvocationState;
+}
+
+export interface PresetToolChoice {
+	name: string;
+	description: string;
+}
+
+export interface PresetMcpChoice {
+	name: string;
+	description: string;
+	enabled: boolean;
+	connected?: boolean;
+	tools: Array<{ name: string; fullName: string }>;
+}
+
+export interface PresetsModalDeps {
+	store: SubagentPresetStore;
+	getAvailableModels(): PresetModelOption[];
+	getAvailableSkills(): PresetSkillChoice[];
+	getAvailableTools(): PresetToolChoice[];
+	getAvailableMcpServers(): PresetMcpChoice[];
+	onPresetsChanged?(): void;
+	showToast?(message: string): void;
+}
+
+type ModalView = "list" | "form" | "picker";
+type FormField = "name" | "scope" | "model" | "thinking" | "skills" | "tools" | "mcpServers" | "actions";
+type PickerKind = "model" | "skills" | "tools" | "mcp";
+
+const FORM_FIELDS: readonly FormField[] = [
+	"name",
+	"scope",
+	"model",
+	"thinking",
+	"skills",
+	"tools",
+	"mcpServers",
+	"actions",
+] as const;
+
+interface ModalHitRegion {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	onClick: () => void;
+}
+
+interface PickerRowItem {
+	id: string;
+	label: string;
+	detail: string;
+	group?: string;
+	groupColor?: string;
+	state?: SkillInvocationState;
+	isCustom?: boolean;
+	isUnavailable?: boolean;
+}
+
+function resolveSkillGroupColor(group: string, explicitColor?: string): string {
+	if (explicitColor) return explicitColor;
+	let hash = 0;
+	for (let i = 0; i < group.length; i++) {
+		hash = (hash * 31 + group.charCodeAt(i)) >>> 0;
+	}
+	return GROUP_COLOR_PALETTE[hash % GROUP_COLOR_PALETTE.length]!;
+}
+
+function formatThinkingRange(levels?: readonly PresetThinkingLevel[]): string {
+	if (!levels || levels.length === 0) return "all thinking";
+	if (levels.length === 1 && levels[0] === "off") return "non-reasoning";
+	if (levels.length === ALL_THINKING_LEVELS.length) return "off..max";
+	return levels.join("/");
+}
+
+function summarizeList(items: readonly string[], emptyLabel: string, maxShown = 3): string {
+	if (items.length === 0) return emptyLabel;
+	const head = items.slice(0, maxShown).join(", ");
+	return items.length > maxShown ? `${head} +${items.length - maxShown} more` : head;
+}
+
+export class PresetsModalController {
+	private readonly deps: PresetsModalDeps;
+
+	private openFlag = false;
+	private view: ModalView = "list";
+
+	// List view state
+	private listCursor = 0;
+	private listScroll = 0;
+	private confirmDeleteName: string | undefined;
+
+	// Form view state
+	private editingOriginalName: string | undefined;
+	private editingOriginalScope: PresetConfigScope | undefined;
+	private draft: SubagentPreset = {
+		name: "",
+		model: "",
+		thinking: "medium",
+		skills: [],
+		tools: [],
+		mcpServers: [],
+		scope: "project",
+	};
+	private formField: FormField = "name";
+	private actionBtnIdx = 0; // 0 = Save, 1 = Cancel, 2 = Delete (when editing)
+	private formError: string | undefined;
+	private formNote: string | undefined;
+
+	// Picker subview state
+	private pickerKind: PickerKind = "model";
+	private pickerQuery = "";
+	private pickerCursor = 0;
+	private pickerScroll = 0;
+	private pickerSelected = new Set<string>();
+	private skillsSortMode: "group" | "alpha" = "group";
+
+	// Mouse hit-testing state from most recent composite()
+	private modalBounds: { x: number; y: number; width: number; height: number } | undefined;
+	private hitRegions: ModalHitRegion[] = [];
+
+	constructor(deps: PresetsModalDeps) {
+		this.deps = deps;
+	}
+
+	isOpen(): boolean {
+		return this.openFlag;
+	}
+
+	getView(): ModalView {
+		return this.view;
+	}
+
+	getFormField(): FormField {
+		return this.formField;
+	}
+
+	getPickerKind(): PickerKind {
+		return this.pickerKind;
+	}
+
+	getDraft(): Readonly<SubagentPreset> {
+		return this.draft;
+	}
+
+	getFormError(): string | undefined {
+		return this.formError;
+	}
+
+	getListCursor(): number {
+		return this.listCursor;
+	}
+
+	open(initialArg?: string): void {
+		this.deps.store.reload();
+		this.openFlag = true;
+		this.confirmDeleteName = undefined;
+		this.formError = undefined;
+		this.formNote = undefined;
+		const presets = this.deps.store.getAll();
+		const cleanArg = initialArg?.trim().toLowerCase() ?? "";
+
+		if (cleanArg === "new" || cleanArg === "add" || cleanArg === "create") {
+			this.startCreateForm();
+			return;
+		}
+		if (cleanArg) {
+			const existing = this.deps.store.getByName(cleanArg);
+			if (existing) {
+				this.startEditForm(existing);
+				return;
+			}
+			this.startCreateForm(cleanArg);
+			return;
+		}
+
+		this.view = "list";
+		this.listCursor = Math.min(this.listCursor, Math.max(0, presets.length - 1));
+		this.listScroll = 0;
+	}
+
+	close(): void {
+		this.openFlag = false;
+		this.confirmDeleteName = undefined;
+		this.formError = undefined;
+		this.formNote = undefined;
+		this.hitRegions = [];
+		this.modalBounds = undefined;
+	}
+
+	private findModelOption(modelStr: string): PresetModelOption | undefined {
+		const clean = modelStr.trim().toLowerCase();
+		if (!clean) return undefined;
+		const models = this.deps.getAvailableModels();
+		return models.find(
+			(m) => m.fullId.toLowerCase() === clean || m.id.toLowerCase() === clean,
+		);
+	}
+
+	private getSupportedThinkingForDraft(): PresetThinkingLevel[] {
+		const opt = this.findModelOption(this.draft.model);
+		if (opt?.supportedThinkingLevels && opt.supportedThinkingLevels.length > 0) {
+			return [...opt.supportedThinkingLevels];
+		}
+		return [...ALL_THINKING_LEVELS];
+	}
+
+	private applyModelToDraft(modelValue: string): void {
+		this.draft.model = modelValue.trim();
+		const supported = this.getSupportedThinkingForDraft();
+		const clamped = clampThinkingLevel(this.draft.thinking, supported);
+		if (clamped !== this.draft.thinking) {
+			this.formNote = `Thinking clamped from "${this.draft.thinking}" → "${clamped}" for selected model`;
+			this.draft.thinking = clamped;
+		} else {
+			this.formNote = undefined;
+		}
+	}
+
+	private startCreateForm(prefillName = ""): void {
+		const models = this.deps.getAvailableModels();
+		const defaultModel = models[0]?.fullId ?? "";
+		const defaultSupported = models[0]?.supportedThinkingLevels;
+		const defaultThinking = clampThinkingLevel("medium", defaultSupported);
+		const hasProject = Boolean(this.deps.store.getScopePaths().projectPath);
+
+		this.editingOriginalName = undefined;
+		this.editingOriginalScope = undefined;
+		this.draft = {
+			name: prefillName,
+			model: defaultModel,
+			thinking: defaultThinking,
+			skills: [],
+			tools: [],
+			mcpServers: [],
+			scope: hasProject ? "project" : "global",
+		};
+		this.formField = "name";
+		this.actionBtnIdx = 0;
+		this.formError = undefined;
+		this.formNote = undefined;
+		this.confirmDeleteName = undefined;
+		this.view = "form";
+	}
+
+	private startEditForm(preset: SubagentPreset): void {
+		this.editingOriginalName = preset.name;
+		this.editingOriginalScope = preset.scope ?? "project";
+		this.draft = {
+			name: preset.name,
+			model: preset.model,
+			thinking: preset.thinking,
+			skills: [...preset.skills],
+			tools: [...preset.tools],
+			mcpServers: [...preset.mcpServers],
+			scope: preset.scope ?? "project",
+		};
+		this.formField = "name";
+		this.actionBtnIdx = 0;
+		this.formError = undefined;
+		this.formNote = undefined;
+		this.confirmDeleteName = undefined;
+		this.view = "form";
+	}
+
+	private openPicker(kind: PickerKind): void {
+		this.pickerKind = kind;
+		this.pickerQuery = "";
+		this.pickerCursor = 0;
+		this.pickerScroll = 0;
+		this.pickerSelected = new Set(
+			kind === "skills"
+				? this.draft.skills
+				: kind === "tools"
+					? this.draft.tools
+					: kind === "mcp"
+						? this.draft.mcpServers
+						: [],
+		);
+		this.view = "picker";
+		if (kind === "model") {
+			const rows = this.getPickerRows();
+			const curIdx = rows.findIndex((r) => r.id === this.draft.model);
+			if (curIdx >= 0) this.pickerCursor = curIdx;
+		}
+	}
+
+	private getPickerRows(): PickerRowItem[] {
+		const q = this.pickerQuery.trim().toLowerCase();
+
+		if (this.pickerKind === "model") {
+			const models = this.deps.getAvailableModels();
+			const base: PickerRowItem[] = [
+				{
+					id: "",
+					label: "(inherit parent model)",
+					detail: "uses session model",
+				},
+				...models.map((m) => ({
+					id: m.fullId,
+					label: m.fullId,
+					detail: `${formatThinkingRange(m.supportedThinkingLevels)}${m.name && m.name !== m.id ? ` · ${m.name}` : ""}`,
+				})),
+			];
+			// Preserve existing custom model if not in discovered list
+			if (
+				this.draft.model &&
+				!base.some((b) => b.id.toLowerCase() === this.draft.model.toLowerCase())
+			) {
+				base.splice(1, 0, {
+					id: this.draft.model,
+					label: this.draft.model,
+					detail: "custom / saved model",
+					isCustom: true,
+				});
+			}
+
+			if (!q) return base;
+			const filtered = base
+				.map((item) => {
+					const hay = `${item.label} ${item.detail}`.toLowerCase();
+					const hit = fuzzyMatch(q, hay);
+					if (!hit.matches) return null;
+					const sub = item.label.toLowerCase().includes(q) ? -80 : 0;
+					return { item, score: hit.score + sub };
+				})
+				.filter((x): x is { item: PickerRowItem; score: number } => x !== null)
+				.sort((a, b) => a.score - b.score || a.item.label.localeCompare(b.item.label))
+				.map((x) => x.item);
+
+			const rawTrim = this.pickerQuery.trim();
+			if (rawTrim && !filtered.some((f) => f.id.toLowerCase() === q)) {
+				filtered.push({
+					id: rawTrim,
+					label: rawTrim,
+					detail: "use custom model id",
+					isCustom: true,
+				});
+			}
+			return filtered;
+		}
+
+		const items: PickerRowItem[] = [];
+		const seen = new Set<string>();
+
+		if (this.pickerKind === "skills") {
+			for (const s of this.deps.getAvailableSkills()) {
+				seen.add(s.name);
+				const group = s.group?.trim() || "local";
+				items.push({
+					id: s.name,
+					label: s.name,
+					detail: s.description || "skill",
+					group,
+					groupColor: resolveSkillGroupColor(group, s.groupColor),
+					state: s.state ?? (s.enabled ? "enabled" : "disabled"),
+				});
+			}
+		} else if (this.pickerKind === "tools") {
+			for (const t of this.deps.getAvailableTools()) {
+				seen.add(t.name);
+				items.push({
+					id: t.name,
+					label: t.name,
+					detail: t.description || "tool",
+				});
+			}
+		} else if (this.pickerKind === "mcp") {
+			for (const srv of this.deps.getAvailableMcpServers()) {
+				seen.add(srv.name);
+				const toolNames = srv.tools.map((t) => t.name);
+				const toolSummary =
+					toolNames.length > 0
+						? `${toolNames.length} tool${toolNames.length === 1 ? "" : "s"}: ${summarizeList(toolNames, "", 3)}`
+						: srv.description || "0 runtime tools";
+				items.push({
+					id: srv.name,
+					label: srv.name,
+					detail: toolSummary,
+				});
+			}
+		}
+
+		// Preserve previously saved items not currently discovered (offline / other machine)
+		for (const sel of this.pickerSelected) {
+			if (!seen.has(sel)) {
+				items.push({
+					id: sel,
+					label: sel,
+					detail: "(saved · not currently discovered)",
+					group: this.pickerKind === "skills" ? "saved" : undefined,
+					groupColor: this.pickerKind === "skills" ? PALETTE.inkMuted : undefined,
+					isUnavailable: true,
+				});
+			}
+		}
+
+		const isGroupedSkills = this.pickerKind === "skills" && this.skillsSortMode === "group";
+		if (isGroupedSkills) {
+			items.sort((a, b) => {
+				const g = (a.group ?? "local").localeCompare(b.group ?? "local");
+				if (g !== 0) return g;
+				return a.label.localeCompare(b.label);
+			});
+		} else {
+			items.sort((a, b) => a.label.localeCompare(b.label));
+		}
+		if (!q) return items;
+
+		const matched = items
+			.map((item) => {
+				const hay = `${item.label} ${item.group ?? ""} ${item.detail}`.toLowerCase();
+				const hit = fuzzyMatch(q, hay);
+				if (!hit.matches) return null;
+				const sub = item.label.toLowerCase().includes(q) ? -80 : 0;
+				const grpSub = (item.group ?? "").toLowerCase().includes(q) ? -40 : 0;
+				return { item, score: hit.score + sub + grpSub };
+			})
+			.filter((x): x is { item: PickerRowItem; score: number } => x !== null);
+
+		if (isGroupedSkills) {
+			matched.sort((a, b) => {
+				const g = (a.item.group ?? "local").localeCompare(b.item.group ?? "local");
+				if (g !== 0) return g;
+				return a.score - b.score || a.item.label.localeCompare(b.item.label);
+			});
+		} else {
+			matched.sort((a, b) => a.score - b.score || a.item.label.localeCompare(b.item.label));
+		}
+		return matched.map((x) => x.item);
+	}
+
+	private toggleSkillGroupIds(ids: readonly string[]): void {
+		if (ids.length === 0) return;
+		const allSelected = ids.every((id) => this.pickerSelected.has(id));
+		for (const id of ids) {
+			if (allSelected) this.pickerSelected.delete(id);
+			else this.pickerSelected.add(id);
+		}
+	}
+
+	private commitPicker(): void {
+		if (this.pickerKind === "skills") {
+			this.draft.skills = Array.from(this.pickerSelected).sort((a, b) => a.localeCompare(b));
+		} else if (this.pickerKind === "tools") {
+			this.draft.tools = Array.from(this.pickerSelected).sort((a, b) => a.localeCompare(b));
+		} else if (this.pickerKind === "mcp") {
+			this.draft.mcpServers = Array.from(this.pickerSelected).sort((a, b) => a.localeCompare(b));
+		}
+		this.view = "form";
+	}
+
+	private saveDraft(): boolean {
+		const supported = this.getSupportedThinkingForDraft();
+		const safeThinking = clampThinkingLevel(this.draft.thinking, supported);
+		const result = this.deps.store.savePreset(
+			{
+				...this.draft,
+				thinking: safeThinking,
+			},
+			{
+				originalName: this.editingOriginalName,
+				originalScope: this.editingOriginalScope,
+				scope: this.draft.scope,
+			},
+		);
+		if (!result.ok) {
+			this.formError = result.error;
+			this.formField = "name";
+			return false;
+		}
+		this.formError = undefined;
+		this.formNote = undefined;
+		const presets = this.deps.store.getAll();
+		const savedIdx = presets.findIndex((p) => p.name === result.preset.name);
+		this.listCursor = savedIdx >= 0 ? savedIdx : 0;
+		this.view = "list";
+		this.deps.onPresetsChanged?.();
+		this.deps.showToast?.(
+			this.editingOriginalName
+				? `Updated preset @${result.preset.name}`
+				: `Created preset @${result.preset.name}`,
+		);
+		return true;
+	}
+
+	private executeDelete(name: string, scope?: PresetConfigScope): void {
+		const ok = this.deps.store.deletePreset(name, scope);
+		this.confirmDeleteName = undefined;
+		if (ok) {
+			const remaining = this.deps.store.getAll();
+			this.listCursor = Math.min(this.listCursor, Math.max(0, remaining.length - 1));
+			this.view = "list";
+			this.deps.onPresetsChanged?.();
+			this.deps.showToast?.(`Deleted preset @${name}`);
+		}
+	}
+
+	// ── Keyboard Handling ────────────────────────────────────────────────────
+
+	handleInput(data: string): void {
+		if (!this.openFlag) return;
+		if (isKittyKeyRelease(data)) return;
+
+		const ch = extractPrintableInput(data);
+
+		if (this.view === "list") {
+			this.handleListInput(data, ch);
+			return;
+		}
+		if (this.view === "form") {
+			this.handleFormInput(data, ch);
+			return;
+		}
+		this.handlePickerInput(data, ch);
+	}
+
+	private handleListInput(data: string, ch: string | undefined): void {
+		const presets = this.deps.store.getAll();
+
+		// Inline delete confirmation takes priority
+		if (this.confirmDeleteName) {
+			if (ch === "y" || ch === "Y" || matchesKey(data, "enter") || data === "\r") {
+				const target = this.deps.store.getByName(this.confirmDeleteName);
+				this.executeDelete(this.confirmDeleteName, target?.scope);
+				return;
+			}
+			if (ch === "n" || ch === "N" || matchesKey(data, "escape")) {
+				this.confirmDeleteName = undefined;
+				return;
+			}
+			return;
+		}
+
+		if (matchesKey(data, "escape") || ch === "q") {
+			this.close();
+			return;
+		}
+		if (ch === "n" || ch === "a") {
+			this.startCreateForm();
+			return;
+		}
+		if (presets.length === 0) {
+			if (matchesKey(data, "enter") || data === "\r") {
+				this.startCreateForm();
+			}
+			return;
+		}
+		if (matchesKey(data, "down") || ch === "j" || matchesKey(data, "ctrl+n")) {
+			this.listCursor = (this.listCursor + 1) % presets.length;
+			return;
+		}
+		if (matchesKey(data, "up") || ch === "k" || matchesKey(data, "ctrl+p")) {
+			this.listCursor = (this.listCursor - 1 + presets.length) % presets.length;
+			return;
+		}
+		if (matchesKey(data, "enter") || data === "\r" || ch === "e") {
+			const selected = presets[this.listCursor];
+			if (selected) this.startEditForm(selected);
+			return;
+		}
+		if (ch === "d" || matchesKey(data, "delete") || matchesKey(data, "backspace") || data === "\x7f") {
+			const selected = presets[this.listCursor];
+			if (selected) this.confirmDeleteName = selected.name;
+			return;
+		}
+	}
+
+	private moveFormField(delta: -1 | 1): void {
+		const idx = FORM_FIELDS.indexOf(this.formField);
+		const next = (idx + delta + FORM_FIELDS.length) % FORM_FIELDS.length;
+		this.formField = FORM_FIELDS[next]!;
+		if (this.formField === "actions") {
+			this.actionBtnIdx = 0;
+		}
+	}
+
+	private cycleModel(delta: -1 | 1): void {
+		const models = this.deps.getAvailableModels();
+		const options = ["", ...models.map((m) => m.fullId)];
+		if (this.draft.model && !options.includes(this.draft.model)) {
+			options.push(this.draft.model);
+		}
+		const idx = options.indexOf(this.draft.model);
+		const next = options[(idx + delta + options.length) % options.length] ?? "";
+		this.applyModelToDraft(next);
+	}
+
+	private cycleThinking(delta: -1 | 1): void {
+		const supported = this.getSupportedThinkingForDraft();
+		if (supported.length === 0) return;
+		const idx = supported.indexOf(this.draft.thinking);
+		const baseIdx = idx >= 0 ? idx : 0;
+		this.draft.thinking = supported[(baseIdx + delta + supported.length) % supported.length]!;
+		this.formNote = undefined;
+	}
+
+	private handleFormInput(data: string, ch: string | undefined): void {
+		if (matchesKey(data, "ctrl+s")) {
+			this.saveDraft();
+			return;
+		}
+		if (matchesKey(data, "escape")) {
+			this.formError = undefined;
+			this.formNote = undefined;
+			this.view = "list";
+			return;
+		}
+		if (matchesKey(data, "tab")) {
+			this.moveFormField(1);
+			return;
+		}
+		if (matchesKey(data, "shift+tab")) {
+			this.moveFormField(-1);
+			return;
+		}
+		if (matchesKey(data, "down") || matchesKey(data, "ctrl+n")) {
+			this.moveFormField(1);
+			return;
+		}
+		if (matchesKey(data, "up") || matchesKey(data, "ctrl+p")) {
+			this.moveFormField(-1);
+			return;
+		}
+
+		// Text input on Name field
+		if (this.formField === "name") {
+			if (matchesKey(data, "enter") || data === "\r") {
+				this.moveFormField(1);
+				return;
+			}
+			const pasted = extractBracketedPasteText(data);
+			if (pasted !== undefined) {
+				const clean = pasted.replace(/\s+/g, "-").toLowerCase();
+				if (clean) {
+					this.draft.name += clean;
+					this.formError = undefined;
+				}
+				return;
+			}
+			if (
+				matchesKey(data, "ctrl+backspace") ||
+				matchesKey(data, "ctrl+w") ||
+				data === "\x08" ||
+				data === "\x17"
+			) {
+				const cut = findPrevWordBoundary(this.draft.name, this.draft.name.length);
+				this.draft.name = this.draft.name.slice(0, cut);
+				this.formError = undefined;
+				return;
+			}
+			if (matchesKey(data, "backspace") || data === "\x7f") {
+				this.draft.name = this.draft.name.slice(
+					0,
+					prevCodePointIndex(this.draft.name, this.draft.name.length),
+				);
+				this.formError = undefined;
+				return;
+			}
+			if (matchesKey(data, "ctrl+u")) {
+				this.draft.name = "";
+				this.formError = undefined;
+				return;
+			}
+			if (ch !== undefined) {
+				this.draft.name += ch;
+				this.formError = undefined;
+			}
+			return;
+		}
+
+		// Non-text fields support j/k vertical navigation too
+		if (ch === "j") {
+			this.moveFormField(1);
+			return;
+		}
+		if (ch === "k") {
+			this.moveFormField(-1);
+			return;
+		}
+
+		if (this.formField === "scope") {
+			if (
+				matchesKey(data, "left") ||
+				matchesKey(data, "right") ||
+				ch === "h" ||
+				ch === "l" ||
+				ch === " " ||
+				matchesKey(data, "enter") ||
+				data === "\r"
+			) {
+				const hasProject = Boolean(this.deps.store.getScopePaths().projectPath);
+				if (hasProject) {
+					this.draft.scope = this.draft.scope === "project" ? "global" : "project";
+				} else {
+					this.draft.scope = "global";
+				}
+			}
+			return;
+		}
+
+		if (this.formField === "model") {
+			if (matchesKey(data, "left") || ch === "h") {
+				this.cycleModel(-1);
+				return;
+			}
+			if (matchesKey(data, "right") || ch === "l") {
+				this.cycleModel(1);
+				return;
+			}
+			if (matchesKey(data, "enter") || data === "\r" || ch === " ") {
+				this.openPicker("model");
+			}
+			return;
+		}
+
+		if (this.formField === "thinking") {
+			if (matchesKey(data, "left") || ch === "h") {
+				this.cycleThinking(-1);
+				return;
+			}
+			if (matchesKey(data, "right") || ch === "l" || ch === " " || matchesKey(data, "enter") || data === "\r") {
+				this.cycleThinking(1);
+			}
+			return;
+		}
+
+		if (this.formField === "skills") {
+			if (matchesKey(data, "enter") || data === "\r" || ch === " ") {
+				this.openPicker("skills");
+			}
+			return;
+		}
+
+		if (this.formField === "tools") {
+			if (matchesKey(data, "enter") || data === "\r" || ch === " ") {
+				this.openPicker("tools");
+			}
+			return;
+		}
+
+		if (this.formField === "mcpServers") {
+			if (matchesKey(data, "enter") || data === "\r" || ch === " ") {
+				this.openPicker("mcp");
+			}
+			return;
+		}
+
+		if (this.formField === "actions") {
+			const btnCount = this.editingOriginalName ? 3 : 2;
+			if (matchesKey(data, "left") || ch === "h") {
+				this.actionBtnIdx = (this.actionBtnIdx - 1 + btnCount) % btnCount;
+				return;
+			}
+			if (matchesKey(data, "right") || ch === "l") {
+				this.actionBtnIdx = (this.actionBtnIdx + 1) % btnCount;
+				return;
+			}
+			if (matchesKey(data, "enter") || data === "\r" || ch === " ") {
+				if (this.actionBtnIdx === 0) {
+					this.saveDraft();
+				} else if (this.actionBtnIdx === 1) {
+					this.view = "list";
+				} else if (this.actionBtnIdx === 2 && this.editingOriginalName) {
+					this.executeDelete(this.editingOriginalName, this.editingOriginalScope);
+				}
+			}
+		}
+	}
+
+	private handlePickerInput(data: string, ch: string | undefined): void {
+		const rows = this.getPickerRows();
+
+		if (matchesKey(data, "escape")) {
+			this.view = "form";
+			return;
+		}
+		if (matchesKey(data, "down") || matchesKey(data, "ctrl+n")) {
+			if (rows.length > 0) this.pickerCursor = (this.pickerCursor + 1) % rows.length;
+			return;
+		}
+		if (matchesKey(data, "up") || matchesKey(data, "ctrl+p")) {
+			if (rows.length > 0) this.pickerCursor = (this.pickerCursor - 1 + rows.length) % rows.length;
+			return;
+		}
+
+		if (this.pickerKind === "model") {
+			if (matchesKey(data, "enter") || data === "\r") {
+				const sel = rows[Math.min(this.pickerCursor, Math.max(0, rows.length - 1))];
+				if (sel) {
+					this.applyModelToDraft(sel.id);
+				}
+				this.view = "form";
+				return;
+			}
+		} else {
+			// Multi-select pickers: Space toggles row, Ctrl+A toggles all visible, Enter applies
+			if (ch === " ") {
+				const sel = rows[Math.min(this.pickerCursor, Math.max(0, rows.length - 1))];
+				if (sel) {
+					if (this.pickerSelected.has(sel.id)) this.pickerSelected.delete(sel.id);
+					else this.pickerSelected.add(sel.id);
+				}
+				return;
+			}
+			if (this.pickerKind === "skills" && matchesKey(data, "ctrl+g")) {
+				const sel = rows[Math.min(this.pickerCursor, Math.max(0, rows.length - 1))];
+				if (sel) {
+					const targetGroup = sel.group ?? "local";
+					const groupIds = rows
+						.filter((r) => (r.group ?? "local") === targetGroup)
+						.map((r) => r.id);
+					this.toggleSkillGroupIds(groupIds);
+				}
+				return;
+			}
+			if (this.pickerKind === "skills" && matchesKey(data, "ctrl+s")) {
+				this.skillsSortMode = this.skillsSortMode === "group" ? "alpha" : "group";
+				this.pickerCursor = 0;
+				this.pickerScroll = 0;
+				return;
+			}
+			if (matchesKey(data, "ctrl+a")) {
+				const allChecked = rows.length > 0 && rows.every((r) => this.pickerSelected.has(r.id));
+				for (const r of rows) {
+					if (allChecked) this.pickerSelected.delete(r.id);
+					else this.pickerSelected.add(r.id);
+				}
+				return;
+			}
+			if (matchesKey(data, "enter") || data === "\r") {
+				this.commitPicker();
+				return;
+			}
+		}
+
+		// Filter query editing
+		const pasted = extractBracketedPasteText(data);
+		if (pasted !== undefined) {
+			const clean = pasted.replace(/\n+/g, " ").trim();
+			if (clean) {
+				this.pickerQuery += clean;
+				this.pickerCursor = 0;
+			}
+			return;
+		}
+		if (
+			matchesKey(data, "ctrl+backspace") ||
+			matchesKey(data, "ctrl+w") ||
+			data === "\x08" ||
+			data === "\x17"
+		) {
+			const cut = findPrevWordBoundary(this.pickerQuery, this.pickerQuery.length);
+			this.pickerQuery = this.pickerQuery.slice(0, cut);
+			this.pickerCursor = 0;
+			return;
+		}
+		if (matchesKey(data, "backspace") || data === "\x7f") {
+			this.pickerQuery = this.pickerQuery.slice(
+				0,
+				prevCodePointIndex(this.pickerQuery, this.pickerQuery.length),
+			);
+			this.pickerCursor = 0;
+			return;
+		}
+		if (matchesKey(data, "ctrl+u")) {
+			this.pickerQuery = "";
+			this.pickerCursor = 0;
+			return;
+		}
+		if (ch !== undefined) {
+			this.pickerQuery += ch;
+			this.pickerCursor = 0;
+		}
+	}
+
+	// ── Mouse Handling ───────────────────────────────────────────────────────
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
+		if (!this.openFlag) return { handled: false, render: false };
+
+		if (event.type === "wheel") {
+			const delta: -1 | 1 = (event.wheelDelta ?? 0) > 0 ? 1 : -1;
+			if (this.view === "list") {
+				const presets = this.deps.store.getAll();
+				if (presets.length > 0) {
+					this.listCursor = Math.max(0, Math.min(presets.length - 1, this.listCursor + delta));
+				}
+				return { handled: true, render: true };
+			}
+			if (this.view === "form") {
+				this.moveFormField(delta);
+				return { handled: true, render: true };
+			}
+			const rows = this.getPickerRows();
+			if (rows.length > 0) {
+				this.pickerCursor = Math.max(0, Math.min(rows.length - 1, this.pickerCursor + delta));
+			}
+			return { handled: true, render: true };
+		}
+
+		if (event.type !== "click" || event.button !== "left") {
+			return { handled: true, render: false };
+		}
+
+		// Check hit regions inside modal first
+		for (let i = this.hitRegions.length - 1; i >= 0; i--) {
+			const r = this.hitRegions[i]!;
+			if (
+				event.x >= r.x &&
+				event.x < r.x + r.width &&
+				event.y >= r.y &&
+				event.y < r.y + r.height
+			) {
+				r.onClick();
+				return { handled: true, render: true };
+			}
+		}
+
+		// Clicking outside the modal closes it cleanly
+		if (this.modalBounds) {
+			const b = this.modalBounds;
+			const inside =
+				event.x >= b.x &&
+				event.x < b.x + b.width &&
+				event.y >= b.y &&
+				event.y < b.y + b.height;
+			if (!inside) {
+				this.close();
+				return { handled: true, render: true };
+			}
+		}
+
+		return { handled: true, render: false };
+	}
+
+	// ── Rendering ────────────────────────────────────────────────────────────
+
+	composite(screen: string[], totalWidth: number, termHeight: number): void {
+		if (!this.openFlag) return;
+		this.hitRegions = [];
+
+		const modalW = Math.max(44, Math.min(totalWidth - 4, 94));
+		const modalH = Math.max(12, Math.min(termHeight - 4, 24));
+		const startRow = Math.max(1, Math.floor((termHeight - modalH) / 2));
+		const startCol = Math.max(2, Math.floor((totalWidth - modalW) / 2));
+		const innerW = modalW - 2;
+		const bodyH = Math.max(4, modalH - 2);
+		const bodyOriginX = startCol + 1;
+		const bodyOriginY = startRow + 1;
+
+		this.modalBounds = { x: startCol, y: startRow, width: modalW, height: modalH };
+
+		let title = "Subagent Presets (@name)";
+		let rightLabel = "Esc close";
+		let bodyLines: string[];
+
+		if (this.view === "list") {
+			rightLabel = "n new · Enter edit · d delete · Esc close";
+			bodyLines = this.renderListBody(innerW, bodyH, bodyOriginX, bodyOriginY);
+		} else if (this.view === "form") {
+			title = this.editingOriginalName
+				? `Edit Subagent Preset · @${this.editingOriginalName}`
+				: "New Subagent Preset";
+			rightLabel = "Ctrl+S save · Tab next · Esc back";
+			bodyLines = this.renderFormBody(innerW, bodyH, bodyOriginX, bodyOriginY);
+		} else {
+			const kindLabel =
+				this.pickerKind === "model"
+					? "Select Model"
+					: this.pickerKind === "skills"
+						? "Select Skills"
+						: this.pickerKind === "tools"
+							? "Select Tools"
+							: "Select MCP Servers";
+			title = `Subagent Preset · ${kindLabel}`;
+			rightLabel =
+				this.pickerKind === "model"
+					? "Enter choose · Esc back"
+					: "Space toggle · Ctrl+A all · Enter apply · Esc back";
+			bodyLines = this.renderPickerBody(innerW, bodyH, bodyOriginX, bodyOriginY);
+		}
+
+		const box = renderBoxPane({
+			title,
+			rightLabel,
+			width: modalW,
+			height: modalH,
+			focused: true,
+			lines: bodyLines,
+		});
+
+		for (let i = 0; i < box.length; i++) {
+			const r = startRow + i;
+			if (r >= 0 && r < screen.length) {
+				screen[r] = compositeTuiLine(screen[r]!, box[i]!, startCol, modalW, totalWidth);
+			}
+		}
+	}
+
+	private renderListBody(
+		innerW: number,
+		bodyH: number,
+		originX: number,
+		originY: number,
+	): string[] {
+		const g = getGlyphs();
+		const presets = this.deps.store.getAll();
+		const rows: string[] = [];
+
+		// Row 0: Action toolbar
+		const newBtn = "[ + New Preset (n) ]";
+		const editBtn = "[ Edit ]";
+		const delBtn = "[ Delete ]";
+		const closeBtn = "[ Close ]";
+		const countInfo = `${presets.length} preset${presets.length === 1 ? "" : "s"}`;
+
+		let leftBar = ` ${paint(newBtn, PALETTE.success, PALETTE.bold)}`;
+		this.hitRegions.push({
+			x: originX + 1,
+			y: originY,
+			width: newBtn.length,
+			height: 1,
+			onClick: () => this.startCreateForm(),
+		});
+
+		if (presets.length > 0) {
+			const editX = originX + 1 + newBtn.length + 2;
+			leftBar += `  ${paint(editBtn, PALETTE.info, PALETTE.bold)}`;
+			this.hitRegions.push({
+				x: editX,
+				y: originY,
+				width: editBtn.length,
+				height: 1,
+				onClick: () => {
+					const cur = presets[this.listCursor];
+					if (cur) this.startEditForm(cur);
+				},
+			});
+			const delX = editX + editBtn.length + 2;
+			leftBar += `  ${paint(delBtn, PALETTE.danger)}`;
+			this.hitRegions.push({
+				x: delX,
+				y: originY,
+				width: delBtn.length,
+				height: 1,
+				onClick: () => {
+					const cur = presets[this.listCursor];
+					if (cur) this.confirmDeleteName = cur.name;
+				},
+			});
+		}
+
+		const rightBar = `${paint(countInfo, PALETTE.inkMuted)}  ${paint(closeBtn, PALETTE.inkMuted)} `;
+		const closeX = originX + Math.max(0, innerW - closeBtn.length - 1);
+		this.hitRegions.push({
+			x: closeX,
+			y: originY,
+			width: closeBtn.length,
+			height: 1,
+			onClick: () => this.close(),
+		});
+
+		rows.push(fillRow(leftBar, rightBar, innerW));
+		rows.push(paint("─".repeat(innerW), PALETTE.border));
+
+		// Reserve footer preview (3 lines + divider) if enough height
+		const footerLines = bodyH >= 10 ? 4 : 2;
+		const listH = Math.max(2, bodyH - rows.length - footerLines);
+
+		if (presets.length === 0) {
+			rows.push("");
+			rows.push(
+				padRight(
+					`  ${paint("No subagent presets configured yet.", PALETTE.ink, PALETTE.bold)}`,
+					innerW,
+				),
+			);
+			rows.push(
+				padRight(
+					`  ${paint("Press 'n' or click [+ New Preset] to define reusable @name subagent configs.", PALETTE.inkMuted)}`,
+					innerW,
+				),
+			);
+			rows.push(
+				padRight(
+					`  ${paint("Once saved, type @ in the prompt box to fuzzy-find subagents & files together.", PALETTE.inkMuted)}`,
+					innerW,
+				),
+			);
+			while (rows.length < bodyH) rows.push("");
+			return rows.slice(0, bodyH);
+		}
+
+		const clampedCursor = Math.max(0, Math.min(this.listCursor, presets.length - 1));
+		this.listCursor = clampedCursor;
+		if (clampedCursor < this.listScroll) this.listScroll = clampedCursor;
+		if (clampedCursor >= this.listScroll + listH) this.listScroll = clampedCursor - listH + 1;
+		this.listScroll = Math.max(0, Math.min(this.listScroll, Math.max(0, presets.length - listH)));
+
+		const visibleCount = Math.min(listH, presets.length - this.listScroll);
+		for (let i = 0; i < visibleCount; i++) {
+			const idx = this.listScroll + i;
+			const p = presets[idx]!;
+			const isSel = idx === clampedCursor;
+			const rowY = originY + rows.length;
+			const scopeTag = p.scope === "global" ? "[glob]" : "[proj]";
+			const modelDisp = p.model || "inherit";
+			const counts: string[] = [];
+			if (p.skills.length > 0) counts.push(`${p.skills.length}s`);
+			if (p.tools.length > 0) counts.push(`${p.tools.length}t`);
+			if (p.mcpServers.length > 0) counts.push(`${p.mcpServers.length}mcp`);
+			const rightMeta = `${modelDisp} (${p.thinking})${counts.length ? ` · ${counts.join(" ")}` : ""} `;
+
+			if (isSel) {
+				const leftText = ` ${g.play} @${p.name} ${scopeTag}`;
+				const budget = Math.max(8, innerW - visibleWidth(leftText) - 2);
+				const rightFit = truncateToWidth(rightMeta, budget, "…");
+				rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(leftText, rightFit, innerW)}${PALETTE.reset}`);
+			} else {
+				const leftText = `   ${paint(`@${p.name}`, PALETTE.magenta, PALETTE.bold)} ${paint(scopeTag, PALETTE.inkMuted)}`;
+				const budget = Math.max(8, innerW - visibleWidth(leftText) - 2);
+				const rightFit = paint(truncateToWidth(rightMeta, budget, "…"), PALETTE.inkMuted);
+				rows.push(fillRow(leftText, rightFit, innerW));
+			}
+
+			this.hitRegions.push({
+				x: originX,
+				y: rowY,
+				width: innerW,
+				height: 1,
+				onClick: () => {
+					if (this.listCursor === idx) {
+						this.startEditForm(p);
+					} else {
+						this.listCursor = idx;
+						this.confirmDeleteName = undefined;
+					}
+				},
+			});
+		}
+
+		while (rows.length < bodyH - footerLines) rows.push("");
+		rows.push(paint("─".repeat(innerW), PALETTE.border));
+
+		const selected = presets[clampedCursor]!;
+		if (this.confirmDeleteName) {
+			const confirmY = originY + rows.length;
+			const yesLabel = "[ Yes, Delete (y) ]";
+			const noLabel = "[ Cancel (n) ]";
+			const prefix = ` ${paint(`Delete preset @${this.confirmDeleteName}?`, PALETTE.danger, PALETTE.bold)}  `;
+			const yesX = originX + visibleWidth(prefix);
+			const noX = yesX + yesLabel.length + 2;
+			rows.push(
+				padRight(
+					`${prefix}${paint(yesLabel, PALETTE.danger, PALETTE.bold)}  ${paint(noLabel, PALETTE.inkMuted)}`,
+					innerW,
+				),
+			);
+			this.hitRegions.push({
+				x: yesX,
+				y: confirmY,
+				width: yesLabel.length,
+				height: 1,
+				onClick: () => {
+					const target = this.deps.store.getByName(this.confirmDeleteName!);
+					this.executeDelete(this.confirmDeleteName!, target?.scope);
+				},
+			});
+			this.hitRegions.push({
+				x: noX,
+				y: confirmY,
+				width: noLabel.length,
+				height: 1,
+				onClick: () => {
+					this.confirmDeleteName = undefined;
+				},
+			});
+		} else if (footerLines >= 4) {
+			rows.push(
+				padRight(
+					` ${paint("Model:", PALETTE.accent, PALETTE.bold)} ${paint(selected.model || "(inherit parent)", PALETTE.ink)}   ${paint("Thinking:", PALETTE.accent, PALETTE.bold)} ${paint(selected.thinking, PALETTE.info, PALETTE.bold)}`,
+					innerW,
+				),
+			);
+			rows.push(
+				padRight(
+					` ${paint("Skills:", PALETTE.inkMuted)} ${paint(summarizeList(selected.skills, "none", 4), PALETTE.ink)}   ${paint("Tools:", PALETTE.inkMuted)} ${paint(summarizeList(selected.tools, "all (unrestricted)", 4), PALETTE.ink)}`,
+					innerW,
+				),
+			);
+			rows.push(
+				padRight(
+					` ${paint("MCP:", PALETTE.inkMuted)} ${paint(summarizeList(selected.mcpServers, "none", 4), PALETTE.ink)}`,
+					innerW,
+				),
+			);
+		} else {
+			rows.push(
+				padRight(
+					` ${paint(`@${selected.name}`, PALETTE.magenta, PALETTE.bold)} · ${selected.model || "inherit"} (${selected.thinking})`,
+					innerW,
+				),
+			);
+		}
+
+		while (rows.length < bodyH) rows.push("");
+		return rows.slice(0, bodyH);
+	}
+
+	private renderFormBody(
+		innerW: number,
+		bodyH: number,
+		originX: number,
+		originY: number,
+	): string[] {
+		const g = getGlyphs();
+		const rows: string[] = [];
+		const supportedThinking = this.getSupportedThinkingForDraft();
+		const selectedModelOpt = this.findModelOption(this.draft.model);
+
+		const addFieldRow = (
+			field: FormField,
+			label: string,
+			valueRendered: string,
+			hint: string,
+			onClick?: () => void,
+		) => {
+			const isFocused = this.formField === field;
+			const rowY = originY + rows.length;
+			const prefix = isFocused
+				? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ${paint(label.padEnd(11), PALETTE.accent, PALETTE.bold)} `
+				: `   ${paint(label.padEnd(11), PALETTE.inkMuted)} `;
+			const hintStr = hint ? `${paint(hint, PALETTE.inkMuted)} ` : "";
+			const line = fillRow(`${prefix}${valueRendered}`, hintStr, innerW);
+			rows.push(line);
+			if (onClick) {
+				this.hitRegions.push({
+					x: originX,
+					y: rowY,
+					width: innerW,
+					height: 1,
+					onClick,
+				});
+			}
+		};
+
+		// 1. Name
+		const nameCursor = this.formField === "name" ? paint("▏", PALETTE.accent, PALETTE.bold) : "";
+		const nameVal = this.draft.name
+			? `${paint("@", PALETTE.magenta, PALETTE.bold)}${paint(this.draft.name, PALETTE.ink, PALETTE.bold)}${nameCursor}`
+			: `${paint("@", PALETTE.magenta)}${nameCursor}${paint("slug (e.g. reviewer, fast-scout)", PALETTE.inkMuted)}`;
+		addFieldRow("name", "Name", nameVal, "lowercase a-z 0-9 - _", () => {
+			this.formField = "name";
+		});
+
+		// 2. Scope
+		const hasProject = Boolean(this.deps.store.getScopePaths().projectPath);
+		const projPill =
+			this.draft.scope === "project"
+				? `${PALETTE.inverse}${PALETTE.bold} project ${PALETTE.reset}`
+				: paint(" project ", PALETTE.inkMuted);
+		const globPill =
+			this.draft.scope === "global"
+				? `${PALETTE.inverse}${PALETTE.bold} global ${PALETTE.reset}`
+				: paint(" global ", PALETTE.inkMuted);
+		addFieldRow(
+			"scope",
+			"Scope",
+			`${projPill} ${globPill}`,
+			hasProject ? "Space/←→ toggle" : "global only (no cwd)",
+			() => {
+				this.formField = "scope";
+				if (hasProject) {
+					this.draft.scope = this.draft.scope === "project" ? "global" : "project";
+				}
+			},
+		);
+
+		// 3. Model
+		const modelText = this.draft.model
+			? paint(this.draft.model, PALETTE.info, PALETTE.bold)
+			: paint("(inherit parent model)", PALETTE.inkMuted);
+		const modelRangeHint = selectedModelOpt
+			? `${formatThinkingRange(selectedModelOpt.supportedThinkingLevels)} · Enter pick`
+			: "←→ cycle · Enter pick/type";
+		addFieldRow("model", "Model", modelText, modelRangeHint, () => {
+			this.formField = "model";
+			this.openPicker("model");
+		});
+
+		// 4. Thinking (inline clickable pills with supported vs unsupported indicators)
+		const thinkingRowY = originY + rows.length;
+		const isThinkingFocused = this.formField === "thinking";
+		const thinkingPrefix = isThinkingFocused
+			? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ${paint("Thinking".padEnd(11), PALETTE.accent, PALETTE.bold)} `
+			: `   ${paint("Thinking".padEnd(11), PALETTE.inkMuted)} `;
+		let pillX = originX + visibleWidth(thinkingPrefix);
+		const pillParts: string[] = [];
+		for (const lvl of ALL_THINKING_LEVELS) {
+			const isActive = this.draft.thinking === lvl;
+			const isSupported = supportedThinking.includes(lvl);
+			const rawPill = isActive ? `[${lvl}]` : ` ${lvl} `;
+			const styled = isActive
+				? `${PALETTE.inverse}${PALETTE.bold}${rawPill}${PALETTE.reset}`
+				: isSupported
+					? paint(rawPill, PALETTE.ink)
+					: paint(rawPill, PALETTE.dim, PALETTE.strike);
+			pillParts.push(styled);
+			if (isSupported) {
+				const clickX = pillX;
+				this.hitRegions.push({
+					x: clickX,
+					y: thinkingRowY,
+					width: rawPill.length,
+					height: 1,
+					onClick: () => {
+						this.formField = "thinking";
+						this.draft.thinking = lvl;
+						this.formNote = undefined;
+					},
+				});
+			}
+			pillX += rawPill.length + 1;
+		}
+		rows.push(padRight(`${thinkingPrefix}${pillParts.join(" ")}`, innerW));
+
+		// 5. Skills
+		const skillAvail = this.deps.getAvailableSkills().length;
+		const skillsVal =
+			this.draft.skills.length > 0
+				? `${paint(`${this.draft.skills.length} selected`, PALETTE.success, PALETTE.bold)} ${paint(`(${summarizeList(this.draft.skills, "", 3)})`, PALETTE.inkMuted)}`
+				: paint(`none (${skillAvail} available)`, PALETTE.inkMuted);
+		addFieldRow("skills", "Skills", skillsVal, "Enter pick", () => {
+			this.formField = "skills";
+			this.openPicker("skills");
+		});
+
+		// 6. Tools
+		const toolAvail = this.deps.getAvailableTools().length;
+		const toolsVal =
+			this.draft.tools.length > 0
+				? `${paint(`${this.draft.tools.length} selected`, PALETTE.success, PALETTE.bold)} ${paint(`(${summarizeList(this.draft.tools, "", 4)})`, PALETTE.inkMuted)}`
+				: paint(`all / unrestricted (${toolAvail} discovered)`, PALETTE.inkMuted);
+		addFieldRow("tools", "Tools", toolsVal, "Enter pick", () => {
+			this.formField = "tools";
+			this.openPicker("tools");
+		});
+
+		// 7. MCP Servers
+		const mcpServers = this.deps.getAvailableMcpServers();
+		const selectedMcpToolCount = this.draft.mcpServers.reduce((acc, name) => {
+			const srv = mcpServers.find((s) => s.name === name);
+			return acc + (srv?.tools.length ?? 0);
+		}, 0);
+		const mcpVal =
+			this.draft.mcpServers.length > 0
+				? `${paint(`${this.draft.mcpServers.length} selected`, PALETTE.success, PALETTE.bold)} ${paint(`(${summarizeList(this.draft.mcpServers, "", 3)}${selectedMcpToolCount > 0 ? ` · ${selectedMcpToolCount} tools` : ""})`, PALETTE.inkMuted)}`
+				: paint(`none (${mcpServers.length} available)`, PALETTE.inkMuted);
+		addFieldRow("mcpServers", "MCP", mcpVal, "Enter pick", () => {
+			this.formField = "mcpServers";
+			this.openPicker("mcp");
+		});
+
+		rows.push("");
+
+		// Validation error or note banner
+		if (this.formError) {
+			rows.push(padRight(`  ${paint(`! ${this.formError}`, PALETTE.danger, PALETTE.bold)}`, innerW));
+		} else if (this.formNote) {
+			rows.push(padRight(`  ${paint(`ℹ ${this.formNote}`, PALETTE.accent)}`, innerW));
+		} else {
+			const previewName = this.draft.name.trim() || "<name>";
+			rows.push(
+				padRight(
+					`  ${paint(`Reference in prompts with @${previewName}`, PALETTE.inkMuted)}`,
+					innerW,
+				),
+			);
+		}
+
+		rows.push(paint("─".repeat(innerW), PALETTE.border));
+
+		// 8. Action buttons row
+		const actionsY = originY + rows.length;
+		const isActionsFocused = this.formField === "actions";
+		const saveLabel = "[ Save Preset (Ctrl+S) ]";
+		const cancelLabel = "[ Cancel (Esc) ]";
+		const delLabel = "[ Delete ]";
+
+		const styleBtn = (label: string, idx: number, baseColor: string) =>
+			isActionsFocused && this.actionBtnIdx === idx
+				? `${PALETTE.inverse}${PALETTE.bold}${label}${PALETTE.reset}`
+				: paint(label, baseColor, PALETTE.bold);
+
+		const btnLead = isActionsFocused ? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ` : "   ";
+		let btnX = originX + visibleWidth(btnLead);
+		let btnLine = `${btnLead}${styleBtn(saveLabel, 0, PALETTE.success)}`;
+		this.hitRegions.push({
+			x: btnX,
+			y: actionsY,
+			width: saveLabel.length,
+			height: 1,
+			onClick: () => this.saveDraft(),
+		});
+		btnX += saveLabel.length + 2;
+
+		btnLine += `  ${styleBtn(cancelLabel, 1, PALETTE.inkMuted)}`;
+		this.hitRegions.push({
+			x: btnX,
+			y: actionsY,
+			width: cancelLabel.length,
+			height: 1,
+			onClick: () => {
+				this.formError = undefined;
+				this.view = "list";
+			},
+		});
+		btnX += cancelLabel.length + 2;
+
+		if (this.editingOriginalName) {
+			btnLine += `  ${styleBtn(delLabel, 2, PALETTE.danger)}`;
+			this.hitRegions.push({
+				x: btnX,
+				y: actionsY,
+				width: delLabel.length,
+				height: 1,
+				onClick: () => {
+					if (this.editingOriginalName) {
+						this.executeDelete(this.editingOriginalName, this.editingOriginalScope);
+					}
+				},
+			});
+		}
+		rows.push(padRight(btnLine, innerW));
+
+		while (rows.length < bodyH) rows.push("");
+		return rows.slice(0, bodyH);
+	}
+
+	private renderPickerBody(
+		innerW: number,
+		bodyH: number,
+		originX: number,
+		originY: number,
+	): string[] {
+		const g = getGlyphs();
+		const items = this.getPickerRows();
+		const rows: string[] = [];
+
+		// Row 0: Filter bar
+		const filterPlaceholder =
+			this.pickerKind === "model"
+				? "filter models or type custom provider/model-id…"
+				: "type to filter…";
+		const filterLeft =
+			` ${paint("FILTER", PALETTE.accent, PALETTE.bold)} ${paint(g.promptChevron, PALETTE.accent)} ` +
+			(this.pickerQuery
+				? `${paint(this.pickerQuery, PALETTE.ink)}${paint("▏", PALETTE.accent)}`
+				: paint(filterPlaceholder, PALETTE.inkMuted));
+		const sortPillRaw =
+			this.pickerKind === "skills"
+				? this.skillsSortMode === "group"
+					? "[Group]"
+					: "[A-Z]"
+				: "";
+		const countMeta =
+			this.pickerKind === "model"
+				? `${items.length} models `
+				: this.pickerKind === "skills"
+					? `${this.pickerSelected.size} sel · ${items.length} `
+					: `${this.pickerSelected.size} selected · ${items.length} shown `;
+		const filterRight =
+			this.pickerKind === "skills"
+				? `${paint(countMeta, PALETTE.inkMuted)}${paint(sortPillRaw, PALETTE.accent, PALETTE.bold)} `
+				: paint(countMeta, PALETTE.inkMuted);
+		const filterY = originY + rows.length;
+		rows.push(fillRow(filterLeft, filterRight, innerW));
+		if (this.pickerKind === "skills" && sortPillRaw) {
+			this.hitRegions.push({
+				x: originX + Math.max(0, innerW - sortPillRaw.length - 1),
+				y: filterY,
+				width: sortPillRaw.length,
+				height: 1,
+				onClick: () => {
+					this.skillsSortMode = this.skillsSortMode === "group" ? "alpha" : "group";
+					this.pickerCursor = 0;
+					this.pickerScroll = 0;
+				},
+			});
+		}
+		rows.push(paint("─".repeat(innerW), PALETTE.border));
+
+		// Reserve bottom action bar (2 lines)
+		const footerH = 2;
+		const listH = Math.max(2, bodyH - rows.length - footerH);
+
+		if (items.length === 0) {
+			rows.push(padRight(`  ${paint("No matching items.", PALETTE.inkMuted)}`, innerW));
+		} else if (this.pickerKind === "skills") {
+			// Panel [3]-style grouped & color-coded skills display
+			type SkillPickerDisplayRow =
+				| {
+						kind: "header";
+						group: string;
+						color: string;
+						itemIds: string[];
+						selectedCount: number;
+				  }
+				| { kind: "item"; itemIdx: number; item: PickerRowItem };
+
+			const displayRows: SkillPickerDisplayRow[] = [];
+			if (this.skillsSortMode === "group") {
+				const groupIdsMap = new Map<string, string[]>();
+				for (const it of items) {
+					const grp = it.group ?? "local";
+					const list = groupIdsMap.get(grp) ?? [];
+					list.push(it.id);
+					groupIdsMap.set(grp, list);
+				}
+				let lastGroup: string | undefined;
+				for (let idx = 0; idx < items.length; idx++) {
+					const it = items[idx]!;
+					const grp = it.group ?? "local";
+					if (grp !== lastGroup) {
+						const ids = groupIdsMap.get(grp) ?? [];
+						const selectedCount = ids.filter((id) => this.pickerSelected.has(id)).length;
+						displayRows.push({
+							kind: "header",
+							group: grp,
+							color: it.groupColor ?? resolveSkillGroupColor(grp),
+							itemIds: ids,
+							selectedCount,
+						});
+						lastGroup = grp;
+					}
+					displayRows.push({ kind: "item", itemIdx: idx, item: it });
+				}
+			} else {
+				for (let idx = 0; idx < items.length; idx++) {
+					displayRows.push({ kind: "item", itemIdx: idx, item: items[idx]! });
+				}
+			}
+
+			const clampedCursor = Math.max(0, Math.min(this.pickerCursor, items.length - 1));
+			this.pickerCursor = clampedCursor;
+			let cursorDisplayIdx = displayRows.findIndex(
+				(r) => r.kind === "item" && r.itemIdx === clampedCursor,
+			);
+			if (cursorDisplayIdx < 0) cursorDisplayIdx = 0;
+			if (cursorDisplayIdx < this.pickerScroll) {
+				this.pickerScroll =
+					cursorDisplayIdx > 0 && displayRows[cursorDisplayIdx - 1]?.kind === "header"
+						? cursorDisplayIdx - 1
+						: cursorDisplayIdx;
+			}
+			if (cursorDisplayIdx >= this.pickerScroll + listH) {
+				this.pickerScroll = cursorDisplayIdx - listH + 1;
+			}
+			this.pickerScroll = Math.max(
+				0,
+				Math.min(this.pickerScroll, Math.max(0, displayRows.length - listH)),
+			);
+
+			const visibleCount = Math.min(listH, displayRows.length - this.pickerScroll);
+			for (let i = 0; i < visibleCount; i++) {
+				const row = displayRows[this.pickerScroll + i]!;
+				const rowY = originY + rows.length;
+				if (row.kind === "header") {
+					const total = row.itemIds.length;
+					const allSel = total > 0 && row.selectedCount === total;
+					const someSel = row.selectedCount > 0 && row.selectedCount < total;
+					const grpMark = allSel
+						? paint("[x]", PALETTE.success, PALETTE.bold)
+						: someSel
+							? paint("[-]", PALETTE.accent, PALETTE.bold)
+							: paint("[ ]", PALETTE.inkMuted);
+					const hdrLeft = ` ${grpMark} ${paint("●", row.color, PALETTE.bold)} ${paint(row.group, row.color, PALETTE.bold)} ${paint(`(${row.selectedCount}/${total})`, PALETTE.inkMuted)}`;
+					const hdrRight = paint("click toggle group ", PALETTE.inkMuted);
+					rows.push(
+						visibleWidth(hdrLeft) + visibleWidth(hdrRight) + 2 <= innerW
+							? fillRow(hdrLeft, hdrRight, innerW)
+							: padRight(truncateToWidth(hdrLeft, innerW, "…"), innerW),
+					);
+					this.hitRegions.push({
+						x: originX,
+						y: rowY,
+						width: innerW,
+						height: 1,
+						onClick: () => {
+							this.toggleSkillGroupIds(row.itemIds);
+						},
+					});
+					continue;
+				}
+
+				const { item, itemIdx } = row;
+				const isSel = itemIdx === clampedCursor;
+				const isChecked = this.pickerSelected.has(item.id);
+				const checkMark = isChecked ? "[x]" : "[ ]";
+				const grpLabel = item.group ?? "local";
+				const grpColor = item.groupColor ?? resolveSkillGroupColor(grpLabel);
+				const stateHint =
+					item.state === "model-disabled"
+						? "model-off"
+						: item.state === "disabled"
+							? "off"
+							: "";
+				const detailPlain = stateHint ? `${stateHint} · ${item.detail}` : item.detail;
+
+				if (isSel) {
+					const indent = this.skillsSortMode === "group" ? "  " : " ";
+					const left = `${indent}${g.play} ${checkMark} ▪ ${item.label}`;
+					const budget = Math.max(8, innerW - visibleWidth(left) - 3);
+					const rightLabel =
+						this.skillsSortMode === "alpha"
+							? `${grpLabel}${detailPlain ? ` · ${detailPlain}` : ""}`
+							: detailPlain;
+					const right = rightLabel ? `${truncateToWidth(rightLabel, budget, "…")} ` : "";
+					rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
+				} else {
+					const markStyled = isChecked
+						? paint(checkMark, PALETTE.success, PALETTE.bold)
+						: paint(checkMark, PALETTE.inkMuted);
+					const dotStyled = paint("▪", grpColor);
+					const lblStyled = item.isUnavailable
+						? paint(item.label, PALETTE.inkMuted)
+						: isChecked
+							? paint(item.label, PALETTE.ink, PALETTE.bold)
+							: paint(item.label, PALETTE.ink);
+					const indent = this.skillsSortMode === "group" ? "    " : "   ";
+					const left = `${indent}${markStyled} ${dotStyled} ${lblStyled}`;
+					const budget = Math.max(8, innerW - visibleWidth(left) - 3);
+					let right = "";
+					if (this.skillsSortMode === "alpha" && budget >= grpLabel.length + 2) {
+						const rem = budget - grpLabel.length - 3;
+						const descPart =
+							detailPlain && rem >= 8
+								? `${paint(`${truncateToWidth(detailPlain, rem, "…")} · `, PALETTE.inkMuted)}`
+								: "";
+						right = `${descPart}${paint(grpLabel, grpColor)} `;
+					} else if (detailPlain) {
+						right = paint(`${truncateToWidth(detailPlain, budget, "…")} `, PALETTE.inkMuted);
+					}
+					rows.push(fillRow(left, right, innerW));
+				}
+
+				this.hitRegions.push({
+					x: originX,
+					y: rowY,
+					width: innerW,
+					height: 1,
+					onClick: () => {
+						this.pickerCursor = itemIdx;
+						if (this.pickerSelected.has(item.id)) this.pickerSelected.delete(item.id);
+						else this.pickerSelected.add(item.id);
+					},
+				});
+			}
+		} else {
+			const clampedCursor = Math.max(0, Math.min(this.pickerCursor, items.length - 1));
+			this.pickerCursor = clampedCursor;
+			if (clampedCursor < this.pickerScroll) this.pickerScroll = clampedCursor;
+			if (clampedCursor >= this.pickerScroll + listH) this.pickerScroll = clampedCursor - listH + 1;
+			this.pickerScroll = Math.max(0, Math.min(this.pickerScroll, Math.max(0, items.length - listH)));
+
+			const visibleCount = Math.min(listH, items.length - this.pickerScroll);
+			for (let i = 0; i < visibleCount; i++) {
+				const idx = this.pickerScroll + i;
+				const item = items[idx]!;
+				const isSel = idx === clampedCursor;
+				const rowY = originY + rows.length;
+				const isChecked =
+					this.pickerKind === "model"
+						? item.id === this.draft.model
+						: this.pickerSelected.has(item.id);
+				const checkMark =
+					this.pickerKind === "model"
+						? isChecked
+							? "(*)"
+							: "( )"
+						: isChecked
+							? "[x]"
+							: "[ ]";
+
+				if (isSel) {
+					const left = ` ${g.play} ${checkMark} ${item.label}`;
+					const budget = Math.max(8, innerW - visibleWidth(left) - 3);
+					const right = item.detail ? `${truncateToWidth(item.detail, budget, "…")} ` : "";
+					rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
+				} else {
+					const markStyled = isChecked
+						? paint(checkMark, PALETTE.success, PALETTE.bold)
+						: paint(checkMark, PALETTE.inkMuted);
+					const lblStyled = item.isCustom
+						? paint(item.label, PALETTE.accent, PALETTE.bold)
+						: item.isUnavailable
+							? paint(item.label, PALETTE.inkMuted)
+							: paint(item.label, PALETTE.ink);
+					const left = `   ${markStyled} ${lblStyled}`;
+					const budget = Math.max(8, innerW - visibleWidth(left) - 3);
+					const right = item.detail
+						? paint(`${truncateToWidth(item.detail, budget, "…")} `, PALETTE.inkMuted)
+						: "";
+					rows.push(fillRow(left, right, innerW));
+				}
+
+				this.hitRegions.push({
+					x: originX,
+					y: rowY,
+					width: innerW,
+					height: 1,
+					onClick: () => {
+						this.pickerCursor = idx;
+						if (this.pickerKind === "model") {
+							this.applyModelToDraft(item.id);
+							this.view = "form";
+						} else {
+							if (this.pickerSelected.has(item.id)) this.pickerSelected.delete(item.id);
+							else this.pickerSelected.add(item.id);
+						}
+					},
+				});
+			}
+		}
+
+		while (rows.length < bodyH - footerH) rows.push("");
+		rows.push(paint("─".repeat(innerW), PALETTE.border));
+
+		// Footer action row
+		const footerY = originY + rows.length;
+		if (this.pickerKind === "model") {
+			const backBtn = "[ Back (Esc) ]";
+			rows.push(
+				fillRow(
+					` ${paint("Click or press Enter to choose model", PALETTE.inkMuted)}`,
+					`${paint(backBtn, PALETTE.inkMuted)} `,
+					innerW,
+				),
+			);
+			this.hitRegions.push({
+				x: originX + Math.max(0, innerW - backBtn.length - 1),
+				y: footerY,
+				width: backBtn.length,
+				height: 1,
+				onClick: () => {
+					this.view = "form";
+				},
+			});
+		} else {
+			const applyBtn = "[ Apply (Enter) ]";
+			const backBtn = "[ Cancel (Esc) ]";
+			const footerHint =
+				this.pickerKind === "skills"
+					? "Space toggle · Ctrl+G group · Ctrl+S sort "
+					: "Click / Space toggle · Ctrl+A all ";
+			rows.push(
+				fillRow(
+					` ${paint(applyBtn, PALETTE.success, PALETTE.bold)}  ${paint(backBtn, PALETTE.inkMuted)}`,
+					paint(footerHint, PALETTE.inkMuted),
+					innerW,
+				),
+			);
+			this.hitRegions.push({
+				x: originX + 1,
+				y: footerY,
+				width: applyBtn.length,
+				height: 1,
+				onClick: () => this.commitPicker(),
+			});
+			this.hitRegions.push({
+				x: originX + 1 + applyBtn.length + 2,
+				y: footerY,
+				width: backBtn.length,
+				height: 1,
+				onClick: () => {
+					this.view = "form";
+				},
+			});
+		}
+
+		while (rows.length < bodyH) rows.push("");
+		return rows.slice(0, bodyH);
+	}
+}
+
+// Re-export validatePresetName for tests/callers inspecting modal validation rules
+export { validatePresetName };

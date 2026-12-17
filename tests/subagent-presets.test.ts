@@ -1,0 +1,1051 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
+import { ExtensionsManager } from "../extensions/lazypi/extensions-manager.ts";
+import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
+import lazypi from "../extensions/lazypi/index.ts";
+import { PresetsModalController } from "../extensions/lazypi/presets-modal.ts";
+import {
+	ALL_THINKING_LEVELS,
+	PRESET_CONTEXT_MARKER,
+	SubagentPresetStore,
+	appendPresetContextToPrompt,
+	clampThinkingLevel,
+	extractModelSupportedThinkingLevels,
+	extractReferencedPresets,
+	formatPresetContextBlock,
+	toPresetModelOption,
+	validatePresetName,
+} from "../extensions/lazypi/presets-store.ts";
+import { PromptInput } from "../extensions/lazypi/prompt-input.ts";
+import type { ManagedMcpServer, SubagentPreset } from "../extensions/lazypi/types.ts";
+import { LazyPiWorkspaceView } from "../extensions/lazypi/workspace-view.ts";
+
+const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07/g, "");
+
+function makeTempDirs() {
+	const root = mkdtempSync(join(tmpdir(), "lazypi-presets-"));
+	const cwd = join(root, "workspace");
+	const agentDir = join(root, "agent");
+	mkdirSync(join(cwd, "extensions", "lazypi"), { recursive: true });
+	mkdirSync(join(cwd, "docs"), { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(join(cwd, "README.md"), "# readme\n");
+	writeFileSync(join(cwd, "review-notes.md"), "# review\n");
+	writeFileSync(join(cwd, "extensions", "lazypi", "workspace-view.ts"), "export {};\n");
+	writeFileSync(join(cwd, "extensions", "lazypi", "index.ts"), "export {};\n");
+	writeFileSync(join(cwd, "docs", "workflow.md"), "# workflow\n");
+	return { root, cwd, agentDir };
+}
+
+test("SubagentPresetStore CRUD, validation, scope override, atomic writes, and resilience", () => {
+	const { root, cwd, agentDir } = makeTempDirs();
+	try {
+		const store = new SubagentPresetStore({ cwd, agentDir });
+		assert.deepEqual(store.getAll(), []);
+
+		// Validation rules
+		assert.equal(validatePresetName("", []).ok, false);
+		assert.equal(validatePresetName("Reviewer", []).ok, false);
+		assert.equal(validatePresetName("bad/name", []).ok, false);
+		assert.equal(validatePresetName("bad.name", []).ok, false);
+		assert.equal(validatePresetName("bad name", []).ok, false);
+		assert.equal(validatePresetName("-leading-dash", []).ok, false);
+		assert.equal(validatePresetName("a".repeat(41), []).ok, false);
+		assert.equal(validatePresetName("fast-scout_1", []).ok, true);
+		assert.equal(validatePresetName("reviewer", ["reviewer"]).ok, false);
+		assert.equal(validatePresetName("reviewer", ["reviewer"], "reviewer").ok, true);
+
+		// Save global preset
+		const gRes = store.savePreset(
+			{
+				name: "reviewer",
+				model: "antigravity/claude-sonnet-5-5",
+				thinking: "medium",
+				skills: ["code-review"],
+				tools: ["read", "bash"],
+				mcpServers: [],
+				scope: "global",
+			},
+			{ scope: "global" },
+		);
+		assert.equal(gRes.ok, true);
+		assert.equal(store.getByName("reviewer")?.scope, "global");
+
+		// Duplicate in same scope rejected
+		const dupRes = store.savePreset(
+			{
+				name: "reviewer",
+				model: "antigravity/claude-opus-5-5",
+				thinking: "high",
+				skills: [],
+				tools: [],
+				mcpServers: [],
+				scope: "global",
+			},
+			{ scope: "global" },
+		);
+		assert.equal(dupRes.ok, false);
+
+		// Project preset overrides global preset of the same name
+		const pRes = store.savePreset(
+			{
+				name: "reviewer",
+				model: "antigravity/claude-opus-5-5",
+				thinking: "high",
+				skills: ["code-review", "security"],
+				tools: ["read"],
+				mcpServers: ["github"],
+				scope: "project",
+			},
+			{ scope: "project" },
+		);
+		assert.equal(pRes.ok, true);
+		assert.equal(store.getByName("reviewer")?.scope, "project");
+		assert.equal(store.getByName("reviewer")?.model, "antigravity/claude-opus-5-5");
+
+		// Ensure no leftover atomic .tmp-* files on disk
+		const projDir = join(cwd, ".pi", "lazypi");
+		assert.deepEqual(readdirSync(projDir), ["presets.json"]);
+
+		// Reload from fresh store instance verifies persistence
+		const reloaded = new SubagentPresetStore({ cwd, agentDir });
+		assert.equal(reloaded.getAll().length, 1);
+		assert.deepEqual(reloaded.getByName("reviewer")?.skills, ["code-review", "security"]);
+		assert.deepEqual(reloaded.getByName("reviewer")?.mcpServers, ["github"]);
+
+		// Rename project preset
+		const renRes = reloaded.savePreset(
+			{
+				name: "sec-reviewer",
+				model: "antigravity/claude-opus-5-5",
+				thinking: "high",
+				skills: ["code-review"],
+				tools: ["read"],
+				mcpServers: ["github"],
+				scope: "project",
+			},
+			{ originalName: "reviewer", originalScope: "project", scope: "project" },
+		);
+		assert.equal(renRes.ok, true);
+		assert.equal(reloaded.getByName("sec-reviewer")?.scope, "project");
+		// Global "reviewer" is now visible again!
+		assert.equal(reloaded.getByName("reviewer")?.scope, "global");
+
+		// Delete project preset
+		assert.equal(reloaded.deletePreset("sec-reviewer", "project"), true);
+		assert.equal(reloaded.getByName("sec-reviewer"), undefined);
+
+		// Corrupt JSON & UTF-8 BOM resilience
+		writeFileSync(join(projDir, "presets.json"), "{ invalid json", "utf8");
+		reloaded.reload();
+		assert.equal(reloaded.getByName("reviewer")?.scope, "global");
+
+		writeFileSync(
+			join(projDir, "presets.json"),
+			`\uFEFF${JSON.stringify({ version: 1, presets: [{ name: "bom-agent", model: "openai/gpt-5", thinking: "low", skills: [], tools: [], mcpServers: [] }] })}`,
+			"utf8",
+		);
+		reloaded.reload();
+		assert.equal(reloaded.getByName("bom-agent")?.model, "openai/gpt-5");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Model thinking level extraction and clamping respects reasoning & thinkingLevelMap", () => {
+	const nonReasoning = toPresetModelOption({
+		provider: "antigravity",
+		id: "gemini-pro-orchestrator",
+		reasoning: false,
+	});
+	assert.deepEqual(nonReasoning.supportedThinkingLevels, ["off"]);
+	assert.equal(clampThinkingLevel("high", nonReasoning.supportedThinkingLevels), "off");
+
+	const partialReasoning = toPresetModelOption({
+		provider: "antigravity",
+		id: "claude-opus-5-5",
+		reasoning: true,
+		thinkingLevelMap: {
+			off: null,
+			minimal: null,
+			low: "low",
+			medium: "medium",
+			high: "high",
+			xhigh: null,
+			max: null,
+		},
+	});
+	assert.deepEqual(partialReasoning.supportedThinkingLevels, ["low", "medium", "high"]);
+	assert.equal(clampThinkingLevel("xhigh", partialReasoning.supportedThinkingLevels), "high");
+	assert.equal(clampThinkingLevel("max", partialReasoning.supportedThinkingLevels), "high");
+	assert.equal(clampThinkingLevel("off", partialReasoning.supportedThinkingLevels), "low");
+	assert.equal(clampThinkingLevel("medium", partialReasoning.supportedThinkingLevels), "medium");
+
+	// Unknown / offline model falls back to all 7 levels
+	assert.deepEqual(extractModelSupportedThinkingLevels(undefined), [...ALL_THINKING_LEVELS]);
+});
+
+test("Prompt @<preset-name> resolution matches saved presets cleanly without breaking paths, emails, or checkpoints", () => {
+	const presets: SubagentPreset[] = [
+		{
+			name: "reviewer",
+			model: "antigravity/claude-opus-5-5",
+			thinking: "high",
+			skills: ["code-review"],
+			tools: ["read", "bash"],
+			mcpServers: ["github"],
+		},
+		{
+			name: "readme",
+			model: "antigravity/gemini-4-neon",
+			thinking: "low",
+			skills: [],
+			tools: [],
+			mcpServers: [],
+		},
+	];
+	const mcpServers: ManagedMcpServer[] = [
+		{
+			name: "github",
+			transport: "http",
+			endpoint: "https://mcp.github.example",
+			description: "GitHub MCP",
+			scope: "global",
+			enabled: true,
+			exposure: "codemode",
+			connected: true,
+			estimatedTokens: 500,
+			tools: [
+				{
+					name: "list_prs",
+					fullName: "mcp__github__list_prs",
+					serverName: "github",
+					description: "List PRs",
+					enabled: true,
+					exposure: "codemode",
+					active: true,
+					estimatedTokens: 250,
+				},
+			],
+		},
+	];
+
+	// Should match @reviewer but NOT @README.md, @extensions/lazypi/index.ts, user@reviewer.com, @c05, or @unknown
+	const prompt =
+		"Ask @reviewer to check @README.md, @extensions/lazypi/index.ts, @c05, user@reviewer.com, and @unknown.";
+	const matched = extractReferencedPresets(prompt, presets);
+	assert.deepEqual(
+		matched.map((p) => p.name),
+		["reviewer"],
+	);
+
+	// Sentence-ending period after @readme DOES match @readme
+	const periodMatch = extractReferencedPresets("Run @readme.", presets);
+	assert.deepEqual(
+		periodMatch.map((p) => p.name),
+		["readme"],
+	);
+
+	// Context block includes model, thinking, skills, tools + MCP tools
+	const block = formatPresetContextBlock(matched, mcpServers);
+	assert.ok(block.includes(PRESET_CONTEXT_MARKER));
+	assert.ok(block.includes("@reviewer"));
+	assert.ok(block.includes("model=antigravity/claude-opus-5-5"));
+	assert.ok(block.includes("thinking=high"));
+	assert.ok(block.includes('skills="code-review"'));
+	assert.ok(block.includes("mcp__github__list_prs"));
+	assert.ok(block.includes("mcpServers=[github (mcp__github__list_prs)]"));
+
+	// appendPresetContextToPrompt is idempotent
+	const once = appendPresetContextToPrompt("Check with @reviewer", presets, mcpServers);
+	assert.equal(once.matched.length, 1);
+	assert.ok(once.prompt.includes(PRESET_CONTEXT_MARKER));
+	const twice = appendPresetContextToPrompt(once.prompt, presets, mcpServers);
+	assert.equal(twice.matched.length, 0);
+	assert.equal(twice.prompt, once.prompt);
+});
+
+test("Unified @ fuzzy finder returns both subagent presets and files/folders, supports fuzzy matching, and renders [AGENT] badge", async () => {
+	const { root, cwd } = makeTempDirs();
+	try {
+		const presets: SubagentPreset[] = [
+			{
+				name: "reviewer",
+				model: "antigravity/claude-opus-5-5",
+				thinking: "high",
+				skills: ["code-review"],
+				tools: ["read", "bash"],
+				mcpServers: ["github"],
+			},
+			{
+				name: "fast-scout",
+				model: "antigravity/gemini-4-neon",
+				thinking: "low",
+				skills: [],
+				tools: ["read"],
+				mcpServers: [],
+			},
+			{
+				name: "worker",
+				model: "opencode-go/gpt-5.6-luna",
+				thinking: "medium",
+				skills: [],
+				tools: [],
+				mcpServers: [],
+			},
+		];
+
+		const engine = new FuzzyCommandEngine({
+			getCommands: () => [],
+			getModels: () => [],
+			getCheckpoints: () => [
+				{
+					id: "c01",
+					index: 1,
+					title: "Initial setup",
+					explicitTitle: true,
+					pinned: false,
+					streaming: false,
+					createdAt: Date.now(),
+					userPrompt: "init",
+					assistantText: "ok",
+					thinkingText: "",
+					tools: [],
+					diffs: [],
+				},
+			],
+			getPresets: () => presets,
+			getCwd: () => cwd,
+		});
+
+		// 1. Empty "@" returns BOTH subagent presets AND top-level files/folders
+		const emptyHits = engine.searchAtReferences("@", 10);
+		assert.ok(emptyHits.some((h) => h.kind === "preset" && h.value === "@reviewer"));
+		assert.ok(emptyHits.some((h) => h.kind === "dir" && h.label === "@extensions/"));
+		assert.ok(emptyHits.some((h) => h.kind === "file" && h.label === "@README.md"));
+
+		// 2. Fuzzy query "@rev" matches both @reviewer preset AND @review-notes.md file!
+		const revHits = engine.searchAtReferences("@rev", 10);
+		assert.ok(revHits.some((h) => h.kind === "preset" && h.value === "@reviewer"));
+		assert.ok(revHits.some((h) => h.kind === "file" && h.value === "@review-notes.md"));
+
+		// 3. Fuzzy query "@neon" matches @fast-scout via its model (antigravity/gemini-4-neon)!
+		const neonHits = engine.searchAtReferences("@neon", 10);
+		assert.ok(neonHits.some((h) => h.kind === "preset" && h.value === "@fast-scout"));
+
+		// 4. Fuzzy query "@work" matches both @worker preset AND workspace-view.ts / workflow.md!
+		const workHits = engine.searchAtReferences("@work", 10);
+		assert.ok(workHits.some((h) => h.kind === "preset" && h.value === "@worker"));
+		assert.ok(workHits.some((h) => h.kind === "file" && h.value.includes("workspace-view.ts")));
+
+		// 5. Path-scoped queries (@extensions/, @./) target files cleanly
+		const pathHits = engine.searchAtReferences("@extensions/", 10);
+		assert.ok(pathHits.length > 0);
+		assert.equal(pathHits.some((h) => h.kind === "preset"), false);
+
+		const dotSlashHits = engine.searchAtReferences("@./", 10);
+		assert.ok(dotSlashHits.some((h) => h.value === "@./README.md"));
+		assert.equal(dotSlashHits.some((h) => h.kind === "preset"), false);
+
+		// 5b. Non-starvation: even with 12 presets, empty "@" still surfaces top-level files & folders
+		const manyEngine = new FuzzyCommandEngine({
+			getCommands: () => [],
+			getModels: () => [],
+			getCheckpoints: () => [],
+			getPresets: () =>
+				Array.from({ length: 12 }, (_, i) => ({
+					name: `agent-${String(i).padStart(2, "0")}`,
+					model: "antigravity/gemini-4-neon",
+					thinking: "medium" as const,
+					skills: [],
+					tools: [],
+					mcpServers: [],
+				})),
+			getCwd: () => cwd,
+		});
+		const manyRoot = manyEngine.searchAtReferences("@", 10);
+		assert.equal(manyRoot.length, 10);
+		assert.ok(manyRoot.some((h) => h.kind === "preset"), "presets must be visible");
+		assert.ok(manyRoot.some((h) => h.kind === "dir" || h.kind === "file"), "files/dirs must not be starved by many presets");
+
+		// 5c. wrapPiAutocompleteProvider also merges presets alongside native @ file suggestions
+		const wrapped = engine.wrapPiAutocompleteProvider({
+			triggerCharacters: ["/", "@"],
+			getSuggestions: async () => ({
+				prefix: "@rev",
+				items: [{ value: "@review-notes.md", label: "@review-notes.md", description: "file" }],
+			}),
+			applyCompletion: (lines, cl, cc) => ({ lines, cursorLine: cl, cursorCol: cc }),
+		});
+		const nativeSugg = await wrapped.getSuggestions(["ask @rev"], 0, 8, {
+			signal: new AbortController().signal,
+		});
+		assert.ok(nativeSugg);
+		assert.ok(nativeSugg.items.some((i) => i.value === "@reviewer" && i.description?.includes("[AGENT]")));
+		assert.ok(nativeSugg.items.some((i) => i.value === "@review-notes.md"));
+
+		// 6. Checkpoint query "@c01" still prioritizes checkpoint
+		const ckptHits = engine.searchAtReferences("@c01", 10);
+		assert.equal(ckptHits[0]?.kind, "checkpoint");
+		assert.equal(ckptHits[0]?.value, "@c01");
+
+		// 7. PromptInput inserts @<preset-name> with trailing space and does NOT submit on Enter
+		const prompt = new PromptInput(engine);
+		prompt.setText("ask @rev");
+		assert.ok(prompt.hasSuggestions());
+		const revIdx = prompt.getSuggestions().findIndex((s) => s.kind === "preset" && s.value === "@reviewer");
+		assert.ok(revIdx >= 0);
+		for (let i = 0; i < revIdx; i++) prompt.handleInput("\x1b[B");
+		const acceptRes = prompt.handleInput("\r");
+		assert.equal(acceptRes.action, "handled");
+		assert.equal(prompt.getText(), "ask @reviewer ");
+		assert.equal(prompt.hasSuggestions(), false);
+
+		// 8. LazyPiWorkspaceView renders [AGENT] badge + model/thinking alongside [DIR] and [FILE]
+		const checkpoints = new CheckpointStore();
+		const view = new LazyPiWorkspaceView({
+			tui: { requestRender() {}, terminal: { columns: 120, rows: 34 } } as any,
+			checkpoints,
+			extensions: new ExtensionsManager(
+				{ getCommands: () => [], getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => {} } as any,
+				{
+					version: 1,
+					autoOpen: true,
+					zenMode: false,
+					extensionsCollapsed: false,
+					extensionsTab: "skills",
+					disabledSkills: [],
+					disabledPlugins: [],
+				},
+				() => {},
+			),
+			fuzzy: engine,
+			callbacks: {
+				onSubmitPrompt: () => {},
+				onToggleZen: () => {},
+				onToggleExtCollapse: () => {},
+				onExtensionsTabChange: () => {},
+				onPinCheckpoint: () => {},
+				onRefreshAll: () => {},
+				onReloadSession: () => {},
+				onAbortStreaming: () => {},
+				getSessionMeta: () => ({
+					cwd,
+					cwdLabel: "~/workspace",
+					modelLabel: "gemini-4-neon",
+					thinkingLevel: "medium",
+					contextLabel: "ctx 5%",
+					costLabel: "$0.00",
+					streaming: false,
+					git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0 },
+				}),
+			},
+		});
+
+		view.handleInput("i");
+		view.handleInput("@");
+		const rendered = stripAnsi(view.render(120).join("\n"));
+		assert.ok(rendered.includes("[AGENT]"), "popup should show [AGENT] badge");
+		assert.ok(rendered.includes("@reviewer"), "popup should show @reviewer preset");
+		assert.ok(rendered.includes("claude-opus-5-5 (high)"), "popup should show model + thinking metadata");
+		assert.ok(rendered.includes("[DIR]"), "popup should also show [DIR] badge");
+		assert.ok(rendered.includes("[FILE]"), "popup should also show [FILE] badge");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("PresetsModalController supports full keyboard and mouse CRUD flows including thinking clamping, pickers, and custom models", () => {
+	const { root, cwd, agentDir } = makeTempDirs();
+	try {
+		const store = new SubagentPresetStore({ cwd, agentDir });
+		const toasts: string[] = [];
+		let changedCount = 0;
+
+		const models = [
+			toPresetModelOption({
+				provider: "antigravity",
+				id: "gemini-4-neon",
+				name: "Gemini 4 Neon",
+				reasoning: true,
+				thinkingLevelMap: { low: "low", medium: "medium", high: "high", xhigh: "xhigh" },
+			}),
+			toPresetModelOption({
+				provider: "antigravity",
+				id: "claude-opus-5-5",
+				name: "Claude Opus",
+				reasoning: true,
+				thinkingLevelMap: { low: "low", medium: "medium", high: "high" },
+			}),
+			toPresetModelOption({
+				provider: "antigravity",
+				id: "gemini-pro-orchestrator",
+				reasoning: false,
+			}),
+		];
+
+		const modal = new PresetsModalController({
+			store,
+			getAvailableModels: () => models,
+			getAvailableSkills: () => [
+				{ name: "code-review", description: "Review diffs", group: "qa", enabled: true },
+				{ name: "diagnosing-bugs", description: "Debug hard bugs", group: "dev", enabled: true },
+			],
+			getAvailableTools: () => [
+				{ name: "read", description: "Read files" },
+				{ name: "bash", description: "Run shell" },
+				{ name: "edit", description: "Edit files" },
+			],
+			getAvailableMcpServers: () => [
+				{
+					name: "github",
+					description: "GitHub API",
+					enabled: true,
+					connected: true,
+					tools: [
+						{ name: "list_prs", fullName: "mcp__github__list_prs" },
+						{ name: "get_pr", fullName: "mcp__github__get_pr" },
+					],
+				},
+			],
+			onPresetsChanged: () => {
+				changedCount++;
+			},
+			showToast: (m) => toasts.push(m),
+		});
+
+		const renderScreen = () => {
+			const screen = Array.from({ length: 32 }, () => " ".repeat(110));
+			modal.composite(screen, 110, 32);
+			return screen.map(stripAnsi);
+		};
+
+		// Open in empty list view
+		modal.open();
+		assert.equal(modal.isOpen(), true);
+		assert.equal(modal.getView(), "list");
+		let lines = renderScreen();
+		assert.ok(lines.join("\n").includes("No subagent presets configured yet"));
+
+		// Press 'n' to create a new preset
+		modal.handleInput("n");
+		assert.equal(modal.getView(), "form");
+		assert.equal(modal.getFormField(), "name");
+
+		// Uppercase name rejected on Ctrl+S
+		for (const ch of "BadName") modal.handleInput(ch);
+		modal.handleInput("\x13"); // Ctrl+S
+		assert.equal(modal.getView(), "form");
+		assert.ok(modal.getFormError()?.includes("lowercase"));
+
+		// Clear with Ctrl+U and enter valid slug "reviewer"
+		modal.handleInput("\x15");
+		for (const ch of "reviewer") modal.handleInput(ch);
+
+		// Move to Thinking and set to "xhigh" (valid for default gemini-4-neon)
+		modal.handleInput("\t"); // scope
+		modal.handleInput("\t"); // model
+		modal.handleInput("\t"); // thinking
+		assert.equal(modal.getFormField(), "thinking");
+		modal.handleInput("\x1b[C"); // right -> high
+		modal.handleInput("\x1b[C"); // right -> xhigh
+		assert.equal(modal.getDraft().thinking, "xhigh");
+
+		// Go back to Model, open picker, filter "opus", select claude-opus-5-5 -> thinking clamps to "high"!
+		modal.handleInput("\x1b[A"); // up -> model
+		modal.handleInput("\r"); // open model picker
+		assert.equal(modal.getView(), "picker");
+		assert.equal(modal.getPickerKind(), "model");
+		for (const ch of "opus") modal.handleInput(ch);
+		modal.handleInput("\r"); // choose claude-opus-5-5
+		assert.equal(modal.getView(), "form");
+		assert.equal(modal.getDraft().model, "antigravity/claude-opus-5-5");
+		assert.equal(modal.getDraft().thinking, "high", "thinking should clamp xhigh -> high for opus");
+
+		// Skills multi-select picker
+		modal.handleInput("\t"); // thinking
+		modal.handleInput("\t"); // skills
+		assert.equal(modal.getFormField(), "skills");
+		modal.handleInput("\r");
+		assert.equal(modal.getView(), "picker");
+		assert.equal(modal.getPickerKind(), "skills");
+		// Skills default to panel [3]-style group sort: group "dev" ("diagnosing-bugs") then group "qa" ("code-review")
+		modal.handleInput("\x1b[B"); // move to "code-review" under group "qa"
+		modal.handleInput(" "); // toggle "code-review"
+		modal.handleInput("\r"); // apply
+		assert.deepEqual(modal.getDraft().skills, ["code-review"]);
+
+		// Tools multi-select picker
+		modal.handleInput("\t"); // tools
+		modal.handleInput("\r");
+		assert.equal(modal.getPickerKind(), "tools");
+		modal.handleInput(" "); // toggle "bash" (sorted alpha: bash, edit, read)
+		modal.handleInput("\x1b[B"); // down -> edit
+		modal.handleInput("\x1b[B"); // down -> read
+		modal.handleInput(" "); // toggle "read"
+		modal.handleInput("\r");
+		assert.deepEqual(modal.getDraft().tools, ["bash", "read"]);
+
+		// MCP Servers multi-select picker (verifies MCP tool preview & mouse click toggle + apply)
+		modal.handleInput("\t"); // mcpServers
+		modal.handleInput("\r");
+		assert.equal(modal.getPickerKind(), "mcp");
+		lines = renderScreen();
+		assert.ok(lines.join("\n").includes("list_prs"), "MCP picker should note corresponding MCP tools");
+		// Click the github row via mouse
+		const githubRowY = lines.findIndex((l) => l.includes("github") && l.includes("[ ]"));
+		assert.ok(githubRowY > 0);
+		modal.handleMouse({ type: "click", button: "left", x: 20, y: githubRowY } as any);
+		lines = renderScreen();
+		assert.ok(lines[githubRowY]!.includes("[x]"), "mouse click should toggle MCP server");
+		// Click [ Apply (Enter) ] button
+		const applyY = lines.findIndex((l) => l.includes("[ Apply (Enter) ]"));
+		const applyX = lines[applyY]!.indexOf("[ Apply (Enter) ]") + 2;
+		modal.handleMouse({ type: "click", button: "left", x: applyX, y: applyY } as any);
+		assert.equal(modal.getView(), "form");
+		assert.deepEqual(modal.getDraft().mcpServers, ["github"]);
+
+		// Save via Ctrl+S
+		modal.handleInput("\x13");
+		assert.equal(modal.getView(), "list");
+		assert.equal(changedCount, 1);
+		assert.ok(toasts.some((t) => t.includes("@reviewer")));
+
+		// Verify persisted on disk
+		const saved = store.getByName("reviewer");
+		assert.ok(saved);
+		assert.equal(saved.model, "antigravity/claude-opus-5-5");
+		assert.equal(saved.thinking, "high");
+		assert.deepEqual(saved.skills, ["code-review"]);
+		assert.deepEqual(saved.tools, ["bash", "read"]);
+		assert.deepEqual(saved.mcpServers, ["github"]);
+
+		// Edit via mouse click on already-selected row, test custom offline model input & thinking pill click
+		lines = renderScreen();
+		const revRowY = lines.findIndex((l) => l.includes("@reviewer") && l.includes("[proj]"));
+		assert.ok(revRowY > 0);
+		modal.handleMouse({ type: "click", button: "left", x: 18, y: revRowY } as any);
+		assert.equal(modal.getView(), "form");
+
+		// Click "low" thinking pill directly
+		lines = renderScreen();
+		const thinkRowY = lines.findIndex((l) => l.includes("Thinking"));
+		const lowX = lines[thinkRowY]!.indexOf(" low ") + 2;
+		modal.handleMouse({ type: "click", button: "left", x: lowX, y: thinkRowY } as any);
+		assert.equal(modal.getDraft().thinking, "low");
+
+		// Open model picker, type custom model id not in registry, select it
+		const modelRowY = lines.findIndex((l) => l.includes("Model"));
+		modal.handleMouse({ type: "click", button: "left", x: 20, y: modelRowY } as any);
+		assert.equal(modal.getView(), "picker");
+		for (const ch of "custom/offline-model") modal.handleInput(ch);
+		modal.handleInput("\r");
+		assert.equal(modal.getView(), "form");
+		assert.equal(modal.getDraft().model, "custom/offline-model");
+		modal.handleInput("\x13"); // save update
+		assert.equal(store.getByName("reviewer")?.model, "custom/offline-model");
+
+		// Mouse wheel scrolls form fields and list cursor cleanly
+		store.savePreset(
+			{
+				name: "scout",
+				model: "antigravity/gemini-4-neon",
+				thinking: "low",
+				skills: [],
+				tools: ["read"],
+				mcpServers: [],
+				scope: "project",
+			},
+			{ scope: "project" },
+		);
+		renderScreen();
+		const prevCursor = modal.getListCursor();
+		modal.handleMouse({ type: "wheel", wheelDelta: 1, x: 20, y: 10 } as any);
+		assert.equal(modal.getListCursor(), Math.min(1, prevCursor + 1));
+		modal.handleMouse({ type: "wheel", wheelDelta: -1, x: 20, y: 10 } as any);
+		assert.equal(modal.getListCursor(), 0);
+		store.deletePreset("scout", "project");
+
+		// Delete with confirmation via keyboard
+		modal.handleInput("d");
+		lines = renderScreen();
+		assert.ok(lines.join("\n").includes("Delete preset @reviewer?"));
+		modal.handleInput("y");
+		assert.equal(store.getAll().length, 0);
+
+		// Click outside modal closes it
+		renderScreen();
+		modal.handleMouse({ type: "click", button: "left", x: 0, y: 0 } as any);
+		assert.equal(modal.isOpen(), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("LazyPi extension registers /presets, surfaces it in / fuzzy modal, and resolves @preset mentions on before_agent_start", async () => {
+	const { root, cwd, agentDir } = makeTempDirs();
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+
+	try {
+		// Seed a saved project preset on disk
+		const seedStore = new SubagentPresetStore({ cwd, agentDir });
+		seedStore.savePreset(
+			{
+				name: "reviewer",
+				model: "antigravity/claude-opus-5-5",
+				thinking: "high",
+				skills: ["code-review"],
+				tools: ["read", "bash"],
+				mcpServers: [],
+				scope: "project",
+			},
+			{ scope: "project" },
+		);
+
+		const handlers = new Map<string, Array<(...args: any[]) => any>>();
+		const commands = new Map<string, any>();
+		const sentMessages: Array<{ text: string; opts?: any }> = [];
+
+		const mockPi: any = {
+			on(event: string, fn: (...args: any[]) => any) {
+				const list = handlers.get(event) ?? [];
+				list.push(fn);
+				handlers.set(event, list);
+				return () => {};
+			},
+			registerTool() {},
+			registerCommand(name: string, opts: any) {
+				commands.set(name, opts);
+			},
+			registerShortcut() {},
+			appendEntry() {},
+			getCommands() {
+				return [
+					{ name: "lazypi", description: "Open LazyPi", source: "extension" },
+					{ name: "presets", description: "Configure subagent presets", source: "extension" },
+				];
+			},
+			getAllTools() {
+				return [
+					{ name: "read", description: "Read file" },
+					{ name: "bash", description: "Run command" },
+				];
+			},
+			getActiveTools: () => ["read", "bash"],
+			setActiveTools() {},
+			getThinkingLevel: () => "medium",
+			setThinkingLevel() {},
+			setModel: async () => true,
+			sendUserMessage(text: string, opts?: any) {
+				sentMessages.push({ text, opts });
+			},
+		};
+
+		lazypi(mockPi);
+
+		// 1. /presets registered, does NOT collide with pi-herdr-agents /subagent or /subagents-init
+		assert.ok(commands.has("presets"), "/presets command must be registered");
+		assert.equal(commands.has("subagent"), false);
+		assert.equal(commands.has("subagents-init"), false);
+
+		// 2. Fuzzy / command search surfaces /presets
+		const fuzzy = new FuzzyCommandEngine({
+			getCommands: () => mockPi.getCommands(),
+			getModels: () => [],
+			getCheckpoints: () => [],
+		});
+		const slashHits = fuzzy.searchSlash("/pre", 5);
+		assert.equal(slashHits[0]?.value, "/presets");
+
+		// 3. Start session & mount overlay
+		let mountedView: LazyPiWorkspaceView | undefined;
+		const mockCtx: any = {
+			hasUI: true,
+			mode: "tui",
+			cwd,
+			model: { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" },
+			getContextUsage: () => ({ tokens: 1000, contextWindow: 100000, percent: 1 }),
+			modelRegistry: {
+				getAvailable: () => [
+					{ provider: "antigravity", id: "claude-opus-5-5", name: "Claude Opus", reasoning: true },
+				],
+				getAll: () => [],
+			},
+			sessionManager: { getBranch: () => [] },
+			ui: {
+				setStatus() {},
+				notify() {},
+				addAutocompleteProvider() {},
+				getEditorComponent: () => undefined,
+				setEditorComponent() {},
+				onTerminalInput: () => () => {},
+				custom(factory: any, opts: any) {
+					const fakeTui = {
+						requestRender() {},
+						terminal: { columns: 120, rows: 34 },
+					};
+					mountedView = factory(fakeTui, undefined, undefined, () => {});
+					opts?.onHandle?.({
+						setHidden() {},
+						isHidden: () => false,
+						focus() {},
+						isFocused: () => true,
+					});
+					return new Promise(() => {});
+				},
+			},
+		};
+
+		for (const fn of handlers.get("session_start") ?? []) {
+			await fn({}, mockCtx);
+		}
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mountedView, "LazyPiWorkspaceView should mount");
+
+		// 4. Running /presets command opens the Presets modal popup
+		await commands.get("presets").handler("", mockCtx);
+		assert.equal(mountedView.isPresetsModalOpen(), true);
+		const modalRender = stripAnsi(mountedView.render(120).join("\n"));
+		assert.ok(modalRender.includes("Subagent Presets (@name)"));
+		assert.ok(modalRender.includes("@reviewer"));
+		mountedView.handleInput("\x1b"); // Esc closes modal
+		assert.equal(mountedView.isPresetsModalOpen(), false);
+
+		// 4b. Submitting /presets directly from LazyPi prompt box opens the Presets modal
+		mountedView.handleInput("i");
+		mountedView.prompt.setText("/presets");
+		mountedView.handleInput("\r");
+		await new Promise((r) => setTimeout(r, 15));
+		assert.equal(mountedView.isPresetsModalOpen(), true);
+		mountedView.handleInput("\x1b");
+		assert.equal(mountedView.isPresetsModalOpen(), false);
+
+		// 5. before_agent_start resolves @reviewer into a hidden structured preset context message
+		const beforeHandlers = handlers.get("before_agent_start") ?? [];
+		assert.ok(beforeHandlers.length > 0);
+		const resolvedResult = await beforeHandlers[0]!({
+			type: "before_agent_start",
+			messageType: "user",
+			prompt: "Have @reviewer audit @extensions/lazypi/index.ts",
+			systemPrompt: "",
+			systemPromptOptions: {},
+		}, mockCtx);
+		assert.ok(resolvedResult?.message, "before_agent_start should return hidden preset context message");
+		assert.equal(resolvedResult.message.customType, "lazypi-subagent-presets");
+		assert.equal(resolvedResult.message.display, false);
+		assert.ok(resolvedResult.message.content.includes("@reviewer"));
+		assert.ok(resolvedResult.message.content.includes("antigravity/claude-opus-5-5"));
+		assert.ok(resolvedResult.message.content.includes("thinking=high"));
+
+		// 6. Regular prompts without saved @preset mentions return undefined (no interference!)
+		const plainResult = await beforeHandlers[0]!({
+			type: "before_agent_start",
+			messageType: "user",
+			prompt: "Read @extensions/lazypi/index.ts and @c05 or email user@reviewer.com",
+			systemPrompt: "",
+			systemPromptOptions: {},
+		}, mockCtx);
+		assert.equal(plainResult, undefined);
+
+		// 7. Mid-turn steering prompt appends preset context directly
+		for (const fn of handlers.get("agent_start") ?? []) await fn({}, mockCtx);
+		mountedView.prompt.setText("Now delegate to @reviewer");
+		mountedView.handleInput("i");
+		// First Enter accepts @reviewer autocomplete (with trailing space), second Enter submits
+		mountedView.handleInput("\r");
+		assert.equal(mountedView.prompt.getText(), "Now delegate to @reviewer ");
+		mountedView.handleInput("\r");
+		await new Promise((r) => setTimeout(r, 10));
+		assert.ok(
+			sentMessages.some((m) => m.text.includes(PRESET_CONTEXT_MARKER) && m.text.includes("@reviewer")),
+			"mid-turn steer message should include resolved preset context",
+		);
+
+		mountedView.dispose();
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("PresetsModalController skills picker renders color-coded groups like panel [3] and supports group toggle + sort switch", () => {
+	const root = mkdtempSync(join(tmpdir(), "lazypi-preset-skill-groups-"));
+	try {
+		const store = new SubagentPresetStore({ cwd: root, agentDir: join(root, "agent") });
+		const modal = new PresetsModalController({
+			store,
+			getAvailableModels: () => [],
+			getAvailableSkills: () => [
+				{
+					name: "grill-me",
+					description: "Interview relentlessly",
+					group: "pstack",
+					groupColor: "\x1b[35m",
+					enabled: false,
+					state: "model-disabled",
+				},
+				{
+					name: "diagnosing-bugs",
+					description: "Root cause debugging",
+					group: "pstack",
+					groupColor: "\x1b[35m",
+					enabled: true,
+					state: "enabled",
+				},
+				{
+					name: "animate",
+					description: "Build fluid motion",
+					group: "emil",
+					groupColor: "\x1b[36m",
+					enabled: false,
+					state: "disabled",
+				},
+			],
+			getAvailableTools: () => [],
+			getAvailableMcpServers: () => [],
+		});
+
+		const renderRaw = (): string[] => {
+			const screen = Array.from({ length: 30 }, () => " ".repeat(110));
+			modal.composite(screen, 110, 30);
+			return screen;
+		};
+
+		modal.open();
+		modal.handleInput("n"); // new preset form
+		// Navigate to Skills field: name -> scope -> model -> thinking -> skills
+		modal.handleInput("\t");
+		modal.handleInput("\t");
+		modal.handleInput("\t");
+		modal.handleInput("\t");
+		assert.equal(modal.getFormField(), "skills");
+		modal.handleInput("\r"); // open skills picker
+		assert.equal(modal.getPickerKind(), "skills");
+
+		const rawLines = renderRaw();
+		const plain = stripAnsi(rawLines.join("\n"));
+
+		// Verify group headers & counts matching panel [3] style
+		assert.ok(plain.includes("● emil (0/1)"), "should render emil group header with selected/total count");
+		assert.ok(plain.includes("● pstack (0/2)"), "should render pstack group header with selected/total count");
+		assert.ok(plain.includes("[Group]"), "should default to Group sort mode");
+		// Verify terminal-native ANSI color coding from groupColor is emitted
+		const rawJoined = rawLines.join("\n");
+		assert.ok(rawJoined.includes("\x1b[36m"), "should emit cyan ANSI color for emil group");
+		assert.ok(rawJoined.includes("\x1b[35m"), "should emit magenta ANSI color for pstack group");
+		// Verify emil appears before pstack in group sort
+		assert.ok(plain.indexOf("● emil") < plain.indexOf("● pstack"));
+
+		// Clicking the pstack group header toggles ALL skills in pstack on at once
+		const pstackHeaderY = rawLines.findIndex((l) => stripAnsi(l).includes("● pstack (0/2)"));
+		assert.ok(pstackHeaderY >= 0, "pstack group header should be rendered");
+		modal.handleMouse({ type: "click", button: "left", x: 30, y: pstackHeaderY });
+
+		const afterGroupClick = stripAnsi(renderRaw().join("\n"));
+		assert.ok(afterGroupClick.includes("[x] ● pstack (2/2)"), "clicking group header should select all skills in group");
+		assert.ok(afterGroupClick.includes("[ ] ● emil (0/1)"), "other group should stay unselected");
+
+		// Ctrl+G while cursor is on animate (group emil) toggles emil group via keyboard
+		modal.handleInput("\x07"); // Ctrl+G
+		const afterCtrlG = stripAnsi(renderRaw().join("\n"));
+		assert.ok(afterCtrlG.includes("[x] ● emil (1/1)"), "Ctrl+G should select current skill's group");
+
+		// Ctrl+S switches to Alphabetical [A-Z] view while keeping colored group tags
+		modal.handleInput("\x13"); // Ctrl+S
+		modal.handleInput("\x1b[B"); // move cursor off animate so both emil & pstack unselected rows render colors
+		const alphaRaw = renderRaw().join("\n");
+		const alphaPlain = stripAnsi(alphaRaw);
+		assert.ok(alphaPlain.includes("[A-Z]"), "Ctrl+S should switch to A-Z sort");
+		assert.ok(!alphaPlain.includes("● pstack (2/2)"), "A-Z view should not show group header rows");
+		assert.ok(alphaRaw.includes("\x1b[35m") && alphaRaw.includes("\x1b[36m"), "A-Z view should retain group colors");
+
+		modal.handleInput("\r"); // apply
+		assert.deepEqual(modal.getDraft().skills, ["animate", "diagnosing-bugs", "grill-me"]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Unified @ fuzzy finder surfaces subagent presets, hidden skills, and files together without cross-interference", () => {
+	const root = mkdtempSync(join(tmpdir(), "lazypi-unified-at-all3-"));
+	try {
+		mkdirSync(join(root, "src"), { recursive: true });
+		writeFileSync(join(root, "src", "app.ts"), "export const ok = true;\n");
+		writeFileSync(join(root, "README.md"), "# Test\n");
+
+		const presets: SubagentPreset[] = [
+			{
+				name: "reviewer",
+				model: "antigravity/gemini-4-neon",
+				thinking: "high",
+				skills: ["grill-me"],
+				tools: ["read"],
+				mcpServers: [],
+				scope: "project",
+			},
+		];
+		const skills = [
+			{
+				id: "skill:grill-me",
+				name: "grill-me",
+				description: "Relentless design interview",
+				scope: "global" as const,
+				source: "pstack",
+				filePath: join(root, "grill-me", "SKILL.md"),
+				enabled: false,
+				state: "model-disabled" as const,
+				stateSource: "global" as const,
+				group: "pstack",
+				groupColor: "\x1b[35m",
+			},
+			{
+				id: "skill:secret-perf",
+				name: "secret-perf",
+				description: "Hidden perf audit",
+				scope: "project" as const,
+				source: "local",
+				filePath: join(root, "secret-perf", "SKILL.md"),
+				enabled: false,
+				state: "disabled" as const,
+				stateSource: "project" as const,
+				group: "local",
+				groupColor: "\x1b[36m",
+			},
+		];
+
+		const engine = new FuzzyCommandEngine({
+			getCommands: () => [],
+			getModels: () => [],
+			getCheckpoints: () => [],
+			getPresets: () => presets,
+			getSkills: () => skills,
+			getCwd: () => root,
+		});
+
+		// 1. Bare "@" returns ALL THREE: presets, workspace files/dirs, AND hidden skills
+		const bareHits = engine.searchAtReferences("@", 10);
+		assert.ok(bareHits.some((h) => h.kind === "preset" && h.value === "@reviewer"), "bare @ should show presets");
+		assert.ok(bareHits.some((h) => h.kind === "dir" || h.kind === "file"), "bare @ should show files/folders");
+		assert.ok(
+			bareHits.some((h) => h.kind === "skill" && h.value === "@skill:grill-me"),
+			"bare @ should show hidden skills",
+		);
+
+		// 2. "@skill:" filters strictly to skills (including model-disabled and disabled)
+		const skillOnly = engine.searchAtReferences("@skill:", 10);
+		assert.equal(skillOnly.length, 2);
+		assert.ok(skillOnly.every((h) => h.kind === "skill"));
+
+		// 3. "@src/" stays strictly file/folder path-scoped
+		const pathOnly = engine.searchAtReferences("@src/", 10);
+		assert.ok(pathOnly.length > 0 && pathOnly.every((h) => h.kind === "file" || h.kind === "dir"));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

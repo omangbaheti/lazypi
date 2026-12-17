@@ -418,7 +418,11 @@ export class PromptInput {
 		const after = this.text.slice(this.cursor);
 		const prefixStart = Math.max(0, before.length - this.suggestionPrefix.length);
 		const needsTrailingSpace =
-			(item.kind === "checkpoint" || item.kind === "file") && !after.startsWith(" ");
+			(item.kind === "checkpoint" ||
+				item.kind === "file" ||
+				item.kind === "preset" ||
+				(item.kind === "skill" && item.value.startsWith("@"))) &&
+			!after.startsWith(" ");
 		const spacer = needsTrailingSpace ? " " : "";
 		const inserted = `${item.value}${spacer}`;
 		this.text = `${this.text.slice(0, prefixStart)}${inserted}${after}`;

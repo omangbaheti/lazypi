@@ -152,13 +152,15 @@ export function compositeAutocompletePopup(options: {
 				? "[MODEL]"
 				: item.kind === "skill"
 					? "[SKILL]"
-					: item.kind === "checkpoint"
-						? "[CKPT] "
-						: item.kind === "dir"
-							? "[DIR]  "
-							: item.kind === "file"
-								? "[FILE] "
-								: "[CMD]  ";
+					: item.kind === "preset"
+						? "[AGENT]"
+						: item.kind === "checkpoint"
+							? "[CKPT] "
+							: item.kind === "dir"
+								? "[DIR]  "
+								: item.kind === "file"
+									? "[FILE] "
+									: "[CMD]  ";
 		const cleanDesc = item.description.replace(/\s+/g, " ").trim();
 
 		if (isSel) {
@@ -178,14 +180,16 @@ export function compositeAutocompletePopup(options: {
 				item.kind === "model"
 					? paint(kindText, PALETTE.accent, PALETTE.bold)
 					: item.kind === "skill"
-						? paint(kindText, PALETTE.success)
-						: item.kind === "checkpoint"
-							? paint(kindText, PALETTE.info)
-							: item.kind === "dir"
-								? paint(kindText, PALETTE.info, PALETTE.bold)
-								: item.kind === "file"
-									? paint(kindText, PALETTE.success)
-									: paint(kindText, PALETTE.inkMuted);
+						? paint(kindText, PALETTE.accent, PALETTE.bold)
+						: item.kind === "preset"
+							? paint(kindText, PALETTE.magenta, PALETTE.bold)
+							: item.kind === "checkpoint"
+								? paint(kindText, PALETTE.info)
+								: item.kind === "dir"
+									? paint(kindText, PALETTE.info, PALETTE.bold)
+									: item.kind === "file"
+										? paint(kindText, PALETTE.success)
+										: paint(kindText, PALETTE.inkMuted);
 			const labelHl = highlightQueryChars(item.label, rawQuery, false);
 			const left = `   ${kindTag} ${labelHl}`;
 			const leftW = visibleWidth(left);
@@ -206,15 +210,23 @@ export function compositeAutocompletePopup(options: {
 		});
 	}
 
+	const isAtSkillOnly = /^@skill:/i.test(rawQuery);
 	const isAtRefPopup =
 		rawQuery.startsWith("@") ||
-		items[0]?.kind === "file" ||
-		items[0]?.kind === "dir" ||
-		items[0]?.kind === "checkpoint";
+		items.some(
+			(i) =>
+				i.kind === "file" ||
+				i.kind === "dir" ||
+				i.kind === "checkpoint" ||
+				i.kind === "preset" ||
+				(i.kind === "skill" && i.value.startsWith("@")),
+		);
 	const box = renderBoxPane({
-		title: isAtRefPopup
-			? "@ Tag File / Folder (Tab/Enter select · Esc close)"
-			: "Fuzzy Match (Tab complete · Enter run)",
+		title: isAtSkillOnly
+			? "@ Tag Skill (Tab/Enter select · Esc close)"
+			: isAtRefPopup
+				? "@ Tag File / Folder / Skill / Subagent (Tab/Enter select · Esc close)"
+				: "Fuzzy Match (Tab complete · Enter run)",
 		rightLabel: `${items.length} matches`,
 		width: popWidth,
 		height: popHeight,
@@ -417,6 +429,7 @@ export function compositeHelpModal(
 		`  ${paint("i / Esc         ", PALETTE.ink, PALETTE.bold)}${paint("Focus bottom prompt / return to NAV mode", PALETTE.inkMuted)}`,
 		`  ${paint(newlineKeyLabel, PALETTE.ink, PALETTE.bold)}${paint("Newline (auto-grows box) · Skip words · Ctrl+Bksp delete word", PALETTE.inkMuted)}`,
 		`  ${paint("/neo            ", PALETTE.ink, PALETTE.bold)}${paint("Fuzzy match commands & models (/model gemini-4-neon)", PALETTE.inkMuted)}`,
+		`  ${paint("/presets · @    ", PALETTE.ink, PALETTE.bold)}${paint("Subagent presets · Fuzzy-tag @subagents, @skill:name & @files", PALETTE.inkMuted)}`,
 		`  ${paint("@c05 · Mouse    ", PALETTE.ink, PALETTE.bold)}${paint("Reference checkpoint · Click panes/tabs/rows & wheel", PALETTE.inkMuted)}`,
 	];
 	const modalH = Math.max(6, Math.min(termHeight - 4, lines.length + 2));

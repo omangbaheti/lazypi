@@ -5,6 +5,7 @@ import {
 	isAskUserQuestionTool,
 } from "./ask-user-question.ts";
 import { normalizeDiffPath } from "./git.ts";
+import { formatPromptForDisplay } from "./skill-tags.ts";
 import { normalizeLineEndings, normalizeWslPath } from "./terminal.ts";
 import type {
 	Checkpoint,
@@ -75,7 +76,7 @@ function formatCheckpointId(index: number): string {
 }
 
 function summarizePromptTitle(prompt: string): string {
-	const cleaned = prompt
+	const cleaned = formatPromptForDisplay(prompt)
 		.replace(/\s+/g, " ")
 		.replace(/^[\s>*-]+/, "")
 		.trim();

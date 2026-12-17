@@ -63,6 +63,8 @@ import {
 	compositePiSubmenuModal,
 	compositeQuickJumpModal,
 } from "./modals.ts";
+import { PresetsModalController } from "./presets-modal.ts";
+import { SubagentPresetStore } from "./presets-store.ts";
 import {
 	type PanelContentRect,
 	type PanelSelectionState,
@@ -103,6 +105,7 @@ import type {
 	InputFocus,
 	OutputTab,
 	PaneId,
+	PresetModelOption,
 	SkillConfigScope,
 	SkillSortMode,
 } from "./types.ts";
@@ -128,6 +131,8 @@ export interface WorkspaceCallbacks {
 	onRequestExit?(): void;
 	onCopyText?(text: string): Promise<boolean | void> | boolean | void;
 	getActiveSubmenu?(): { component: Component; title: string } | undefined;
+	getAvailableModels?(): PresetModelOption[];
+	getAvailableTools?(): Array<{ name: string; description: string }>;
 	getContextSnapshot?(
 		targetCheckpoint?: Checkpoint,
 		forkCheckpoints?: readonly Checkpoint[],
@@ -165,6 +170,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private readonly forkPreviewCache = new TranscriptSectionCache();
 	private lastForkPreviewKey = "";
 	readonly prompt: PromptInput;
+	readonly presetsModal: PresetsModalController;
 
 	private activeFocus: InputFocus = "checkpoints";
 	private lastWorkspacePane: PaneId = "checkpoints";
@@ -263,6 +269,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		checkpoints: CheckpointStore;
 		extensions: ExtensionsManager;
 		fuzzy: FuzzyCommandEngine;
+		presets?: SubagentPresetStore;
 		callbacks: WorkspaceCallbacks;
 		zenMode?: boolean;
 		extensionsCollapsed?: boolean;
@@ -278,6 +285,35 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.callbacks = options.callbacks;
 		this.markdown = new TranscriptMarkdownRenderer(options.theme);
 		this.prompt = new PromptInput(options.fuzzy);
+		const presetStore =
+			options.presets ??
+			new SubagentPresetStore({ cwd: options.callbacks.getSessionMeta().cwd ?? "" });
+		this.presetsModal = new PresetsModalController({
+			store: presetStore,
+			getAvailableModels: () => this.callbacks.getAvailableModels?.() ?? [],
+			getAvailableSkills: () =>
+				this.extensions.getSkills().map((s) => ({
+					name: s.name,
+					description: s.description,
+					group: s.group,
+					groupColor: s.groupColor,
+					enabled: s.enabled,
+					state: s.state,
+				})),
+			getAvailableTools: () => this.callbacks.getAvailableTools?.() ?? [],
+			getAvailableMcpServers: () =>
+				this.extensions.getMcpServers().map((s) => ({
+					name: s.name,
+					description: s.description,
+					enabled: s.enabled,
+					connected: s.connected,
+					tools: s.tools.map((t) => ({ name: t.name, fullName: t.fullName })),
+				})),
+			onPresetsChanged: () => {
+				this.prompt.refreshSuggestions();
+			},
+			showToast: (msg) => this.showToast(msg),
+		});
 		this.zenMode = options.zenMode ?? false;
 		if (this.zenMode) {
 			this.activeFocus = "output";
@@ -484,7 +520,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.forkModalOpen = true;
 		this.quickJumpOpen = false;
 		this.helpOpen = false;
+		this.presetsModal.close();
 		this.tui.requestRender();
+	}
+
+	openPresetsModal(initialArg?: string): void {
+		this.forkModalOpen = false;
+		this.quickJumpOpen = false;
+		this.helpOpen = false;
+		this.presetsModal.open(initialArg);
+		this.tui.requestRender();
+	}
+
+	isPresetsModalOpen(): boolean {
+		return this.presetsModal.isOpen();
 	}
 
 	openRenameForkModal(node: ForkTreeNode): void {
@@ -501,6 +550,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.forkModalOpen = true;
 		this.quickJumpOpen = false;
 		this.helpOpen = false;
+		this.presetsModal.close();
 		this.tui.requestRender();
 	}
 
@@ -1102,6 +1152,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.tui.requestRender();
 				return;
 			}
+			return;
+		}
+
+		if (this.presetsModal.isOpen()) {
+			this.presetsModal.handleInput(data);
+			this.tui.requestRender();
 			return;
 		}
 
@@ -2177,6 +2233,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return { handled: true, render: false };
 		}
 
+		if (this.presetsModal.isOpen()) {
+			this.panelSelection = undefined;
+			return this.presetsModal.handleMouse(event);
+		}
+
 		if (event.type === "wheel") {
 			this.panelSelection = undefined;
 			const delta = (event.wheelDelta ?? 0) > 0 ? 1 : -1;
@@ -2497,6 +2558,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.forkModalOpen = false;
 				this.quickJumpOpen = false;
 				this.helpOpen = false;
+				this.presetsModal.close();
 				return;
 			case "open_help":
 				this.helpOpen = true;
@@ -2768,7 +2830,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				}
-				if (this.forkModalOpen) {
+				if (this.presetsModal.isOpen()) {
+					this.presetsModal.composite(screen, safeWidth, termHeight);
+				} else if (this.forkModalOpen) {
 					compositeForkModal({
 						screen,
 						totalWidth: safeWidth,

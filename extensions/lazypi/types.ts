@@ -5,6 +5,8 @@ export type ExtensionsTab = "skills" | "plugins" | "mcp";
 export type McpExposureMode = "codemode" | "deferred" | "direct" | "hidden";
 export type SkillInvocationState = "enabled" | "model-disabled" | "disabled";
 export type SkillConfigScope = "project" | "global";
+export type PresetConfigScope = "project" | "global";
+export type PresetThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type SkillStateSource = "project" | "global" | "default";
 export type SkillSortMode = "alpha" | "group";
 export type OutputTab = "transcript" | "diff" | "tools" | "thinking" | "context" | "raw";
@@ -210,6 +212,34 @@ export interface SessionUiStateEntry {
 	diffFilesWidthRatio?: number;
 }
 
+export interface SubagentPreset {
+	/** Unique slug identifier used for @<name> referencing */
+	name: string;
+	/** Exact Pi model id or provider/model-id (empty = inherit parent) */
+	model: string;
+	/** Configured thinking budget level */
+	thinking: PresetThinkingLevel;
+	/** Enabled skill names */
+	skills: string[];
+	/** Enabled tool names (empty = unrestricted / inherit) */
+	tools: string[];
+	/** Enabled MCP server names */
+	mcpServers: string[];
+	/** Persistence scope where this preset lives */
+	scope?: PresetConfigScope;
+	/** Last updated epoch ms */
+	updatedAt?: number;
+}
+
+export interface PresetModelOption {
+	provider: string;
+	id: string;
+	fullId: string;
+	name?: string;
+	reasoning?: boolean;
+	supportedThinkingLevels?: PresetThinkingLevel[];
+}
+
 export interface FuzzyCommandSuggestion {
 	/** Exact string to insert/run when accepted (e.g. "/model gemini-4-neon") */
 	value: string;
@@ -218,7 +248,7 @@ export interface FuzzyCommandSuggestion {
 	/** Short right-hand metadata (provider, kind, description) */
 	description: string;
 	/** Category badge */
-	kind: "command" | "model" | "thinking" | "skill" | "prompt" | "checkpoint" | "file" | "dir";
+	kind: "command" | "model" | "thinking" | "skill" | "prompt" | "checkpoint" | "preset" | "file" | "dir";
 	/** Lower = better */
 	score: number;
 }

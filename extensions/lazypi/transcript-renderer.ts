@@ -4,6 +4,7 @@ import { isAskUserQuestionTool } from "./ask-user-question.ts";
 import { formatDurationCompact, formatUserBashSummary } from "./checkpoints.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
 import { highlightRawToolArgs, highlightRawToolOutput } from "./raw-highlight.ts";
+import { formatPromptForDisplay } from "./skill-tags.ts";
 import { getGlyphs } from "./terminal.ts";
 import type {
 	Checkpoint,
@@ -457,10 +458,11 @@ export class TranscriptSectionCache {
 		}
 
 		const lines: TranscriptLine[] = [];
-		const hasPrompt = ckpt.userPrompt.trim().length > 0;
+		const displayPrompt = formatPromptForDisplay(ckpt.userPrompt);
+		const hasPrompt = displayPrompt.trim().length > 0;
 
 		if (hasPrompt) {
-			const wrappedPrompt = wrapPlain(ckpt.userPrompt, Math.max(10, width - 6));
+			const wrappedPrompt = wrapPlain(displayPrompt, Math.max(10, width - 6));
 			const bar = paint(`  ${g.leftBarThin}`, PALETTE.accent, PALETTE.bold);
 			const promptChevron = paint(`${g.promptChevron} `, PALETTE.accent, PALETTE.bold);
 			for (let i = 0; i < Math.min(6, wrappedPrompt.length); i++) {
