@@ -1,6 +1,9 @@
 export type PaneId = "session" | "checkpoints" | "extensions" | "output";
 export type InputFocus = PaneId | "prompt";
 export type CheckpointFilter = "all" | "code" | "pinned" | "forks";
+export type ThreadKind = "main" | "fork" | "subagent";
+export type ThreadStatus = "working" | "blocked" | "idle" | "done" | "error" | "cancelled" | "parked";
+export type ThreadFilter = "active" | "history";
 export type ExtensionsTab = "skills" | "plugins" | "mcp";
 export type McpExposureMode = "codemode" | "deferred" | "direct" | "hidden";
 export type SkillInvocationState = "enabled" | "model-disabled" | "disabled";
@@ -162,6 +165,37 @@ export interface ForkTreeNode {
 	isSynthetic?: boolean;
 }
 
+export interface ThreadNode {
+	/** Stable identifier (normalized session path, or synthetic id if unpersisted). */
+	id: string;
+	sessionPath: string;
+	parentSessionPath?: string;
+	kind: ThreadKind;
+	name: string;
+	explicitName?: string;
+	model?: string;
+	status: ThreadStatus;
+	resolved: boolean;
+	resolvedAt?: number;
+	cwd: string;
+	worktreeBranch?: string;
+	worktreePath?: string;
+	paneId?: string;
+	tabId?: string;
+	workspaceId?: string;
+	isCurrent: boolean;
+	depth: number;
+	prefix: string;
+	hasChildren: boolean;
+	childCount: number;
+	messageCount: number;
+	createdMs: number;
+	modifiedMs: number;
+	sourceCheckpointId?: string;
+	summary?: string;
+	isSynthetic?: boolean;
+}
+
 export interface GitSummary {
 	branch: string;
 	dirty: boolean;
@@ -267,6 +301,11 @@ export interface HitRegion {
 		| { type: "select_ckpt_filter"; filter: CheckpointFilter }
 		| { type: "select_ckpt"; id: string }
 		| { type: "select_fork"; index: number; activate: boolean }
+		| { type: "select_thread_filter"; filter: ThreadFilter }
+		| { type: "select_thread"; sessionPath: string; activate: boolean }
+		| { type: "toggle_thread_collapse"; sessionPath: string }
+		| { type: "accept_thread_picker"; sessionPath: string }
+		| { type: "jump_attention_thread" }
 		| { type: "select_ext_tab"; tab: ExtensionsTab }
 		| { type: "select_ext_row"; index: number; toggle: boolean }
 		| { type: "toggle_skill_scope" }

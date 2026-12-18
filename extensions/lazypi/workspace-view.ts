@@ -62,6 +62,7 @@ import {
 	compositeHelpModal,
 	compositePiSubmenuModal,
 	compositeQuickJumpModal,
+	compositeThreadPickerModal,
 } from "./modals.ts";
 import { PresetsModalController } from "./presets-modal.ts";
 import { SubagentPresetStore } from "./presets-store.ts";
@@ -86,6 +87,13 @@ import {
 } from "./prompt-input.ts";
 import { getGlyphs, isWindowsTerminal } from "./terminal.ts";
 import {
+	countThreadAttention,
+	findAttentionThread,
+	findNextThread,
+	findParentThread,
+	getVisibleThreadNodes,
+} from "./threads.ts";
+import {
 	type TranscriptAnchor,
 	type TranscriptLine,
 	TranscriptSectionCache,
@@ -108,6 +116,8 @@ import type {
 	PresetModelOption,
 	SkillConfigScope,
 	SkillSortMode,
+	ThreadFilter,
+	ThreadNode,
 } from "./types.ts";
 
 export interface WorkspaceCallbacks {
@@ -119,12 +129,17 @@ export interface WorkspaceCallbacks {
 	onOutputTabChange?(tab: OutputTab): void;
 	onLayoutResize?(ratios: { sidebarWidthRatio: number; diffFilesWidthRatio: number }): void;
 	onPinCheckpoint(id: string, pinned: boolean): void;
-	onForkCheckpoint?(checkpointId: string, name: string): void;
+	onForkCheckpoint?(checkpointId: string, name: string, options?: { worktree?: boolean }): void;
 	getForkTree?(): readonly ForkTreeNode[];
 	getForkPreviewCheckpoints?(sessionPath: string, modifiedMs: number): readonly Checkpoint[];
 	onSwitchFork?(sessionPath: string): void;
 	onRenameFork?(sessionPath: string, newName: string, isCurrent: boolean): void;
 	onRefreshForks?(): void;
+	getThreadTree?(): readonly ThreadNode[];
+	onActivateThread?(node: ThreadNode): void;
+	onResolveThread?(node: ThreadNode): void;
+	onUnresolveThread?(node: ThreadNode): void;
+	onBulkResolveThreads?(parentSessionPath: string): void;
 	onRefreshAll(): Promise<void> | void;
 	onReloadSession(): void;
 	onAbortStreaming(): void;
@@ -223,7 +238,33 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private forkRenameTargetPath: string | undefined;
 	private forkRenameLabel: string | undefined;
 	private forkRenameIsCurrent = false;
+	private forkModalWorktree = false;
 	private forkNameInput = "";
+	private threadFilter: ThreadFilter = "active";
+	private threadCursor = 0;
+	private threadScroll = 0;
+	private collapsedThreadPaths = new Set<string>();
+	private lastVisitedThreadPath: string | undefined;
+	private threadPickerOpen = false;
+	private threadPickerQuery = "";
+	private threadPickerIdx = 0;
+	private preGState:
+		| {
+			at: number;
+			focus: InputFocus;
+			outputScroll: number;
+			transcriptCursor: number;
+			followLive: boolean;
+			selectedCheckpointId: string | undefined;
+			forkCursor: number;
+			threadCursor: number;
+			extCursor: number;
+			extScroll: number;
+			extInspectorScroll: number;
+			mcpToolCursor: number;
+			contextSelectedIdx: number;
+		}
+		| undefined;
 	private helpOpen = false;
 	private helpScroll = 0;
 	private wasSubmenuOpen = false;
@@ -504,7 +545,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
-	openForkModal(checkpointId?: string): void {
+	openForkModal(checkpointId?: string, worktree = false): void {
 		const target = checkpointId
 			? this.checkpoints.getById(checkpointId)
 			: this.syncSelectedCheckpoint();
@@ -513,15 +554,29 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		this.forkModalMode = "create";
+		this.forkModalWorktree = worktree;
 		this.forkModalCheckpointId = target.id;
 		this.forkRenameTargetPath = undefined;
 		this.forkRenameLabel = undefined;
 		this.forkNameInput = "";
 		this.forkModalOpen = true;
 		this.quickJumpOpen = false;
+		this.threadPickerOpen = false;
 		this.helpOpen = false;
 		this.presetsModal.close();
 		this.tui.requestRender();
+	}
+
+	getThreadFilter(): ThreadFilter {
+		return this.threadFilter;
+	}
+
+	isThreadPickerOpen(): boolean {
+		return this.threadPickerOpen;
+	}
+
+	isForkModalWorktree(): boolean {
+		return this.forkModalWorktree;
 	}
 
 	openPresetsModal(initialArg?: string): void {
@@ -735,9 +790,76 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 	}
 
+	private getAllThreads(): readonly ThreadNode[] {
+		return this.callbacks.getThreadTree?.() ?? [];
+	}
+
+	private hasThreadTree(): boolean {
+		return this.getAllThreads().length > 0;
+	}
+
+	private getVisibleThreads(): ThreadNode[] {
+		return getVisibleThreadNodes(
+			this.getAllThreads(),
+			this.threadFilter,
+			this.collapsedThreadPaths,
+		);
+	}
+
+	private getCurrentThreadNode(): ThreadNode | undefined {
+		return this.getAllThreads().find((t) => t.isCurrent);
+	}
+
+	private activateThreadNode(target: ThreadNode | undefined): void {
+		if (!target) return;
+		const current = this.getCurrentThreadNode();
+		if (current && current.sessionPath !== target.sessionPath) {
+			this.lastVisitedThreadPath = current.sessionPath;
+		}
+		if (target.isCurrent) {
+			this.focusPane("output");
+			return;
+		}
+		if (this.callbacks.onActivateThread) {
+			this.callbacks.onActivateThread(target);
+		} else if (target.sessionPath && !target.isSynthetic) {
+			this.callbacks.onSwitchFork?.(target.sessionPath);
+		}
+	}
+
 	private getActiveForkPreview():
 		| { node: ForkTreeNode; checkpoints: readonly Checkpoint[] }
 		| undefined {
+		// Preview highlighted non-current thread when browsing [1] Threads
+		if (this.activeFocus === "session" && this.hasThreadTree()) {
+			const visible = this.getVisibleThreads();
+			const clamped = Math.max(0, Math.min(this.threadCursor, Math.max(0, visible.length - 1)));
+			const t = visible[clamped];
+			if (t && !t.isCurrent && !t.isSynthetic && t.sessionPath) {
+				const key = `thread:${t.sessionPath}:${t.modifiedMs}`;
+				if (this.lastForkPreviewKey !== key) {
+					this.lastForkPreviewKey = key;
+					this.forkPreviewCache.clear();
+				}
+				const checkpoints = this.callbacks.getForkPreviewCheckpoints?.(t.sessionPath, t.modifiedMs) ?? [];
+				const asFork: ForkTreeNode = {
+					path: t.sessionPath,
+					id: t.id,
+					name: t.name,
+					explicitName: t.explicitName,
+					parentSessionPath: t.parentSessionPath,
+					createdMs: t.createdMs,
+					modifiedMs: t.modifiedMs,
+					messageCount: t.messageCount,
+					firstMessage: t.summary ?? "",
+					depth: t.depth,
+					prefix: t.prefix,
+					isCurrent: t.isCurrent,
+					isSynthetic: t.isSynthetic,
+				};
+				return { node: asFork, checkpoints };
+			}
+		}
 		if (this.ckptFilter !== "forks") return undefined;
 		const forks = this.callbacks.getForkTree?.() ?? [];
 		const node = forks[this.forkCursor];
@@ -1166,6 +1288,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 
+		if (this.threadPickerOpen) {
+			this.handleThreadPickerInput(data, ch);
+			return;
+		}
+
 		if (this.quickJumpOpen) {
 			this.handleQuickJumpInput(data, ch);
 			return;
@@ -1237,10 +1364,42 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		// ── NAV Mode (Lazygit + Vim) ──────────────────────────────────────────
+		// Style B Pure Vim thread-hop chords (gt / gT / gp / gl / ga / gH) with zero-delay g restore
+		if (this.preGState) {
+			const snap = this.preGState;
+			this.preGState = undefined;
+			if (
+				Date.now() - snap.at <= 750 &&
+				(ch === "t" || ch === "T" || ch === "p" || ch === "l" || ch === "a" || ch === "H") &&
+				this.hasThreadTree()
+			) {
+				this.restorePreGState(snap);
+				this.handleStyleBThreadChord(ch);
+				return;
+			}
+		}
+		if (ch === "g" && this.hasThreadTree()) {
+			this.capturePreGState();
+		}
 		if (ch === "?") {
 			this.helpOpen = true;
 			this.helpScroll = 0;
 			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+t")) {
+			if (!this.hasThreadTree()) {
+				this.showToast("No threads available");
+				return;
+			}
+			this.threadPickerOpen = true;
+			this.threadPickerQuery = "";
+			this.threadPickerIdx = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+g") && this.hasThreadTree()) {
+			this.handleStyleBThreadChord("a");
 			return;
 		}
 		if (matchesKey(data, "ctrl+p")) {
@@ -1384,11 +1543,230 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (this.activeFocus === "session") {
+			if (this.hasThreadTree()) {
+				this.handleThreadsKey(data, ch);
+				return;
+			}
 			if (ch === "j" || matchesKey(data, "down")) {
 				this.focusPane("checkpoints");
 			} else if (ch === "l" || matchesKey(data, "right")) {
 				this.focusPane("output");
 			}
+		}
+	}
+
+	private capturePreGState(): void {
+		this.preGState = {
+			at: Date.now(),
+			focus: this.activeFocus,
+			outputScroll: this.outputScroll,
+			transcriptCursor: this.transcriptCursor,
+			followLive: this.followLive,
+			selectedCheckpointId: this.selectedCheckpointId,
+			forkCursor: this.forkCursor,
+			threadCursor: this.threadCursor,
+			extCursor: this.extCursor,
+			extScroll: this.extScroll,
+			extInspectorScroll: this.extInspectorScroll,
+			mcpToolCursor: this.mcpToolCursor,
+			contextSelectedIdx: this.contextSelectedIdx,
+		};
+	}
+
+	private restorePreGState(snap: NonNullable<LazyPiWorkspaceView["preGState"]>): void {
+		this.outputScroll = snap.outputScroll;
+		this.transcriptCursor = snap.transcriptCursor;
+		this.followLive = snap.followLive;
+		this.selectedCheckpointId = snap.selectedCheckpointId;
+		this.forkCursor = snap.forkCursor;
+		this.threadCursor = snap.threadCursor;
+		this.extCursor = snap.extCursor;
+		this.extScroll = snap.extScroll;
+		this.extInspectorScroll = snap.extInspectorScroll;
+		this.mcpToolCursor = snap.mcpToolCursor;
+		this.contextSelectedIdx = snap.contextSelectedIdx;
+	}
+
+	private handleStyleBThreadChord(key: "t" | "T" | "p" | "l" | "a" | "H"): void {
+		const all = this.getAllThreads();
+		const current = this.getCurrentThreadNode();
+		if (key === "H") {
+			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
+			this.threadCursor = 0;
+			this.threadScroll = 0;
+			this.focusPane("session");
+			this.tui.requestRender();
+			return;
+		}
+		if (key === "t" || key === "T") {
+			const visibleActive = getVisibleThreadNodes(all, "active", this.collapsedThreadPaths);
+			const target = findNextThread(visibleActive, current?.sessionPath, key === "t" ? 1 : -1);
+			if (!target || target.isCurrent) {
+				this.showToast("No other active thread");
+				return;
+			}
+			this.activateThreadNode(target);
+			return;
+		}
+		if (key === "p") {
+			const parent = findParentThread(all, current?.sessionPath);
+			if (!parent) {
+				this.showToast("Already at root thread");
+				return;
+			}
+			this.activateThreadNode(parent);
+			return;
+		}
+		if (key === "l") {
+			const last = this.lastVisitedThreadPath
+				? all.find((n) => n.sessionPath === this.lastVisitedThreadPath)
+				: undefined;
+			if (!last || last.isCurrent) {
+				this.showToast("No previous thread visited");
+				return;
+			}
+			this.activateThreadNode(last);
+			return;
+		}
+		if (key === "a") {
+			const attn = findAttentionThread(all, current?.sessionPath);
+			if (!attn) {
+				this.showToast("No threads needing attention");
+				return;
+			}
+			this.activateThreadNode(attn);
+		}
+	}
+
+	private handleThreadsKey(data: string, ch: string | undefined): void {
+		const visible = this.getVisibleThreads();
+		if (ch === "H") {
+			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
+			this.threadCursor = 0;
+			this.threadScroll = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "n" || ch === "N") {
+			const cur = this.syncSelectedCheckpoint();
+			if (!cur) {
+				this.showToast("No checkpoint selected to fork");
+				return;
+			}
+			this.openForkModal(cur.id, ch === "N");
+			return;
+		}
+		if (ch === "X") {
+			const cur = this.getCurrentThreadNode();
+			if (cur) {
+				this.callbacks.onBulkResolveThreads?.(cur.sessionPath);
+			}
+			return;
+		}
+		if (visible.length === 0) return;
+		this.threadCursor = Math.max(0, Math.min(visible.length - 1, this.threadCursor));
+		const selected = visible[this.threadCursor];
+
+		if (ch === "j" || matchesKey(data, "down")) {
+			this.threadCursor = Math.min(visible.length - 1, this.threadCursor + 1);
+			this.outputScroll = 0;
+			this.transcriptCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "k" || matchesKey(data, "up")) {
+			this.threadCursor = Math.max(0, this.threadCursor - 1);
+			this.outputScroll = 0;
+			this.transcriptCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "g") {
+			this.threadCursor = 0;
+			this.outputScroll = 0;
+			this.transcriptCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "G") {
+			this.threadCursor = Math.max(0, visible.length - 1);
+			this.outputScroll = 0;
+			this.transcriptCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (!selected) return;
+		if (ch === " " || matchesKey(data, "space")) {
+			if (selected.hasChildren && this.threadFilter === "active") {
+				if (this.collapsedThreadPaths.has(selected.sessionPath)) {
+					this.collapsedThreadPaths.delete(selected.sessionPath);
+				} else {
+					this.collapsedThreadPaths.add(selected.sessionPath);
+				}
+				this.tui.requestRender();
+			}
+			return;
+		}
+		if (ch === "h" || matchesKey(data, "left")) {
+			if (this.threadFilter === "active" && selected.hasChildren && !this.collapsedThreadPaths.has(selected.sessionPath)) {
+				this.collapsedThreadPaths.add(selected.sessionPath);
+				this.tui.requestRender();
+				return;
+			}
+			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
+			this.threadCursor = 0;
+			this.threadScroll = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "l" || matchesKey(data, "right")) {
+			if (this.threadFilter === "active" && selected.hasChildren && this.collapsedThreadPaths.has(selected.sessionPath)) {
+				this.collapsedThreadPaths.delete(selected.sessionPath);
+				this.tui.requestRender();
+				return;
+			}
+			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
+			this.threadCursor = 0;
+			this.threadScroll = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "enter")) {
+			if (selected.resolved) {
+				this.callbacks.onUnresolveThread?.(selected);
+			} else {
+				this.activateThreadNode(selected);
+			}
+			return;
+		}
+		if (ch === "x" && this.threadFilter === "active") {
+			if (selected.isCurrent) {
+				this.showToast("Switch to another thread before resolving the active one");
+				return;
+			}
+			this.callbacks.onResolveThread?.(selected);
+			return;
+		}
+		if (ch === "u" && selected.resolved) {
+			this.callbacks.onUnresolveThread?.(selected);
+			return;
+		}
+		if (ch === "r" && !selected.isSynthetic && selected.sessionPath) {
+			this.openRenameForkModal({
+				path: selected.sessionPath,
+				id: selected.id,
+				name: selected.name,
+				explicitName: selected.explicitName,
+				parentSessionPath: selected.parentSessionPath,
+				createdMs: selected.createdMs,
+				modifiedMs: selected.modifiedMs,
+				messageCount: selected.messageCount,
+				firstMessage: selected.summary ?? "",
+				depth: selected.depth,
+				prefix: selected.prefix,
+				isCurrent: selected.isCurrent,
+				isSynthetic: selected.isSynthetic,
+			});
 		}
 	}
 
@@ -1405,6 +1783,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	private cycleActivePaneTab(delta: -1 | 1): void {
 		const pane = this.zenMode ? "output" : this.activeFocus;
+		if (pane === "session" && this.hasThreadTree()) {
+			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
+			this.threadCursor = 0;
+			this.threadScroll = 0;
+			this.tui.requestRender();
+			return;
+		}
 		if (pane === "checkpoints") {
 			this.selectCheckpointFilter(cycleItem(CHECKPOINT_FILTERS, this.ckptFilter, delta));
 			return;
@@ -1434,13 +1819,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.selectCheckpointFilter(cycleItem(CHECKPOINT_FILTERS, this.ckptFilter, delta));
 			return;
 		}
-		if (ch === "n") {
+		if (ch === "n" || ch === "N") {
 			const cur = this.syncSelectedCheckpoint();
 			if (!cur) {
 				this.showToast("No checkpoint selected to fork");
 				return;
 			}
-			this.openForkModal(cur.id);
+			this.openForkModal(cur.id, ch === "N");
 			return;
 		}
 
@@ -2080,6 +2465,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.tui.requestRender();
 			return;
 		}
+		if (matchesKey(data, "tab") && this.forkModalMode === "create") {
+			this.forkModalWorktree = !this.forkModalWorktree;
+			this.tui.requestRender();
+			return;
+		}
 		if (matchesKey(data, "enter")) {
 			const rawName = this.forkNameInput.trim();
 			if (this.forkModalMode === "rename") {
@@ -2098,11 +2488,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			const ckpt = this.checkpoints.getById(this.forkModalCheckpointId) ?? this.syncSelectedCheckpoint();
 			const finalName = rawName || (ckpt ? `Fork of ${ckpt.title}` : "Forked conversation");
+			const useWorktree = this.forkModalWorktree;
 			this.forkModalOpen = false;
+			this.forkModalWorktree = false;
 			this.forkNameInput = "";
 			this.forkModalCheckpointId = undefined;
 			if (ckpt) {
-				this.callbacks.onForkCheckpoint?.(ckpt.id, finalName);
+				if (useWorktree) {
+					this.callbacks.onForkCheckpoint?.(ckpt.id, finalName, { worktree: true });
+				} else {
+					this.callbacks.onForkCheckpoint?.(ckpt.id, finalName);
+				}
 			}
 			this.tui.requestRender();
 			return;
@@ -2134,6 +2530,92 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		if (ch !== undefined) {
 			this.forkNameInput += ch;
+			this.tui.requestRender();
+		}
+	}
+
+	private getThreadPickerMatches(): ThreadNode[] {
+		const all = this.getAllThreads();
+		const q = this.threadPickerQuery.trim();
+		if (!q) {
+			return [...all].sort((a, b) => {
+				if (a.resolved !== b.resolved) return a.resolved ? 1 : -1;
+				if (a.status === "blocked" && b.status !== "blocked") return -1;
+				if (b.status === "blocked" && a.status !== "blocked") return 1;
+				return b.modifiedMs - a.modifiedMs;
+			});
+		}
+		const scored: Array<{ node: ThreadNode; score: number }> = [];
+		for (const node of all) {
+			const hay = `${node.name} ${node.kind} ${node.worktreeBranch ?? ""} ${node.model ?? ""} ${node.status} ${node.resolved ? "history resolved" : "active"}`;
+			const hit = fuzzyMatch(q, hay);
+			if (hit.matches) scored.push({ node, score: hit.score + (node.resolved ? 50 : 0) });
+		}
+		scored.sort((a, b) => a.score - b.score);
+		return scored.map((s) => s.node);
+	}
+
+	private handleThreadPickerInput(data: string, ch: string | undefined): void {
+		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+t")) {
+			this.threadPickerOpen = false;
+			this.tui.requestRender();
+			return;
+		}
+		const matches = this.getThreadPickerMatches();
+		if (matchesKey(data, "down") || matchesKey(data, "ctrl+n")) {
+			if (matches.length > 0) this.threadPickerIdx = (this.threadPickerIdx + 1) % matches.length;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "up") || matchesKey(data, "ctrl+p")) {
+			if (matches.length > 0) {
+				this.threadPickerIdx = (this.threadPickerIdx - 1 + matches.length) % matches.length;
+			}
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "enter")) {
+			const hit = matches[this.threadPickerIdx];
+			this.threadPickerOpen = false;
+			if (hit) {
+				if (hit.resolved) this.callbacks.onUnresolveThread?.(hit);
+				else this.activateThreadNode(hit);
+			}
+			this.tui.requestRender();
+			return;
+		}
+		const pasted = extractBracketedPasteText(data);
+		if (pasted !== undefined) {
+			const clean = pasted.replace(/\n+/g, " ");
+			if (clean) {
+				this.threadPickerQuery += clean;
+				this.threadPickerIdx = 0;
+				this.tui.requestRender();
+			}
+			return;
+		}
+		if (matchesKey(data, "ctrl+backspace") || matchesKey(data, "ctrl+w") || data === "\x08" || data === "\x17") {
+			const cut = findPrevWordBoundary(this.threadPickerQuery, this.threadPickerQuery.length);
+			this.threadPickerQuery = this.threadPickerQuery.slice(0, cut);
+			this.threadPickerIdx = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "backspace") || data === "\x7f") {
+			this.threadPickerQuery = this.threadPickerQuery.slice(0, prevCodePointIndex(this.threadPickerQuery, this.threadPickerQuery.length));
+			this.threadPickerIdx = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+u")) {
+			this.threadPickerQuery = "";
+			this.threadPickerIdx = 0;
+			this.tui.requestRender();
+			return;
+		}
+		if (ch !== undefined) {
+			this.threadPickerQuery += ch;
+			this.threadPickerIdx = 0;
 			this.tui.requestRender();
 		}
 	}
@@ -2413,6 +2895,49 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			case "select_ckpt":
 				this.focusPane("checkpoints");
 				this.selectCheckpointById(action.id);
+				return;
+			case "select_thread_filter":
+				this.focusPane("session");
+				this.threadFilter = action.filter;
+				this.threadCursor = 0;
+				this.threadScroll = 0;
+				return;
+			case "toggle_thread_collapse":
+				this.focusPane("session");
+				if (this.collapsedThreadPaths.has(action.sessionPath)) {
+					this.collapsedThreadPaths.delete(action.sessionPath);
+				} else {
+					this.collapsedThreadPaths.add(action.sessionPath);
+				}
+				return;
+			case "select_thread": {
+				this.focusPane("session");
+				const visible = this.getVisibleThreads();
+				const idx = visible.findIndex((t) => t.sessionPath === action.sessionPath);
+				if (idx < 0) return;
+				const target = visible[idx]!;
+				if (action.activate || this.threadCursor === idx) {
+					this.threadCursor = idx;
+					if (target.resolved) this.callbacks.onUnresolveThread?.(target);
+					else this.activateThreadNode(target);
+					return;
+				}
+				this.threadCursor = idx;
+				this.outputScroll = 0;
+				this.transcriptCursor = 0;
+				return;
+			}
+			case "accept_thread_picker": {
+				this.threadPickerOpen = false;
+				const target = this.getAllThreads().find((t) => t.sessionPath === action.sessionPath);
+				if (target) {
+					if (target.resolved) this.callbacks.onUnresolveThread?.(target);
+					else this.activateThreadNode(target);
+				}
+				return;
+			}
+			case "jump_attention_thread":
+				this.handleStyleBThreadChord("a");
 				return;
 			case "select_fork": {
 				this.focusPane("checkpoints");
@@ -2737,9 +3262,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				meta.askUserHeaders && meta.askUserHeaders.length > 0
 					? ` (${meta.askUserHeaders.join(" · ")})`
 					: "";
+			const threadAttn = this.hasThreadTree() ? countThreadAttention(this.getAllThreads()) : undefined;
+			const attnTag = threadAttn
+				? threadAttn.blocked > 0
+					? ` ${paint(`!${threadAttn.blocked} blocked${threadAttn.firstBlockedName ? ` (${threadAttn.firstBlockedName})` : ""} · ga`, PALETTE.danger, PALETTE.bold)}`
+					: threadAttn.working > 1 || (threadAttn.working > 0 && !meta.streaming)
+						? ` ${paint(`● ${threadAttn.working} working · ^T`, PALETTE.info)}`
+						: threadAttn.done > 0
+							? ` ${paint(`${threadAttn.done} done · ga`, PALETTE.success)}`
+							: ""
+				: "";
 			const liveDot = meta.awaitingUserAnswer
 				? ` ${paint(`● awaiting answer${askHeaders}`, PALETTE.accent, PALETTE.bold)}`
-				: "";
+				: attnTag;
 			const leftMeta =
 				dockedAboveOverlay && meta.awaitingUserAnswer
 					? `${paint("? Ask User Question", PALETTE.accent, PALETTE.bold)}${askHeaders ? paint(askHeaders, PALETTE.ink) : ""}${toast}`
@@ -2832,12 +3367,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				}
 				if (this.presetsModal.isOpen()) {
 					this.presetsModal.composite(screen, safeWidth, termHeight);
+				} else if (this.threadPickerOpen) {
+					compositeThreadPickerModal({
+						screen,
+						totalWidth: safeWidth,
+						termHeight,
+						matches: this.getThreadPickerMatches(),
+						query: this.threadPickerQuery,
+						selectedIdx: this.threadPickerIdx,
+						hitRegions: this.hitRegions,
+					});
 				} else if (this.forkModalOpen) {
 					compositeForkModal({
 						screen,
 						totalWidth: safeWidth,
 						termHeight,
 						mode: this.forkModalMode,
+						worktree: this.forkModalWorktree,
 						checkpoint: this.checkpoints.getById(this.forkModalCheckpointId),
 						targetLabel: this.forkRenameLabel,
 						forkName: this.forkNameInput,
@@ -3050,6 +3596,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				height: height - 2,
 			});
 		}
+		if (this.hasThreadTree()) {
+			return this.renderThreadsPane(width, height, startY);
+		}
 		const repoShort = meta.cwdLabel.split("/").filter(Boolean).at(-1) ?? meta.cwdLabel;
 		const branch = meta.git.branch ? `${paint(meta.git.branch, PALETTE.info, PALETTE.bold)} → ` : "";
 		const dirtyMark = meta.git.dirty ? paint(" *", PALETTE.accent) : "";
@@ -3074,6 +3623,150 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			collapsed: height <= 1,
 			focused: this.activeFocus === "session",
 			lines,
+		});
+	}
+
+	private renderThreadsPane(width: number, height: number, startY: number): string[] {
+		const g = getGlyphs();
+		const all = this.getAllThreads();
+		const attn = countThreadAttention(all);
+		const visible = this.getVisibleThreads();
+		const isFocused = this.activeFocus === "session";
+		const innerW = Math.max(8, width - 2);
+		const bodyH = Math.max(1, height - 2);
+
+		const activeLbl = `Active(${attn.active})`;
+		const historyLbl = attn.resolved > 0 ? `Hist(${attn.resolved})` : "Hist";
+		const tabItems: Array<[string, ThreadFilter]> = [
+			[activeLbl, "active"],
+			[historyLbl, "history"],
+		];
+		const titleRich = `[1] ${tabItems
+			.map(([lbl, f]) =>
+				this.threadFilter === f
+					? paint(lbl, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)
+					: paint(lbl, PALETTE.inkMuted),
+			)
+			.join(paint(" · ", PALETTE.border))}`;
+
+		// Clickable Active / History sub-tabs in top border
+		let tx = 7;
+		for (const [lbl, f] of tabItems) {
+			this.hitRegions.push({
+				x: tx,
+				y: startY,
+				width: lbl.length,
+				height: 1,
+				action: { type: "select_thread_filter", filter: f },
+			});
+			tx += lbl.length + 3;
+		}
+
+		const rightRich =
+			attn.blocked > 0
+				? paint(`!${attn.blocked}`, PALETTE.danger, PALETTE.bold)
+				: attn.working > 0
+					? paint(`${attn.working}w`, PALETTE.accent)
+					: undefined;
+
+		if (visible.length === 0) {
+			const emptyMsg =
+				this.threadFilter === "history"
+					? " No resolved threads (press x to resolve)"
+					: " No active threads";
+			return renderBoxPane({
+				title: "[1] Threads",
+				titleRich,
+				rightRich,
+				width,
+				height,
+				collapsed: height <= 1,
+				focused: isFocused,
+				lines: [paint(emptyMsg, PALETTE.inkMuted)],
+			});
+		}
+
+		this.threadCursor = Math.max(0, Math.min(visible.length - 1, this.threadCursor));
+		if (this.threadCursor < this.threadScroll) this.threadScroll = this.threadCursor;
+		if (this.threadCursor >= this.threadScroll + bodyH) {
+			this.threadScroll = this.threadCursor - bodyH + 1;
+		}
+		this.threadScroll = Math.max(0, Math.min(this.threadScroll, Math.max(0, visible.length - bodyH)));
+
+		const rows: string[] = [];
+		const visibleCount = Math.min(bodyH, visible.length - this.threadScroll);
+		for (let i = 0; i < visibleCount; i++) {
+			const realIdx = this.threadScroll + i;
+			const t = visible[realIdx]!;
+			const isSel = realIdx === this.threadCursor;
+			const isCollapsed = this.collapsedThreadPaths.has(t.sessionPath);
+			const kindGlyph =
+				t.kind === "main" ? "●" : t.kind === "fork" ? g.fork : g.diamond;
+			const collapseTag = t.hasChildren && isCollapsed ? `+${t.childCount} ` : "";
+			const wtTag = t.worktreeBranch ? ` [${t.worktreeBranch}]` : "";
+			const statusRaw =
+				t.resolved
+					? "hist"
+					: t.status === "blocked"
+						? "!wait"
+						: t.status === "working"
+							? "run"
+							: t.status === "error"
+								? "err"
+								: t.status === "cancelled"
+									? "stop"
+									: t.status;
+			const statusColor =
+				t.status === "blocked" || t.status === "error"
+					? PALETTE.danger
+					: t.status === "working"
+						? PALETTE.accent
+						: t.status === "done"
+							? PALETTE.success
+							: PALETTE.inkMuted;
+			const treePre = this.threadFilter === "active" ? t.prefix : "";
+
+			if (isSel && isFocused) {
+				const left = ` ${treePre}${kindGlyph} ${collapseTag}${t.name}${wtTag}`;
+				const right = `${statusRaw} `;
+				rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
+			} else {
+				const lead = t.isCurrent ? paint("▌", PALETTE.accent) : " ";
+				const kindPainted = paint(
+					kindGlyph,
+					t.isCurrent ? PALETTE.accent : t.kind === "fork" ? PALETTE.info : PALETTE.success,
+					t.isCurrent ? PALETTE.bold : "",
+				);
+				const namePainted = paint(
+					t.name,
+					t.isCurrent ? PALETTE.accent : t.resolved ? PALETTE.inkMuted : PALETTE.ink,
+					t.isCurrent ? PALETTE.bold : "",
+				);
+				const left = `${lead}${paint(treePre, PALETTE.border)}${kindPainted} ${collapseTag ? paint(collapseTag, PALETTE.accent) : ""}${namePainted}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
+				const right = `${paint(statusRaw, statusColor, t.status === "blocked" ? PALETTE.bold : "")} `;
+				rows.push(fillRow(left, right, innerW));
+			}
+
+			this.hitRegions.push({
+				x: 1,
+				y: startY + 1 + i,
+				width: innerW,
+				height: 1,
+				action: { type: "select_thread", sessionPath: t.sessionPath, activate: false },
+			});
+		}
+
+		const bottomMeta = `${this.threadCursor + 1}/${visible.length}`;
+		return renderBoxPane({
+			title: "[1] Threads",
+			titleRich,
+			rightRich,
+			bottomRight: paint(bottomMeta, PALETTE.inkMuted),
+			width,
+			height,
+			collapsed: height <= 1,
+			focused: isFocused,
+			lines: rows,
 		});
 	}
 
@@ -3321,7 +4014,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		counts: ReturnType<ExtensionsManager["getCounts"]>,
 		filteredExt?: readonly FilteredExtensionItem[],
 	): string[] {
-		const statusHeight = height >= 12 ? 3 : 1;
+		const visibleThreadsCount = this.hasThreadTree() ? this.getVisibleThreads().length : 0;
+		const statusHeight =
+			height < 12
+				? 1
+				: !this.hasThreadTree()
+					? 3
+					: this.activeFocus === "session"
+						? Math.min(Math.max(5, visibleThreadsCount + 2), Math.max(5, Math.floor(height * 0.42)))
+						: visibleThreadsCount <= 1 && this.threadFilter === "active"
+							? 3
+							: Math.min(Math.max(4, visibleThreadsCount + 2), Math.max(4, Math.floor(height * 0.3)));
 		const remaining = Math.max(5, height - statusHeight);
 		const extHeight = this.extensionsCollapsed
 			? 1
@@ -3869,6 +4572,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 									k("b", "collapse"),
 									k("z", "zen"),
 								];
+		} else if (this.activeFocus === "session" && this.hasThreadTree()) {
+			items =
+				this.threadFilter === "history"
+					? width < 76
+						? [k("j/k", "preview"), k("u/Enter", "reopen", true), k("H", "active")]
+						: [
+								k("j/k", "preview"),
+								k("u/Enter", "reopen", true),
+								k("H", "active"),
+								k("Ctrl+T", "picker"),
+							]
+					: width < 76
+						? [k("Enter", "focus", true), k("x/X", "resolve"), k("H", "hist"), k("n/N", "fork")]
+						: [
+								k("Enter", "focus", true),
+								k("x/X", "resolve"),
+								k("H", "history"),
+								k("n/N", "fork/wt"),
+								k("gt/gp/ga", "hop"),
+								k("Ctrl+T", "picker"),
+							];
 		} else if (this.activeFocus === "checkpoints") {
 			items =
 				this.ckptFilter === "forks"
@@ -3878,16 +4602,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("j/k", "preview"),
 								k("Enter", "switch", true),
 								k("r", "rename"),
-								k("n", "new fork"),
+								k("n/N", "fork/wt"),
 								k("[/]", "tab"),
 								k("z", "zen"),
 							]
 					: width < 76
-						? [k("j/k", "move"), k("n", "fork", true), k("m", "pin"), k("[/]", "filter")]
+						? [k("j/k", "move"), k("n/N", "fork/wt", true), k("m", "pin"), k("[/]", "filter")]
 						: [
 								k("i", "prompt", true),
 								k("j/k", "select"),
-								k("n", "fork", true),
+								k("n/N", "fork/wt", true),
 								k("m", "pin"),
 								k("[/]", "filter"),
 								k("Enter", "view"),

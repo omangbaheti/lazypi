@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import {
 	copyToClipboard,
@@ -42,6 +43,12 @@ import {
 } from "./forks.ts";
 import { emptyGitSummary, readGitSummary } from "./git.ts";
 import {
+	configureHerdrForLazyPi,
+	HerdrBridge,
+	shellQuotePosix,
+	type HerdrSnapshot,
+} from "./herdr-bridge.ts";
+import {
 	DISABLE_SGR_MOUSE,
 	ENABLE_SGR_MOUSE,
 	parseTerminalMouseSequences,
@@ -61,6 +68,17 @@ import {
 	formatPromptForDisplay,
 	parseSkillTagMentions,
 } from "./skill-tags.ts";
+import {
+	createParallelForkSession,
+	getBulkResolvableChildThreads,
+	listWorkspaceThreadTree,
+	loadThreadStore,
+	markThreadResolved,
+	markThreadUnresolved,
+	resolveThreadsStorePath,
+	slugifyBranchName,
+	type PersistedThreadStore,
+} from "./threads.ts";
 import type {
 	Checkpoint,
 	ExtensionsTab,
@@ -70,6 +88,7 @@ import type {
 	SessionCheckpointEntry,
 	SessionPinEntry,
 	SessionUiStateEntry,
+	ThreadNode,
 } from "./types.ts";
 import { LazyPiWorkspaceView } from "./workspace-view.ts";
 
@@ -229,6 +248,13 @@ export default function lazypi(pi: ExtensionAPI): void {
 		| { checkpointId: string; entryId: string; name: string }
 		| undefined;
 	let pendingSwitchSessionPath: string | undefined;
+	const herdrBridge = new HerdrBridge();
+	const threadStorePath = resolveThreadsStorePath();
+	let threadStore: PersistedThreadStore = loadThreadStore(threadStorePath);
+	let threadTree: ThreadNode[] = [];
+	let threadRefreshSeq = 0;
+	let herdrSnapshot: HerdrSnapshot | null = null;
+	let threadPollTimer: ReturnType<typeof setInterval> | undefined;
 	let forkTree: ForkTreeNode[] = [];
 	let forkRefreshSeq = 0;
 	let gitSummary: GitSummary = emptyGitSummary();
@@ -726,6 +752,301 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 	};
 
+	const stopThreadPolling = () => {
+		if (threadPollTimer) {
+			clearInterval(threadPollTimer);
+			threadPollTimer = undefined;
+		}
+	};
+
+	const refreshThreads = async (ctx?: ExtensionContext) => {
+		const target = ctx ?? lastCtx;
+		if (!target) return;
+		const seq = ++threadRefreshSeq;
+		threadStore = loadThreadStore(threadStorePath);
+		if (herdrBridge.isAvailable()) {
+			try {
+				herdrSnapshot = await herdrBridge.getSnapshot();
+			} catch {
+				herdrSnapshot = null;
+			}
+		} else {
+			herdrSnapshot = null;
+		}
+		const sm = target.sessionManager as unknown as {
+			getSessionDir?: () => string;
+			getSessionFile?: () => string | undefined;
+			getSessionId?: () => string;
+			getSessionName?: () => string | undefined;
+			getBranch?: () => Array<Record<string, unknown>>;
+		};
+		let branchEntries: Array<Record<string, unknown>> = [];
+		try {
+			branchEntries = sm?.getBranch?.() ?? [];
+		} catch {
+			branchEntries = [];
+		}
+		const nextTree = await listWorkspaceThreadTree({
+			cwd: target.cwd,
+			sessionDir: sm?.getSessionDir?.(),
+			currentSessionFile: sm?.getSessionFile?.(),
+			currentSessionId: sm?.getSessionId?.(),
+			currentSessionName: sm?.getSessionName?.(),
+			currentBranchEntries: branchEntries,
+			currentStreaming: isStreaming,
+			currentBlocked: askUser.isBlocked(),
+			currentPaneId: process.env.HERDR_PANE_ID,
+			herdrSnapshot,
+			persisted: threadStore,
+		});
+		if (seq === threadRefreshSeq) {
+			threadTree = nextTree;
+			overlayTui?.requestRender();
+		}
+	};
+
+	const startThreadPolling = () => {
+		if (threadPollTimer || !overlayMounted || !lazyPiEnabled || !herdrBridge.isAvailable()) return;
+		threadPollTimer = setInterval(() => {
+			if (!overlayMounted || !lazyPiEnabled) {
+				stopThreadPolling();
+				return;
+			}
+			void refreshThreads();
+		}, 2500);
+		threadPollTimer.unref?.();
+	};
+
+	const activateThread = async (node: ThreadNode, ctx?: ExtensionContext) => {
+		const target = ctx ?? lastCtx;
+		if (node.isCurrent) {
+			view?.showToast("Already on current thread");
+			return;
+		}
+		if (herdrBridge.isAvailable()) {
+			if (node.paneId) {
+				const focused =
+					(await herdrBridge.focusPane(node.paneId)) ||
+					(node.tabId ? await herdrBridge.focusTab(node.tabId) : false);
+				if (!focused) {
+					view?.showToast(`Could not focus Herdr pane for "${node.name}"`);
+				}
+				return;
+			}
+			if (node.isSynthetic || !node.sessionPath) {
+				view?.showToast("Subagent has no saved session file to reopen");
+				return;
+			}
+			const workspaceId = herdrBridge.resolveCurrentWorkspaceId(herdrSnapshot);
+			const targetCwd = node.worktreePath || node.cwd || target?.cwd || process.cwd();
+			const spawned = await herdrBridge.spawnSessionInNewTab({
+				workspaceId,
+				cwd: targetCwd,
+				label: node.name,
+				sessionPath: node.sessionPath,
+				focus: true,
+			});
+			if (spawned.ok) {
+				view?.showToast(`Reopened "${node.name}" in Herdr`);
+				void refreshThreads(target);
+			} else {
+				view?.showToast(`Reopen failed: ${spawned.error ?? "unknown error"}`);
+			}
+			return;
+		}
+		if (node.isSynthetic || !node.sessionPath) {
+			view?.showToast("Subagent has no saved session file");
+			return;
+		}
+		pendingSwitchSessionPath = node.sessionPath;
+		if (capturedEditor?.onSubmit) {
+			capturedEditor.onSubmit("/lazypi switch-pending");
+			return;
+		}
+		pi.sendUserMessage("/lazypi switch-pending", { expandPromptTemplates: true });
+	};
+
+	const resolveThread = async (node: ThreadNode) => {
+		threadStore = loadThreadStore(threadStorePath);
+		markThreadResolved(
+			threadStore,
+			node.sessionPath,
+			{
+				name: node.name,
+				kind: node.kind,
+				parentSessionPath: node.parentSessionPath,
+				worktreeBranch: node.worktreeBranch,
+				worktreePath: node.worktreePath,
+				summary: node.summary,
+			},
+			threadStorePath,
+		);
+		let parked = false;
+		if (
+			node.paneId &&
+			!node.isCurrent &&
+			node.status !== "working" &&
+			node.status !== "blocked" &&
+			herdrBridge.isAvailable()
+		) {
+			parked = await herdrBridge.closePane(node.paneId);
+		}
+		view?.showToast(
+			parked
+				? `Resolved & parked "${node.name}" (H for history)`
+				: `Resolved "${node.name}" (H for history)`,
+		);
+		void refreshThreads();
+	};
+
+	const unresolveThread = async (node: ThreadNode) => {
+		threadStore = loadThreadStore(threadStorePath);
+		markThreadUnresolved(threadStore, node.sessionPath, threadStorePath);
+		view?.showToast(`Restored "${node.name}"`);
+		await activateThread({ ...node, resolved: false });
+		void refreshThreads();
+	};
+
+	const bulkResolveThreads = async (parentSessionPath: string) => {
+		const targets = getBulkResolvableChildThreads(threadTree, parentSessionPath);
+		if (targets.length === 0) {
+			view?.showToast("No completed child threads to resolve");
+			return;
+		}
+		threadStore = loadThreadStore(threadStorePath);
+		let parkedCount = 0;
+		for (const child of targets) {
+			markThreadResolved(
+				threadStore,
+				child.sessionPath,
+				{
+					name: child.name,
+					kind: child.kind,
+					parentSessionPath: child.parentSessionPath,
+					worktreeBranch: child.worktreeBranch,
+					worktreePath: child.worktreePath,
+					summary: child.summary,
+				},
+				threadStorePath,
+			);
+			if (child.paneId && !child.isCurrent && herdrBridge.isAvailable()) {
+				if (await herdrBridge.closePane(child.paneId)) parkedCount++;
+			}
+		}
+		const suffix = parkedCount > 0 ? ` (${parkedCount} parked)` : "";
+		view?.showToast(
+			`Resolved ${targets.length} completed child thread${targets.length === 1 ? "" : "s"}${suffix} — H for history`,
+		);
+		void refreshThreads();
+	};
+
+	const executeParallelForkInHerdr = async (
+		ctx: ExtensionContext,
+		checkpointId: string,
+		entryId: string,
+		name: string,
+		worktree: boolean,
+	) => {
+		const sm = ctx.sessionManager as unknown as {
+			getSessionDir?: () => string;
+			getSessionFile?: () => string | undefined;
+		};
+		const sourceSessionFile = sm?.getSessionFile?.();
+		const sessionDir = sm?.getSessionDir?.();
+		if (!sourceSessionFile) {
+			view?.showToast("Current session is not persisted on disk yet");
+			return;
+		}
+		threadStore = loadThreadStore(threadStorePath);
+		const workspaceId = herdrBridge.resolveCurrentWorkspaceId(herdrSnapshot);
+
+		if (worktree) {
+			const branch = slugifyBranchName(name || checkpointId);
+			view?.showToast(`Creating worktree "${branch}"…`);
+			const wt = await herdrBridge.createWorktree({
+				workspaceId,
+				cwd: ctx.cwd,
+				branch,
+				label: name,
+				focus: false,
+			});
+			if (!wt.ok || !wt.worktreePath) {
+				view?.showToast(`Worktree fork failed: ${wt.error ?? "no worktree path"}`);
+				return;
+			}
+			const created = createParallelForkSession({
+				sourceSessionFile,
+				entryId,
+				name,
+				targetCwd: wt.worktreePath,
+				sessionDir,
+				sourceCheckpointId: checkpointId,
+				worktreeBranch: branch,
+				worktreePath: wt.worktreePath,
+				store: threadStore,
+				storePath: threadStorePath,
+			});
+			if (!created.ok || !created.sessionPath) {
+				view?.showToast(`Worktree fork failed: ${created.error ?? "could not create session"}`);
+				return;
+			}
+			let launched = false;
+			if (wt.paneId) {
+				launched = await herdrBridge.sendTextToPane(
+					wt.paneId,
+					`pi --session ${shellQuotePosix(created.sessionPath)}`,
+					true,
+				);
+			} else {
+				const spawned = await herdrBridge.spawnSessionInNewTab({
+					workspaceId: wt.workspaceId ?? workspaceId,
+					cwd: wt.worktreePath,
+					label: created.name,
+					sessionPath: created.sessionPath,
+					focus: false,
+				});
+				launched = spawned.ok;
+			}
+			view?.showToast(
+				launched
+					? `Worktree fork "${created.name}" [${branch}] started`
+					: `Worktree fork "${created.name}" saved (pane launch failed)`,
+			);
+			void refreshThreads(ctx);
+			void refreshForks(ctx);
+			return;
+		}
+
+		const created = createParallelForkSession({
+			sourceSessionFile,
+			entryId,
+			name,
+			targetCwd: ctx.cwd,
+			sessionDir,
+			sourceCheckpointId: checkpointId,
+			store: threadStore,
+			storePath: threadStorePath,
+		});
+		if (!created.ok || !created.sessionPath) {
+			view?.showToast(`Parallel fork failed: ${created.error ?? "could not create session"}`);
+			return;
+		}
+		const spawned = await herdrBridge.spawnSessionInNewTab({
+			workspaceId,
+			cwd: ctx.cwd,
+			label: created.name,
+			sessionPath: created.sessionPath,
+			focus: false,
+		});
+		if (spawned.ok) {
+			view?.showToast(`Parallel fork "${created.name}" started in Herdr`);
+		} else {
+			view?.showToast(`Fork saved, but Herdr tab failed: ${spawned.error ?? "unknown error"}`);
+		}
+		void refreshThreads(ctx);
+		void refreshForks(ctx);
+	};
+
 	const refreshAll = async (ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
 		if (!target) return;
@@ -743,6 +1064,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 				}
 			}),
 			refreshForks(target),
+			refreshThreads(target),
 		]);
 		overlayTui?.requestRender();
 	};
@@ -750,6 +1072,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	const applyOverlayVisibility = () => {
 		if (!overlayHandle) return;
 		if (!lazyPiEnabled) {
+			stopThreadPolling();
 			disableMainScreenMouse();
 			overlayHandle.setHidden(true);
 			overlayTui?.requestRender();
@@ -759,6 +1082,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		// submenus render directly inside LazyPi's framed modal, and higher extension overlays
 		// stack natively on top of LazyPi).
 		enableMainScreenMouse();
+		startThreadPolling();
 		overlayHandle.setHidden(false);
 		if (!getActiveSubmenu() && !hasOtherVisibleOverlay() && !askUser.isBlocked()) {
 			overlayHandle.focus();
@@ -1068,7 +1392,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 								persistConfig(ratios);
 								appendUiEntry(ratios);
 							},
-							onForkCheckpoint: (checkpointId, name) => {
+							onForkCheckpoint: (checkpointId, name, opts) => {
 								const ctx = lastCtx;
 								const ckpt = checkpoints.getById(checkpointId);
 								if (!ctx || !ckpt) {
@@ -1080,12 +1404,36 @@ export default function lazypi(pi: ExtensionAPI): void {
 									view?.showToast("Cannot fork before first persisted message");
 									return;
 								}
+								const sm = ctx.sessionManager as unknown as {
+									getSessionFile?: () => string | undefined;
+								};
+								const sourceFile = sm?.getSessionFile?.();
+								if (herdrBridge.isAvailable() && sourceFile && existsSync(sourceFile)) {
+									void executeParallelForkInHerdr(ctx, checkpointId, entryId, name, Boolean(opts?.worktree));
+									return;
+								}
+								if (opts?.worktree) {
+									view?.showToast("Worktree parallel forks require Herdr (falling back to regular fork)");
+								}
 								pendingForkRequest = { checkpointId, entryId, name };
 								if (capturedEditor?.onSubmit) {
 									capturedEditor.onSubmit("/lazypi fork-pending");
 									return;
 								}
 								pi.sendUserMessage("/lazypi fork-pending", { expandPromptTemplates: true });
+							},
+							getThreadTree: () => threadTree,
+							onActivateThread: (node) => {
+								void activateThread(node);
+							},
+							onResolveThread: (node) => {
+								void resolveThread(node);
+							},
+							onUnresolveThread: (node) => {
+								void unresolveThread(node);
+							},
+							onBulkResolveThreads: (parentSessionPath) => {
+								void bulkResolveThreads(parentSessionPath);
 							},
 							getForkTree: () => forkTree,
 							getForkPreviewCheckpoints: (sessionPath, modifiedMs) =>
@@ -1247,6 +1595,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 				},
 			)
 			.finally(() => {
+				stopThreadPolling();
 				disableMainScreenMouse();
 				view?.dispose?.();
 				overlayMounted = false;
@@ -1343,6 +1692,32 @@ export default function lazypi(pi: ExtensionAPI): void {
 			}
 			return;
 		}
+		if (arg === "threads") {
+			setZenMode(false, ctx);
+			if (!overlayMounted) mountOverlay(ctx);
+			view?.focusPane("session");
+			await refreshThreads(ctx);
+			return;
+		}
+		if (arg === "herdr-setup") {
+			const res = await configureHerdrForLazyPi();
+			if (!res.ok) {
+				const msg = `Herdr setup failed: ${res.error ?? "unknown error"}`;
+				view?.showToast(msg);
+				ctx.ui?.notify?.(msg, "error");
+				return;
+			}
+			const reloadNote = res.reloaded
+				? "reloaded Herdr config"
+				: "restart or run `herdr server reload-config`";
+			const msg = res.changed
+				? `Configured ${res.configPath} (hidden sidebar, prefix=ctrl+space) · ${reloadNote}`
+				: `Herdr already configured for LazyPi (${res.configPath}) · ${reloadNote}`;
+			view?.showToast(msg);
+			ctx.ui?.notify?.(msg, "info");
+			void refreshThreads(ctx);
+			return;
+		}
 		if (arg === "forks") {
 			setZenMode(false, ctx);
 			if (!overlayMounted) mountOverlay(ctx);
@@ -1382,7 +1757,18 @@ export default function lazypi(pi: ExtensionAPI): void {
 				view?.showToast("Cannot fork before first persisted message");
 				return;
 			}
-			await executeForkWithCommandContext(ctx, entryId, explicitName || `Fork of ${targetCkpt.title}`, targetCkpt.id);
+			const isWtFlag = /^(--worktree|-w)/i.test(explicitName);
+			const cleanExplicit = explicitName.replace(/^(--worktree|-w)s*/i, "").trim();
+			const forkLabel = cleanExplicit || `Fork of ${targetCkpt.title}`;
+			const sm = ctx.sessionManager as unknown as {
+				getSessionFile?: () => string | undefined;
+			};
+			const sourceFile = sm?.getSessionFile?.();
+			if (herdrBridge.isAvailable() && sourceFile && existsSync(sourceFile)) {
+				await executeParallelForkInHerdr(ctx, targetCkpt.id, entryId, forkLabel, isWtFlag);
+				return;
+			}
+			await executeForkWithCommandContext(ctx, entryId, forkLabel, targetCkpt.id);
 			return;
 		}
 		if (arg === "off" || arg === "disable" || arg === "hide" || arg === "pi") {
@@ -1785,6 +2171,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		flushStreamRender();
 		updateZenStatusBar(ctx);
 		void refreshGitNow(ctx);
+		void refreshThreads(ctx);
 	});
 
 	pi.on("message_start", async (event) => {
@@ -1882,6 +2269,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 		) {
 			scheduleGitRefresh(ctx, 200);
 		}
+		if (
+			lower === "subagent" ||
+			lower === "subagent_resume" ||
+			lower === "subagent_cancel" ||
+			lower === "subagent_stop"
+		) {
+			void refreshThreads(ctx);
+		}
 	});
 
 	// Observe direct `!` / `!!` shell commands without intercepting execution so
@@ -1919,6 +2314,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
+		stopThreadPolling();
 		clearActiveUserBashTimer();
 		activeUserBash = undefined;
 		disableMainScreenMouse();
