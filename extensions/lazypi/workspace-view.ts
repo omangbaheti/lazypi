@@ -91,6 +91,8 @@ import {
 	findAttentionThread,
 	findNextThread,
 	findParentThread,
+	formatDisplayDir,
+	fuzzyFindDirectories,
 	getVisibleThreadNodes,
 } from "./threads.ts";
 import {
@@ -130,6 +132,7 @@ export interface WorkspaceCallbacks {
 	onLayoutResize?(ratios: { sidebarWidthRatio: number; diffFilesWidthRatio: number }): void;
 	onPinCheckpoint(id: string, pinned: boolean): void;
 	onForkCheckpoint?(checkpointId: string, name: string, options?: { worktree?: boolean }): void;
+	onCreateThread?(name: string, options?: { worktree?: boolean; cwd?: string }): void;
 	getForkTree?(): readonly ForkTreeNode[];
 	getForkPreviewCheckpoints?(sessionPath: string, modifiedMs: number): readonly Checkpoint[];
 	onSwitchFork?(sessionPath: string): void;
@@ -233,13 +236,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private quickJumpQuery = "";
 	private quickJumpIdx = 0;
 	private forkModalOpen = false;
-	private forkModalMode: "create" | "rename" = "create";
+	private forkModalMode: "create" | "rename" | "new-thread" = "create";
 	private forkModalCheckpointId: string | undefined;
 	private forkRenameTargetPath: string | undefined;
 	private forkRenameLabel: string | undefined;
 	private forkRenameIsCurrent = false;
 	private forkModalWorktree = false;
 	private forkNameInput = "";
+	private forkDirInput = "";
+	private forkModalField: "name" | "dir" | "mode" = "name";
+	private forkDirMatches: string[] = [];
+	private forkDirMatchIdx = 0;
 	private threadFilter: ThreadFilter = "active";
 	private threadCursor = 0;
 	private threadScroll = 0;
@@ -555,10 +562,47 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		this.forkModalMode = "create";
 		this.forkModalWorktree = worktree;
+		this.forkModalField = "name";
 		this.forkModalCheckpointId = target.id;
 		this.forkRenameTargetPath = undefined;
 		this.forkRenameLabel = undefined;
 		this.forkNameInput = "";
+		this.forkDirInput = "";
+		this.forkDirMatches = [];
+		this.forkDirMatchIdx = 0;
+		this.forkModalOpen = true;
+		this.quickJumpOpen = false;
+		this.threadPickerOpen = false;
+		this.helpOpen = false;
+		this.presetsModal.close();
+		this.tui.requestRender();
+	}
+
+	private refreshForkDirMatches(): void {
+		const fallbackCwd = this.callbacks.getSessionMeta().cwd || process.cwd();
+		const extraDirs: string[] = [];
+		for (const t of this.getAllThreads()) {
+			if (t.cwd) extraDirs.push(t.cwd);
+			if (t.worktreePath) extraDirs.push(t.worktreePath);
+		}
+		this.forkDirMatches = fuzzyFindDirectories(this.forkDirInput, fallbackCwd, {
+			extraDirs,
+			limit: 8,
+		});
+		this.forkDirMatchIdx = 0;
+	}
+
+	openNewThreadModal(worktree = false): void {
+		const rawCwd = this.callbacks.getSessionMeta().cwd || process.cwd();
+		this.forkModalMode = "new-thread";
+		this.forkModalWorktree = worktree;
+		this.forkModalField = "name";
+		this.forkModalCheckpointId = undefined;
+		this.forkRenameTargetPath = undefined;
+		this.forkRenameLabel = undefined;
+		this.forkNameInput = "";
+		this.forkDirInput = formatDisplayDir(rawCwd);
+		this.refreshForkDirMatches();
 		this.forkModalOpen = true;
 		this.quickJumpOpen = false;
 		this.threadPickerOpen = false;
@@ -1364,13 +1408,22 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		// ── NAV Mode (Lazygit + Vim) ──────────────────────────────────────────
-		// Style B Pure Vim thread-hop chords (gt / gT / gp / gl / ga / gH) with zero-delay g restore
+		// Style B Pure Vim thread-hop & thread-create chords (gt / gT / gp / gl / ga / gH / gn / gN / gf / gF)
 		if (this.preGState) {
 			const snap = this.preGState;
 			this.preGState = undefined;
 			if (
 				Date.now() - snap.at <= 750 &&
-				(ch === "t" || ch === "T" || ch === "p" || ch === "l" || ch === "a" || ch === "H") &&
+				(ch === "t" ||
+					ch === "T" ||
+					ch === "p" ||
+					ch === "l" ||
+					ch === "a" ||
+					ch === "H" ||
+					ch === "n" ||
+					ch === "N" ||
+					ch === "f" ||
+					ch === "F") &&
 				this.hasThreadTree()
 			) {
 				this.restorePreGState(snap);
@@ -1587,7 +1640,22 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.contextSelectedIdx = snap.contextSelectedIdx;
 	}
 
-	private handleStyleBThreadChord(key: "t" | "T" | "p" | "l" | "a" | "H"): void {
+	private handleStyleBThreadChord(
+		key: "t" | "T" | "p" | "l" | "a" | "H" | "n" | "N" | "f" | "F",
+	): void {
+		if (key === "n" || key === "N") {
+			this.openNewThreadModal(key === "N");
+			return;
+		}
+		if (key === "f" || key === "F") {
+			const cur = this.syncSelectedCheckpoint();
+			if (!cur) {
+				this.showToast("No checkpoint selected to fork");
+				return;
+			}
+			this.openForkModal(cur.id, key === "F");
+			return;
+		}
 		const all = this.getAllThreads();
 		const current = this.getCurrentThreadNode();
 		if (key === "H") {
@@ -1648,12 +1716,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (ch === "n" || ch === "N") {
+			this.openNewThreadModal(ch === "N");
+			return;
+		}
+		if (ch === "f" || ch === "F") {
 			const cur = this.syncSelectedCheckpoint();
 			if (!cur) {
 				this.showToast("No checkpoint selected to fork");
 				return;
 			}
-			this.openForkModal(cur.id, ch === "N");
+			this.openForkModal(cur.id, ch === "F");
 			return;
 		}
 		if (ch === "X") {
@@ -1820,12 +1892,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (ch === "n" || ch === "N") {
+			this.openNewThreadModal(ch === "N");
+			return;
+		}
+		if (ch === "f" || ch === "F") {
 			const cur = this.syncSelectedCheckpoint();
 			if (!cur) {
 				this.showToast("No checkpoint selected to fork");
 				return;
 			}
-			this.openForkModal(cur.id, ch === "N");
+			this.openForkModal(cur.id, ch === "F");
 			return;
 		}
 
@@ -2459,25 +2535,133 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (matchesKey(data, "escape")) {
 			this.forkModalOpen = false;
 			this.forkNameInput = "";
+			this.forkDirInput = "";
+			this.forkModalField = "name";
+			this.forkDirMatches = [];
+			this.forkDirMatchIdx = 0;
 			this.forkModalCheckpointId = undefined;
 			this.forkRenameTargetPath = undefined;
 			this.forkRenameLabel = undefined;
 			this.tui.requestRender();
 			return;
 		}
-		if (matchesKey(data, "tab") && this.forkModalMode === "create") {
+
+		const fields: Array<"name" | "dir" | "mode"> =
+			this.forkModalMode === "new-thread"
+				? ["name", "dir", "mode"]
+				: this.forkModalMode === "create"
+					? ["name", "mode"]
+					: ["name"];
+		if (fields.length > 1) {
+			if (matchesKey(data, "down") || matchesKey(data, "ctrl+n")) {
+				if (
+					this.forkModalMode === "new-thread" &&
+					this.forkModalField === "dir" &&
+					this.forkDirMatches.length > 0 &&
+					this.forkDirMatchIdx < this.forkDirMatches.length - 1
+				) {
+					this.forkDirMatchIdx++;
+					this.tui.requestRender();
+					return;
+				}
+				const idx = fields.indexOf(this.forkModalField);
+				this.forkModalField = fields[(idx + 1) % fields.length]!;
+				if (this.forkModalField === "dir") this.refreshForkDirMatches();
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "up") || matchesKey(data, "ctrl+p") || matchesKey(data, "shift+tab")) {
+				if (
+					!matchesKey(data, "shift+tab") &&
+					this.forkModalMode === "new-thread" &&
+					this.forkModalField === "dir" &&
+					this.forkDirMatchIdx > 0
+				) {
+					this.forkDirMatchIdx--;
+					this.tui.requestRender();
+					return;
+				}
+				const idx = fields.indexOf(this.forkModalField);
+				this.forkModalField = fields[(idx - 1 + fields.length) % fields.length]!;
+				if (this.forkModalField === "dir") {
+					this.refreshForkDirMatches();
+					this.forkDirMatchIdx = Math.max(0, this.forkDirMatches.length - 1);
+				}
+				this.tui.requestRender();
+				return;
+			}
+		}
+
+		if (matchesKey(data, "tab")) {
+			if (this.forkModalMode === "new-thread" && this.forkModalField === "dir") {
+				const picked = this.forkDirMatches[this.forkDirMatchIdx];
+				if (picked) {
+					this.forkDirInput = picked;
+					this.refreshForkDirMatches();
+				}
+				this.tui.requestRender();
+				return;
+			}
+			if (this.forkModalMode === "create" || this.forkModalMode === "new-thread") {
+				this.forkModalWorktree = !this.forkModalWorktree;
+				this.tui.requestRender();
+				return;
+			}
+		}
+
+		if (
+			this.forkModalField === "mode" &&
+			(ch === " " ||
+				ch === "h" ||
+				ch === "l" ||
+				matchesKey(data, "space") ||
+				matchesKey(data, "left") ||
+				matchesKey(data, "right"))
+		) {
 			this.forkModalWorktree = !this.forkModalWorktree;
 			this.tui.requestRender();
 			return;
 		}
+
 		if (matchesKey(data, "enter")) {
 			const rawName = this.forkNameInput.trim();
+			if (this.forkModalMode === "new-thread") {
+				const useWorktree = this.forkModalWorktree;
+				const finalName = rawName || (useWorktree ? "Worktree thread" : "New thread");
+				let rawDir = this.forkDirInput.trim();
+				const highlightedDir = this.forkDirMatches[this.forkDirMatchIdx];
+				if (highlightedDir) {
+					const looksLikePath =
+						rawDir.startsWith("/") ||
+						rawDir.startsWith("~") ||
+						rawDir.startsWith(".") ||
+						rawDir.includes("/");
+					if (!rawDir || !looksLikePath || (this.forkModalField === "dir" && this.forkDirMatchIdx > 0)) {
+						rawDir = highlightedDir;
+					}
+				}
+				this.forkModalOpen = false;
+				this.forkModalWorktree = false;
+				this.forkModalField = "name";
+				this.forkNameInput = "";
+				this.forkDirInput = "";
+				this.forkDirMatches = [];
+				this.forkDirMatchIdx = 0;
+				this.forkModalCheckpointId = undefined;
+				const opts: { worktree?: boolean; cwd?: string } = {};
+				if (useWorktree) opts.worktree = true;
+				if (rawDir) opts.cwd = rawDir;
+				this.callbacks.onCreateThread?.(finalName, Object.keys(opts).length > 0 ? opts : undefined);
+				this.tui.requestRender();
+				return;
+			}
 			if (this.forkModalMode === "rename") {
 				const targetPath = this.forkRenameTargetPath;
 				const isCurrent = this.forkRenameIsCurrent;
 				const fallback = this.forkRenameLabel || "Renamed fork";
 				this.forkModalOpen = false;
 				this.forkNameInput = "";
+				this.forkModalField = "name";
 				this.forkRenameTargetPath = undefined;
 				this.forkRenameLabel = undefined;
 				if (targetPath && (rawName || fallback)) {
@@ -2491,6 +2675,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const useWorktree = this.forkModalWorktree;
 			this.forkModalOpen = false;
 			this.forkModalWorktree = false;
+			this.forkModalField = "name";
 			this.forkNameInput = "";
 			this.forkModalCheckpointId = undefined;
 			if (ckpt) {
@@ -2503,33 +2688,49 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.tui.requestRender();
 			return;
 		}
+
+		if (this.forkModalField === "mode") return;
+
+		const editingDir = this.forkModalMode === "new-thread" && this.forkModalField === "dir";
+		const getVal = () => (editingDir ? this.forkDirInput : this.forkNameInput);
+		const setVal = (next: string) => {
+			if (editingDir) {
+				this.forkDirInput = next;
+				this.refreshForkDirMatches();
+			} else {
+				this.forkNameInput = next;
+			}
+		};
+
 		const pasted = extractBracketedPasteText(data);
 		if (pasted !== undefined) {
-			const clean = pasted.replace(/\n+/g, " ");
+			const clean = pasted.replace(/\n+/g, editingDir ? "" : " ").trim();
 			if (clean) {
-				this.forkNameInput += clean;
+				setVal(getVal() + clean);
 				this.tui.requestRender();
 			}
 			return;
 		}
 		if (matchesKey(data, "ctrl+backspace") || matchesKey(data, "ctrl+w") || data === "\x08" || data === "\x17") {
-			const cut = findPrevWordBoundary(this.forkNameInput, this.forkNameInput.length);
-			this.forkNameInput = this.forkNameInput.slice(0, cut);
+			const cur = getVal();
+			const cut = findPrevWordBoundary(cur, cur.length);
+			setVal(cur.slice(0, cut));
 			this.tui.requestRender();
 			return;
 		}
 		if (matchesKey(data, "backspace") || data === "\x7f") {
-			this.forkNameInput = this.forkNameInput.slice(0, prevCodePointIndex(this.forkNameInput, this.forkNameInput.length));
+			const cur = getVal();
+			setVal(cur.slice(0, prevCodePointIndex(cur, cur.length)));
 			this.tui.requestRender();
 			return;
 		}
 		if (matchesKey(data, "ctrl+u")) {
-			this.forkNameInput = "";
+			setVal("");
 			this.tui.requestRender();
 			return;
 		}
 		if (ch !== undefined) {
-			this.forkNameInput += ch;
+			setVal(getVal() + ch);
 			this.tui.requestRender();
 		}
 	}
@@ -3387,6 +3588,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						checkpoint: this.checkpoints.getById(this.forkModalCheckpointId),
 						targetLabel: this.forkRenameLabel,
 						forkName: this.forkNameInput,
+						baseDir: this.forkDirInput,
+						activeField: this.forkModalField,
+						dirMatches: this.forkDirMatches,
+						dirMatchIdx: this.forkDirMatchIdx,
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.quickJumpOpen) {
@@ -3860,7 +4065,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 		if (isForksTab) {
 			if (forks.length === 0) {
-				ckptBody.push(paint(" No forks yet · press n on a checkpoint", PALETTE.inkMuted));
+				ckptBody.push(paint(" No forks yet · press f on a checkpoint", PALETTE.inkMuted));
 			} else {
 				for (let i = 0; i < visibleItems; i++) {
 					const realIdx = this.forkScroll + i;
@@ -3892,7 +4097,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					});
 				}
 				if (forks.length === 1 && ckptBody.length < visibleItems) {
-					ckptBody.push(paint(" Press n on a checkpoint to fork", PALETTE.inkMuted));
+					ckptBody.push(paint(" Press f on a checkpoint to fork", PALETTE.inkMuted));
 				}
 			}
 		} else if (filtered.length === 0) {
@@ -4584,37 +4789,37 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("Ctrl+T", "picker"),
 							]
 					: width < 76
-						? [k("Enter", "focus", true), k("x/X", "resolve"), k("H", "hist"), k("n/N", "fork")]
+						? [k("Enter", "focus", true), k("n/N", "new"), k("f/F", "fork"), k("x/X", "resolve")]
 						: [
 								k("Enter", "focus", true),
+								k("n/N", "new/wt"),
+								k("f/F", "fork/wt"),
 								k("x/X", "resolve"),
 								k("H", "history"),
-								k("n/N", "fork/wt"),
-								k("gt/gp/ga", "hop"),
 								k("Ctrl+T", "picker"),
 							];
 		} else if (this.activeFocus === "checkpoints") {
 			items =
 				this.ckptFilter === "forks"
 					? width < 76
-						? [k("j/k", "preview"), k("Enter", "switch", true), k("r", "rename"), k("[/]", "tab")]
+						? [k("j/k", "preview"), k("Enter", "switch", true), k("r", "rename"), k("f/F", "fork")]
 						: [
 								k("j/k", "preview"),
 								k("Enter", "switch", true),
 								k("r", "rename"),
-								k("n/N", "fork/wt"),
+								k("n/N", "new/wt"),
+								k("f/F", "fork/wt"),
 								k("[/]", "tab"),
-								k("z", "zen"),
 							]
 					: width < 76
-						? [k("j/k", "move"), k("n/N", "fork/wt", true), k("m", "pin"), k("[/]", "filter")]
+						? [k("j/k", "move"), k("f/F", "fork/wt", true), k("n/N", "new"), k("m", "pin")]
 						: [
 								k("i", "prompt", true),
 								k("j/k", "select"),
-								k("n/N", "fork/wt", true),
+								k("f/F", "fork/wt", true),
+								k("n/N", "new/wt"),
 								k("m", "pin"),
 								k("[/]", "filter"),
-								k("Enter", "view"),
 								k("z", "zen"),
 							];
 		} else if (this.activeFocus === "output" && this.outputTab === "context") {

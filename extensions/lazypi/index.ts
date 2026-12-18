@@ -69,12 +69,14 @@ import {
 	parseSkillTagMentions,
 } from "./skill-tags.ts";
 import {
+	createFreshThreadSession,
 	createParallelForkSession,
 	getBulkResolvableChildThreads,
 	listWorkspaceThreadTree,
 	loadThreadStore,
 	markThreadResolved,
 	markThreadUnresolved,
+	resolveBaseDirectory,
 	resolveThreadsStorePath,
 	slugifyBranchName,
 	type PersistedThreadStore,
@@ -1047,6 +1049,136 @@ export default function lazypi(pi: ExtensionAPI): void {
 		void refreshForks(ctx);
 	};
 
+	const executeCreateFreshThread = async (
+		ctx: ExtensionContext,
+		name: string,
+		worktree: boolean,
+		rawBaseDir?: string,
+	) => {
+		const resolvedBase = resolveBaseDirectory(rawBaseDir, ctx.cwd);
+		if (!resolvedBase.ok) {
+			view?.showToast(resolvedBase.error ?? `Invalid base directory: ${rawBaseDir}`);
+			return;
+		}
+		const baseDir = resolvedBase.path;
+		const sm = ctx.sessionManager as unknown as {
+			getSessionDir?: () => string;
+		};
+		const sameCwd = baseDir === ctx.cwd;
+		const sessionDir = sameCwd ? sm?.getSessionDir?.() : undefined;
+		threadStore = loadThreadStore(threadStorePath);
+
+		if (herdrBridge.isAvailable()) {
+			const workspaceId = herdrBridge.resolveCurrentWorkspaceId(herdrSnapshot);
+			if (worktree) {
+				const branch = slugifyBranchName(name, "thread");
+				view?.showToast(`Creating worktree "${branch}"…`);
+				const wt = await herdrBridge.createWorktree({
+					workspaceId,
+					cwd: baseDir,
+					branch,
+					label: name,
+					focus: true,
+				});
+				if (!wt.ok || !wt.worktreePath) {
+					view?.showToast(`New worktree thread failed: ${wt.error ?? "no worktree path"}`);
+					return;
+				}
+				const created = createFreshThreadSession({
+					name,
+					targetCwd: wt.worktreePath,
+					sessionDir,
+					worktreeBranch: branch,
+					worktreePath: wt.worktreePath,
+					store: threadStore,
+					storePath: threadStorePath,
+				});
+				if (!created.ok || !created.sessionPath) {
+					view?.showToast(`New worktree thread failed: ${created.error ?? "could not create session"}`);
+					return;
+				}
+				let launched = false;
+				if (wt.paneId) {
+					launched = await herdrBridge.sendTextToPane(
+						wt.paneId,
+						`pi --session ${shellQuotePosix(created.sessionPath)}`,
+						true,
+					);
+				} else {
+					const spawned = await herdrBridge.spawnSessionInNewTab({
+						workspaceId: wt.workspaceId ?? workspaceId,
+						cwd: wt.worktreePath,
+						label: created.name,
+						sessionPath: created.sessionPath,
+						focus: true,
+					});
+					launched = spawned.ok;
+				}
+				view?.showToast(
+					launched
+						? `New worktree thread "${created.name}" [${branch}] started`
+						: `Worktree thread "${created.name}" saved (pane launch failed)`,
+				);
+				void refreshThreads(ctx);
+				void refreshForks(ctx);
+				return;
+			}
+
+			const created = createFreshThreadSession({
+				name,
+				targetCwd: baseDir,
+				sessionDir,
+				store: threadStore,
+				storePath: threadStorePath,
+			});
+			if (!created.ok || !created.sessionPath) {
+				view?.showToast(`New thread failed: ${created.error ?? "could not create session"}`);
+				return;
+			}
+			const spawned = await herdrBridge.spawnSessionInNewTab({
+				workspaceId,
+				cwd: baseDir,
+				label: created.name,
+				sessionPath: created.sessionPath,
+				focus: true,
+			});
+			if (spawned.ok) {
+				view?.showToast(`New thread "${created.name}" started in Herdr`);
+			} else {
+				view?.showToast(`Thread saved, but Herdr tab failed: ${spawned.error ?? "unknown error"}`);
+			}
+			void refreshThreads(ctx);
+			void refreshForks(ctx);
+			return;
+		}
+
+		// Standalone fallback outside Herdr: create fresh session and switch to it
+		if (worktree) {
+			view?.showToast("Worktree parallel threads require Herdr (creating regular fresh thread)");
+		}
+		const created = createFreshThreadSession({
+			name,
+			targetCwd: baseDir,
+			sessionDir,
+			store: threadStore,
+			storePath: threadStorePath,
+		});
+		if (!created.ok || !created.sessionPath) {
+			if (capturedEditor?.onSubmit) {
+				capturedEditor.onSubmit("/new");
+			} else {
+				view?.showToast(`New thread failed: ${created.error ?? "unknown error"}`);
+			}
+			return;
+		}
+		pendingSwitchSessionPath = created.sessionPath;
+		if (capturedEditor?.onSubmit) {
+			capturedEditor.onSubmit("/lazypi switch-pending");
+			return;
+		}
+		pi.sendUserMessage("/lazypi switch-pending", { expandPromptTemplates: true });
+	};
+
 	const refreshAll = async (ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
 		if (!target) return;
@@ -1422,6 +1554,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 								}
 								pi.sendUserMessage("/lazypi fork-pending", { expandPromptTemplates: true });
 							},
+							onCreateThread: (name, opts) => {
+								const ctx = lastCtx;
+								if (!ctx) {
+									view?.showToast("No active Pi context");
+									return;
+								}
+								void executeCreateFreshThread(ctx, name, Boolean(opts?.worktree), opts?.cwd);
+							},
 							getThreadTree: () => threadTree,
 							onActivateThread: (node) => {
 								void activateThread(node);
@@ -1690,6 +1830,22 @@ export default function lazypi(pi: ExtensionAPI): void {
 				view?.showToast(`Switch failed: ${msg}`);
 				ctx.ui?.notify?.(`Switch failed: ${msg}`, "error");
 			}
+			return;
+		}
+		if (arg === "new" || arg.startsWith("new ")) {
+			const rest = trimmedRaw.slice("new".length).trim();
+			const isWt = /^(--worktree|-w)/i.test(rest);
+			const cleanName = rest.replace(/^(--worktree|-w)s*/i, "").trim();
+			if (!cleanName && overlayMounted && view) {
+				setLazyPiEnabled(true, ctx);
+				view.openNewThreadModal(isWt);
+				return;
+			}
+			await executeCreateFreshThread(
+				ctx,
+				cleanName || (isWt ? "Worktree thread" : "New thread"),
+				isWt,
+			);
 			return;
 		}
 		if (arg === "threads") {

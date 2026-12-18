@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,16 +16,21 @@ import {
 import {
 	buildThreadTree,
 	countThreadAttention,
+	createFreshThreadSession,
 	createParallelForkSession,
 	extractSubagentLinksFromEntries,
 	findAttentionThread,
 	findNextThread,
 	findParentThread,
+	formatDisplayDir,
+	fuzzyFindDirectories,
 	getBulkResolvableChildThreads,
 	getVisibleThreadNodes,
+	listDirectoryCompletions,
 	loadThreadStore,
 	markThreadResolved,
 	markThreadUnresolved,
+	resolveBaseDirectory,
 	slugifyBranchName,
 } from "../extensions/lazypi/threads.ts";
 import type { Checkpoint, ThreadNode } from "../extensions/lazypi/types.ts";
@@ -285,6 +290,7 @@ test("threads.ts builds hierarchical main/fork/subagent tree with Herdr states, 
 	const collapsed = new Set([mainPath]);
 	assert.equal(getVisibleThreadNodes(tree, "active", collapsed).length, 1);
 	assert.equal(slugifyBranchName("Auth Flow / OAuth2 Fix!"), "fork/auth-flow-oauth2-fix");
+	assert.equal(slugifyBranchName("Fresh Cleanup", "thread"), "thread/fresh-cleanup");
 });
 
 test("createParallelForkSession writes isolated branch without mutating source session and persists BOM-safe store", () => {
@@ -348,6 +354,34 @@ test("createParallelForkSession writes isolated branch without mutating source s
 		markThreadUnresolved(reloaded1, created.sessionPath!, storePath);
 		const reloaded2 = loadThreadStore(storePath);
 		assert.equal(reloaded2.resolved[created.sessionPath!], undefined);
+
+		// Fresh parallel thread writes header + session_info directly to disk
+		const fresh = createFreshThreadSession({
+			name: "Clean Scratchpad",
+			targetCwd: dir,
+			sessionDir,
+			store: reloaded2,
+			storePath,
+		});
+		assert.equal(fresh.ok, true);
+		assert.ok(fresh.sessionPath);
+		const reopened = SessionManager.open(fresh.sessionPath!, sessionDir);
+		assert.equal(reopened.getSessionName(), "Clean Scratchpad");
+		assert.equal(reopened.getCwd(), dir);
+
+		// Base directory helpers: ~ formatting, resolution, validation, and Tab completion
+		const alphaDir = join(dir, "alpha-app");
+		const alpineDir = join(dir, "alpine-cli");
+		mkdirSync(alphaDir);
+		mkdirSync(alpineDir);
+		assert.equal(formatDisplayDir(alphaDir, dir), "~/alpha-app");
+		assert.deepEqual(resolveBaseDirectory("~/alpha-app", dir, dir), { ok: true, path: alphaDir });
+		assert.equal(resolveBaseDirectory("~/does-not-exist", dir, dir).ok, false);
+		assert.deepEqual(listDirectoryCompletions("~/alp", dir, dir), ["~/alpha-app", "~/alpine-cli"]);
+		const fuzzyHits = fuzzyFindDirectories("ap", dir, { home: dir });
+		assert.ok(fuzzyHits.includes("~/alpha-app"));
+		const fuzzyCli = fuzzyFindDirectories("cli", dir, { home: dir });
+		assert.equal(fuzzyCli[0], "~/alpine-cli");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -441,6 +475,7 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	const unresolved: ThreadNode[] = [];
 	const bulkParents: string[] = [];
 	const forkSubmissions: Array<{ id: string; name: string; worktree?: boolean }> = [];
+	const newThreads: Array<{ name: string; worktree?: boolean; cwd?: string }> = [];
 
 	const previewStore = new CheckpointStore();
 	previewStore.onUserPrompt("Worktree preview prompt");
@@ -501,6 +536,8 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 			onBulkResolveThreads: (parent) => bulkParents.push(parent),
 			onForkCheckpoint: (id, name, opts) =>
 				forkSubmissions.push({ id, name, worktree: opts?.worktree }),
+			onCreateThread: (name, opts) =>
+				newThreads.push({ name, worktree: opts?.worktree, cwd: opts?.cwd }),
 			getSessionMeta: () => ({
 				cwd: "/repo",
 				cwdLabel: "lazypi",
@@ -598,22 +635,75 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("\r");
 	assert.equal(activated.at(-1)?.sessionPath, "/s/sub-1.jsonl");
 
-	// 8. N (Shift+N) opens Worktree Fork modal, Tab toggles mode, Enter submits
+	// 8. f/F open parallel fork & worktree fork modals, Tab toggles mode, Enter submits
 	view.handleInput("2"); // focus Checkpoints
-	view.handleInput("N");
+	view.handleInput("F");
 	const wtModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(wtModal.includes("Worktree Fork c01 (N)"));
-	assert.ok(wtModal.includes("Parallel Git Worktree"));
+	assert.ok(wtModal.includes("Worktree Fork c01 (F)"));
+	assert.ok(wtModal.includes("Git worktree"));
 	for (const ch of "wt-exp") view.handleInput(ch);
 	view.handleInput("\r");
 	assert.deepEqual(forkSubmissions.at(-1), { id: "c01", name: "wt-exp", worktree: true });
 
-	// n opens regular parallel fork modal, Tab toggles it to worktree!
-	view.handleInput("n");
+	// f opens regular parallel fork modal, Tab toggles it to worktree!
+	view.handleInput("f");
 	const regModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(regModal.includes("Fork Checkpoint c01 (n)"));
+	assert.ok(regModal.includes("Fork Checkpoint c01 (f)"));
 	view.handleInput("\t");
 	const toggledModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(toggledModal.includes("Worktree Fork c01 (N)"));
+	assert.ok(toggledModal.includes("Worktree Fork c01 (F)"));
 	view.handleInput("\x1b"); // Esc
+
+	// 9. n/N create fresh parallel threads with selectable base DIR & worktree MODE
+	view.handleInput("1"); // focus [1] Threads
+	view.handleInput("n");
+	const newModal = stripAnsi(view.render(140).join("\n"));
+	assert.ok(newModal.includes("New Thread (n)"));
+	assert.ok(newModal.includes("DIR"));
+	assert.ok(newModal.includes("/repo"));
+	assert.ok(newModal.includes("Same directory"));
+	assert.ok(!newModal.includes("TYPE"));
+	assert.ok(!newModal.includes("Keeps current thread alive"));
+	for (const ch of "fresh-api") view.handleInput(ch);
+	// Down arrow moves to DIR, Ctrl+U clears, type custom base dir
+	view.handleInput("\x1b[B");
+	view.handleInput("\x15");
+	for (const ch of "~/other-repo") view.handleInput(ch);
+	view.handleInput("\r");
+	assert.deepEqual(newThreads.at(-1), { name: "fresh-api", worktree: undefined, cwd: "~/other-repo" });
+
+	// Bare fuzzy query in DIR resolves directly to matching directory from dropdown on Enter
+	view.handleInput("n");
+	view.handleInput("\x1b[B"); // Down -> DIR
+	view.handleInput("\x15"); // Ctrl+U -> clear
+	for (const ch of "auth") view.handleInput(ch);
+	const fuzzyModal = stripAnsi(view.render(140).join("\n"));
+	assert.ok(fuzzyModal.includes("/repo/.worktrees/auth"));
+	view.handleInput("\r");
+	assert.deepEqual(newThreads.at(-1), {
+		name: "New thread",
+		worktree: undefined,
+		cwd: "/repo/.worktrees/auth",
+	});
+
+	// N opens fresh worktree thread modal
+	view.handleInput("N");
+	const newWtModal = stripAnsi(view.render(140).join("\n"));
+	assert.ok(newWtModal.includes("New Worktree Thread (N)"));
+	for (const ch of "wt-clean") view.handleInput(ch);
+	view.handleInput("\r");
+	assert.deepEqual(newThreads.at(-1), { name: "wt-clean", worktree: true, cwd: "/repo" });
+
+	// gn from [4] Output opens New Thread modal globally
+	view.handleInput("4");
+	view.handleInput("g");
+	view.handleInput("n");
+	assert.ok(stripAnsi(view.render(140).join("\n")).includes("New Thread (n)"));
+	view.handleInput("\x1b");
+
+	// gF from [4] Output opens Worktree Fork modal globally
+	view.handleInput("g");
+	view.handleInput("F");
+	assert.ok(stripAnsi(view.render(140).join("\n")).includes("Worktree Fork c01 (F)"));
+	view.handleInput("\x1b");
 });

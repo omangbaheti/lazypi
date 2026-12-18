@@ -1365,7 +1365,7 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 });
 
 
-test("pressing n in [2] Checkpoints opens fork name modal and submits onForkCheckpoint", () => {
+test("pressing f in [2] Checkpoints opens fork name modal and submits onForkCheckpoint", () => {
 	const checkpoints = new CheckpointStore();
 	checkpoints.onUserPrompt("First checkpoint");
 	checkpoints.onAssistantEnd([{ type: "text", text: "Done 1" }]);
@@ -1419,11 +1419,11 @@ test("pressing n in [2] Checkpoints opens fork name modal and submits onForkChec
 		view.handleInput("k"); // select c01
 		assert.equal(view.getSelectedCheckpointId(), "c01");
 
-		// Press n -> opens Fork modal
-		view.handleInput("n");
+		// Press f -> opens Fork modal
+		view.handleInput("f");
 		assert.equal(view.isForkModalOpen(), true);
 		const modalPlain = stripAnsi(view.render(120).join("\n"));
-		assert.ok(modalPlain.includes("Fork Checkpoint c01 (n)"));
+		assert.ok(modalPlain.includes("Fork Checkpoint c01 (f)"));
 		assert.ok(modalPlain.includes("FROM") && modalPlain.includes("NAME"));
 
 		// Esc cancels without forking
@@ -1431,8 +1431,8 @@ test("pressing n in [2] Checkpoints opens fork name modal and submits onForkChec
 		assert.equal(view.isForkModalOpen(), false);
 		assert.equal(forks.length, 0);
 
-		// Press n again, type custom conversation name, press Enter
-		view.handleInput("n");
+		// Press f again, type custom conversation name, press Enter
+		view.handleInput("f");
 		for (const ch of "try-oauth") view.handleInput(ch);
 		const typedPlain = stripAnsi(view.render(120).join("\n"));
 		assert.ok(typedPlain.includes("try-oauth"));

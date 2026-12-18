@@ -412,56 +412,108 @@ export function compositeForkModal(options: {
 	screen: string[];
 	totalWidth: number;
 	termHeight: number;
-	mode?: "create" | "rename";
+	mode?: "create" | "rename" | "new-thread";
 	worktree?: boolean;
 	checkpoint?: Checkpoint;
 	targetLabel?: string;
 	forkName: string;
+	baseDir?: string;
+	activeField?: "name" | "dir" | "mode";
+	dirMatches?: readonly string[];
+	dirMatchIdx?: number;
 	hitRegions: HitRegion[];
 }): void {
-	const { screen, totalWidth, termHeight, mode = "create", worktree = false, checkpoint, targetLabel, forkName, hitRegions } = options;
-	const modalW = Math.min(totalWidth - 4, 74);
+	const {
+		screen,
+		totalWidth,
+		termHeight,
+		mode = "create",
+		worktree = false,
+		checkpoint,
+		targetLabel,
+		forkName,
+		baseDir = "",
+		activeField = "name",
+		dirMatches = [],
+		dirMatchIdx = 0,
+		hitRegions,
+	} = options;
+	const modalW = Math.min(totalWidth - 4, 68);
 	const innerW = modalW - 2;
 	const isRename = mode === "rename";
+	const isNewThread = mode === "new-thread";
+	const g = getGlyphs();
 	const defaultName = isRename
 		? targetLabel || "Renamed fork"
-		: checkpoint
-			? `Fork of ${checkpoint.title}`
-			: "Forked conversation";
-	const sourceLabel = isRename
-		? targetLabel || "Selected fork"
-		: checkpoint
-			? `${checkpoint.id} · ${checkpoint.title}`
-			: "Current conversation";
+		: isNewThread
+			? worktree
+				? "Worktree thread"
+				: "New thread"
+			: checkpoint
+				? `Fork of ${checkpoint.title}`
+				: "Forked conversation";
 
-	const rows: string[] = [
-		fillRow(
-			` ${paint(isRename ? "FORK" : "FROM", PALETTE.info, PALETTE.bold)}  ${paint(sourceLabel, PALETTE.ink)}`,
-			"",
-			innerW,
-		),
-		fillRow(
-			` ${paint("NAME", PALETTE.accent, PALETTE.bold)} ${paint(getGlyphs().promptChevron, PALETTE.accent)} ${paint(forkName || `type name (Enter → "${defaultName}")`, forkName ? PALETTE.ink : PALETTE.inkMuted)}`,
-			"",
-			innerW,
-		),
-	];
-	if (!isRename) {
+	const fieldPrefix = (label: string, focused: boolean) =>
+		` ${paint(label.padEnd(4), focused ? PALETTE.accent : PALETTE.info, PALETTE.bold)} ${focused ? paint(g.promptChevron, PALETTE.accent) : " "} `;
+
+	const rows: string[] = [];
+	if (!isNewThread) {
+		const sourceLabel = isRename
+			? targetLabel || "Selected fork"
+			: checkpoint
+				? `${checkpoint.id} · ${checkpoint.title}`
+				: "Current conversation";
 		rows.push(
 			fillRow(
-				` ${paint("MODE", PALETTE.info, PALETTE.bold)}  ${worktree ? paint("Parallel Git Worktree (isolated checkout)", PALETTE.success, PALETTE.bold) : paint("Parallel Session (same working directory)", PALETTE.ink)}`,
-				paint("Tab toggle ", PALETTE.inkMuted),
+				`${fieldPrefix(isRename ? "FORK" : "FROM", false)}${paint(sourceLabel, PALETTE.ink)}`,
+				"",
 				innerW,
 			),
 		);
 	}
 	rows.push(
 		fillRow(
-			` ${paint(isRename ? "Updates session display name in Pi session history." : "Keeps current thread alive and opens parallel fork under [1] Threads.", PALETTE.inkMuted)}`,
+			`${fieldPrefix("NAME", isRename || activeField === "name")}${paint(forkName || defaultName, forkName ? PALETTE.ink : PALETTE.inkMuted)}`,
 			"",
 			innerW,
 		),
 	);
+	if (isNewThread) {
+		const dirFocused = activeField === "dir";
+		rows.push(
+			fillRow(
+				`${fieldPrefix("DIR", dirFocused)}${paint(baseDir || "fuzzy filter directory…", baseDir ? PALETTE.ink : PALETTE.inkMuted)}`,
+				dirFocused ? paint("Tab pick ", PALETTE.inkMuted) : "",
+				innerW,
+			),
+		);
+		if (dirFocused && dirMatches.length > 0) {
+			const maxVisible = Math.min(6, dirMatches.length);
+			const clamped = Math.max(0, Math.min(dirMatchIdx, dirMatches.length - 1));
+			const start = Math.max(0, Math.min(clamped - maxVisible + 1, dirMatches.length - maxVisible));
+			for (let i = 0; i < maxVisible; i++) {
+				const realIdx = start + i;
+				const item = dirMatches[realIdx]!;
+				const isSel = realIdx === clamped;
+				if (isSel) {
+					const line = fillRow(`       ${g.play} ${item}`, "", innerW);
+					rows.push(`${PALETTE.inverse}${PALETTE.bold}${line}${PALETTE.reset}`);
+				} else {
+					rows.push(fillRow(`         ${paint(item, PALETTE.inkMuted)}`, "", innerW));
+				}
+			}
+		}
+	}
+	if (!isRename) {
+		const modeFocused = activeField === "mode";
+		rows.push(
+			fillRow(
+				`${fieldPrefix("MODE", modeFocused)}${worktree ? paint("Git worktree", PALETTE.success, PALETTE.bold) : paint("Same directory", PALETTE.ink)}`,
+				paint("Tab ", PALETTE.inkMuted),
+				innerW,
+			),
+		);
+	}
 
 	const modalH = Math.min(termHeight - 4, rows.length + 2);
 	const startRow = Math.max(1, Math.floor((termHeight - modalH) / 2));
@@ -470,14 +522,22 @@ export function compositeForkModal(options: {
 	const box = renderBoxPane({
 		title: isRename
 			? "Rename Fork (r)"
-			: worktree
-				? checkpoint
-					? `Worktree Fork ${checkpoint.id} (N)`
-					: "Parallel Worktree Fork (N)"
-				: checkpoint
-					? `Fork Checkpoint ${checkpoint.id} (n)`
-					: "Fork Session (n)",
-		rightLabel: isRename ? "Enter rename · Esc cancel" : "Tab mode · Enter fork · Esc cancel",
+			: isNewThread
+				? worktree
+					? "New Worktree Thread (N)"
+					: "New Thread (n)"
+				: worktree
+					? checkpoint
+						? `Worktree Fork ${checkpoint.id} (F)`
+						: "Worktree Fork (F)"
+					: checkpoint
+						? `Fork Checkpoint ${checkpoint.id} (f)`
+						: "Fork Session (f)",
+		rightLabel: isRename
+			? "Enter · Esc"
+			: isNewThread
+				? "↑↓ field · Enter · Esc"
+				: "Tab mode · Enter · Esc",
 		width: modalW,
 		height: modalH,
 		focused: true,
@@ -521,8 +581,8 @@ export function compositeHelpModal(
 		`  ${paint("Shift+[ / ]     ", PALETTE.ink, PALETTE.bold)}${paint("Resize panel width (outer sidebar or Diff file list)", PALETTE.inkMuted)}`,
 		`  ${paint("Diff: Enter/Esc ", PALETTE.ink, PALETTE.bold)}${paint("j/k choose file · Enter focus diff · Esc back to files · s scope", PALETTE.inkMuted)}`,
 		`  ${paint("Context: c / f  ", PALETTE.ink, PALETTE.bold)}${paint("ncdu usage bars: j/k move · Enter open · Esc back · f Window/Used", PALETTE.inkMuted)}`,
-		`  ${paint("m · n / N · ^P  ", PALETTE.ink, PALETTE.bold)}${paint(`Pin ${g.star} · Parallel fork (n) / Worktree fork (N) · Jump (Ctrl+P)`, PALETTE.inkMuted)}`,
-		`  ${paint("gt/gT · gp · gl ", PALETTE.ink, PALETTE.bold)}${paint("Next/prev thread · Parent thread · Last-visited thread", PALETTE.inkMuted)}`,
+		`  ${paint("n/N · f/F · m   ", PALETTE.ink, PALETTE.bold)}${paint(`Fresh thread (n/N wt) · Parallel fork (f/F wt) · Pin ${g.star} · Ctrl+P`, PALETTE.inkMuted)}`,
+		`  ${paint("gt/gT · gp · gl ", PALETTE.ink, PALETTE.bold)}${paint("Next/prev · Parent · Last thread · gn/gN new · gf/gF fork", PALETTE.inkMuted)}`,
 		`  ${paint("ga · Ctrl+T     ", PALETTE.ink, PALETTE.bold)}${paint("Jump to !blocked/done thread · Fuzzy Thread Picker (Active+History)", PALETTE.inkMuted)}`,
 		`  ${paint("x/X · H · u     ", PALETTE.ink, PALETTE.bold)}${paint("[1] Threads: resolve & park · bulk resolve · History · unresolve", PALETTE.inkMuted)}`,
 		"",

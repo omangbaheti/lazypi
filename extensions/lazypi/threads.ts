@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
+import { fuzzyMatch } from "@earendil-works/pi-tui";
 import type { HerdrPaneSnapshot, HerdrSnapshot } from "./herdr-bridge.ts";
 import { resolveAgentDir } from "./persistence.ts";
 import { normalizeLineEndings, normalizeWslPath, stripUtf8Bom } from "./terminal.ts";
@@ -892,6 +894,63 @@ export function createParallelForkSession(options: {
 	}
 }
 
+/**
+ * Creates a brand-new empty Pi session file on disk (flushing the v3 header + session_info name)
+ * WITHOUT mutating or replacing the currently running Pi session. Supports both same-dir fresh
+ * threads and isolated Git worktree threads.
+ */
+export function createFreshThreadSession(options: {
+	name: string;
+	targetCwd: string;
+	sessionDir?: string;
+	worktreeBranch?: string;
+	worktreePath?: string;
+	store?: PersistedThreadStore;
+	storePath?: string;
+}): { ok: boolean; sessionPath?: string; name: string; error?: string } {
+	const cleanName = options.name.replace(/[\r\n]+/g, " ").trim() || "New thread";
+	try {
+		const fresh = SessionManager.create(options.targetCwd, options.sessionDir);
+		fresh.appendSessionInfo(cleanName);
+		const rawPath = fresh.getSessionFile();
+		if (!rawPath) {
+			return { ok: false, name: cleanName, error: "Could not allocate new session file path" };
+		}
+		const header = fresh.getHeader();
+		if (!header) {
+			return { ok: false, name: cleanName, error: "Could not construct session header" };
+		}
+		mkdirSync(dirname(rawPath), { recursive: true });
+		const lines = [
+			JSON.stringify({ ...header, cwd: options.targetCwd }),
+			...fresh.getEntries().map((e) => JSON.stringify(e)),
+		];
+		writeFileSync(rawPath, `${lines.join("\n")}\n`, "utf8");
+
+		const normPath = normalizeThreadPath(rawPath);
+		if (options.store) {
+			upsertThreadMetadata(
+				options.store,
+				normPath,
+				{
+					name: cleanName,
+					kind: "main",
+					worktreeBranch: options.worktreeBranch,
+					worktreePath: options.worktreePath,
+				},
+				options.storePath,
+			);
+		}
+		return { ok: true, sessionPath: normPath, name: cleanName };
+	} catch (err) {
+		return {
+			ok: false,
+			name: cleanName,
+			error: err instanceof Error ? err.message : String(err),
+		};
+	}
+}
+
 /** Filter and flatten ThreadNodes for Active vs History view (honoring collapsed parent subtrees). */
 export function getVisibleThreadNodes(
 	nodes: readonly ThreadNode[],
@@ -1031,7 +1090,7 @@ export function countThreadAttention(nodes: readonly ThreadNode[]): ThreadAttent
 	return { active, working, blocked, done, resolved, firstBlockedName };
 }
 
-export function slugifyBranchName(raw: string): string {
+export function slugifyBranchName(raw: string, prefix = "fork"): string {
 	const cleaned = raw
 		.toLowerCase()
 		.replace(/[^a-z0-9_-]+/g, "-")
@@ -1039,5 +1098,314 @@ export function slugifyBranchName(raw: string): string {
 		.replace(/^-+|-+$/g, "")
 		.slice(0, 48);
 	const base = cleaned || `session-${Date.now().toString(36).slice(-4)}`;
-	return base.startsWith("fork-") ? `fork/${base.slice(5) || "session"}` : `fork/${base}`;
+	const dupPrefix = `${prefix}-`;
+	return base.startsWith(dupPrefix)
+		? `${prefix}/${base.slice(dupPrefix.length) || "session"}`
+		: `${prefix}/${base}`;
+}
+
+/** Format an absolute path concisely with `~` when inside the user's home directory. */
+export function formatDisplayDir(absPath: string, home = homedir()): string {
+	const norm = normalizeWslPath(absPath).replace(/\/+$/, "") || "/";
+	const normHome = normalizeWslPath(home).replace(/\/+$/, "");
+	if (normHome && norm === normHome) return "~";
+	if (normHome && norm.startsWith(`${normHome}/`)) return `~/${norm.slice(normHome.length + 1)}`;
+	return norm;
+}
+
+/** Expand `~`, normalize WSL paths, and resolve relative paths against `fallbackCwd`. */
+export function resolveBaseDirectory(
+	rawInput: string | undefined,
+	fallbackCwd: string,
+	home = homedir(),
+): { ok: boolean; path: string; error?: string } {
+	const trimmed = (rawInput ?? "").trim();
+	let expanded: string;
+	if (!trimmed) {
+		expanded = fallbackCwd;
+	} else if (trimmed === "~") {
+		expanded = home;
+	} else if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+		expanded = join(home, trimmed.slice(2));
+	} else {
+		expanded = normalizeWslPath(trimmed);
+	}
+	const resolved = resolve(fallbackCwd, expanded);
+	try {
+		const st = statSync(resolved);
+		if (!st.isDirectory()) {
+			return { ok: false, path: resolved, error: `Not a directory: ${formatDisplayDir(resolved, home)}` };
+		}
+		return { ok: true, path: resolved };
+	} catch {
+		return { ok: false, path: resolved, error: `Directory not found: ${formatDisplayDir(resolved, home)}` };
+	}
+}
+
+/** List matching subdirectory paths for Tab-completion in the New Thread DIR input. */
+export function listDirectoryCompletions(
+	rawInput: string,
+	fallbackCwd: string,
+	home = homedir(),
+): string[] {
+	const trimmed = rawInput.trim();
+	const useTilde = trimmed === "~" || trimmed.startsWith("~/");
+	let expanded: string;
+	if (!trimmed) {
+		expanded = fallbackCwd.endsWith("/") ? fallbackCwd : `${fallbackCwd}/`;
+	} else if (trimmed === "~") {
+		expanded = `${home}/`;
+	} else if (trimmed.startsWith("~/")) {
+		expanded = join(home, trimmed.slice(2)) + (trimmed.endsWith("/") ? "/" : "");
+	} else {
+		expanded = normalizeWslPath(trimmed);
+	}
+
+	const abs = resolve(fallbackCwd, expanded) + (expanded.endsWith("/") && expanded !== "/" ? "/" : "");
+	const endsWithSlash = abs.endsWith("/");
+	const parentDir = endsWithSlash ? abs.replace(/\/+$/, "") || "/" : dirname(abs);
+	const prefix = endsWithSlash ? "" : basename(abs);
+	const prefixLower = prefix.toLowerCase();
+	const includeHidden = prefix.startsWith(".");
+
+	try {
+		const entries = readdirSync(parentDir, { withFileTypes: true });
+		const matches: string[] = [];
+		for (const entry of entries) {
+			if (!includeHidden && entry.name.startsWith(".")) continue;
+			if (!entry.name.toLowerCase().startsWith(prefixLower)) continue;
+			const full = join(parentDir, entry.name);
+			let isDir = entry.isDirectory();
+			if (!isDir && entry.isSymbolicLink()) {
+				try {
+					isDir = statSync(full).isDirectory();
+				} catch {
+					isDir = false;
+				}
+			}
+			if (!isDir) continue;
+			matches.push(useTilde ? formatDisplayDir(full, home) : full);
+		}
+		matches.sort((a, b) => a.localeCompare(b));
+		return matches;
+	} catch {
+		return [];
+	}
+}
+
+const SKIP_FUZZY_DIR_NAMES = new Set([
+	"node_modules",
+	".git",
+	"dist",
+	"build",
+	"target",
+	".next",
+	".nuxt",
+	".cache",
+	"vendor",
+	"__pycache__",
+	".venv",
+	"venv",
+	"coverage",
+]);
+
+const WORKSPACE_CONTAINER_NAMES = [
+	"Repositories",
+	"Projects",
+	"projects",
+	"Code",
+	"code",
+	"dev",
+	"src",
+	"workspace",
+	"work",
+	"repos",
+];
+
+const dirPoolCache = new Map<string, { at: number; dirs: string[] }>();
+const DIR_POOL_TTL_MS = 8_000;
+
+function readChildDirs(parentDir: string, includeHidden = false): string[] {
+	try {
+		const entries = readdirSync(parentDir, { withFileTypes: true });
+		const out: string[] = [];
+		for (const entry of entries) {
+			if (!includeHidden && entry.name.startsWith(".")) continue;
+			if (SKIP_FUZZY_DIR_NAMES.has(entry.name)) continue;
+			const full = join(parentDir, entry.name);
+			let isDir = entry.isDirectory();
+			if (!isDir && entry.isSymbolicLink()) {
+				try {
+					isDir = statSync(full).isDirectory();
+				} catch {
+					isDir = false;
+				}
+			}
+			if (isDir) out.push(full);
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+function getFuzzyDirPool(currentCwd: string, home: string): string[] {
+	const key = `${currentCwd}::${home}`;
+	const cached = dirPoolCache.get(key);
+	if (cached && Date.now() - cached.at < DIR_POOL_TTL_MS) {
+		return cached.dirs;
+	}
+	const seen = new Set<string>();
+	const add = (p: string | undefined) => {
+		if (!p) return;
+		const norm = normalizeWslPath(p).replace(/\/+$/, "") || "/";
+		seen.add(norm);
+	};
+
+	add(currentCwd);
+	// Sibling directories of current workspace (e.g. ~/Repositories/*)
+	const parentOfCwd = dirname(currentCwd);
+	if (parentOfCwd && parentOfCwd !== currentCwd) {
+		for (const d of readChildDirs(parentOfCwd, false)) add(d);
+	}
+	// Direct subdirectories of current workspace
+	for (const d of readChildDirs(currentCwd, false)) add(d);
+	// Common workspace containers & top-level home dirs
+	if (home) {
+		add(home);
+		for (const dot of [".dotfiles", ".config"]) {
+			const dotPath = join(home, dot);
+			if (existsSync(dotPath)) add(dotPath);
+		}
+		for (const d of readChildDirs(home, false)) add(d);
+		for (const name of WORKSPACE_CONTAINER_NAMES) {
+			const root = join(home, name);
+			if (!existsSync(root)) continue;
+			add(root);
+			for (const d of readChildDirs(root, false)) add(d);
+		}
+	}
+
+	const dirs = Array.from(seen);
+	dirPoolCache.set(key, { at: Date.now(), dirs });
+	return dirs;
+}
+
+/**
+ * Fuzzy-finds directories from the workspace pool + live filesystem path drilling.
+ * Supports both bare fuzzy queries (e.g. "lazy", "dot") and path queries (e.g. "~/Repositories/l", "/tmp/").
+ */
+export function fuzzyFindDirectories(
+	rawQuery: string,
+	currentCwd: string,
+	options?: { extraDirs?: readonly string[]; home?: string; limit?: number },
+): string[] {
+	const home = options?.home ?? homedir();
+	const limit = options?.limit ?? 8;
+	const trimmed = rawQuery.trim();
+	const curNorm = normalizeWslPath(currentCwd).replace(/\/+$/, "") || "/";
+	const curDisplay = formatDisplayDir(curNorm, home);
+
+	const pool = new Set<string>(getFuzzyDirPool(curNorm, home));
+	if (options?.extraDirs) {
+		for (const d of options.extraDirs) {
+			if (!d) continue;
+			pool.add(normalizeWslPath(d).replace(/\/+$/, "") || "/");
+		}
+	}
+
+	// If query looks like a path, also live-scan the parent directory (and itself if it's a dir)
+	const looksLikePath =
+		trimmed.startsWith("/") ||
+		trimmed.startsWith("~") ||
+		trimmed.startsWith(".") ||
+		trimmed.includes("/");
+	if (looksLikePath) {
+		let expanded: string;
+		if (trimmed === "~") expanded = home;
+		else if (trimmed.startsWith("~/")) expanded = join(home, trimmed.slice(2));
+		else expanded = normalizeWslPath(trimmed);
+		const abs = resolve(curNorm, expanded);
+		const endsWithSlash = trimmed.endsWith("/");
+		const scanDir = endsWithSlash ? abs : dirname(abs);
+		const basePrefix = endsWithSlash ? "" : basename(abs);
+		const includeHidden = basePrefix.startsWith(".");
+		if (existsSync(scanDir)) {
+			pool.add(scanDir.replace(/\/+$/, "") || "/");
+			for (const d of readChildDirs(scanDir, includeHidden)) pool.add(d);
+		}
+		if (!endsWithSlash && existsSync(abs)) {
+			try {
+				if (statSync(abs).isDirectory()) {
+					pool.add(abs.replace(/\/+$/, "") || "/");
+					for (const d of readChildDirs(abs, false)) pool.add(d);
+				}
+			} catch {
+				// ignore
+			}
+		}
+	}
+
+	const displayItems = Array.from(pool).map((abs) => ({
+		abs,
+		display: formatDisplayDir(abs, home),
+		base: basename(abs) || abs,
+	}));
+
+	// Empty query: show current dir first, then sibling/workspace dirs alphabetically
+	if (!trimmed) {
+		displayItems.sort((a, b) => {
+			if (a.abs === curNorm) return -1;
+			if (b.abs === curNorm) return 1;
+			const aSibling = dirname(a.abs) === dirname(curNorm);
+			const bSibling = dirname(b.abs) === dirname(curNorm);
+			if (aSibling !== bSibling) return aSibling ? -1 : 1;
+			return a.display.localeCompare(b.display);
+		});
+		return displayItems.slice(0, limit).map((x) => x.display);
+	}
+
+	const qLower = trimmed.toLowerCase();
+	const qNormDisplay = looksLikePath
+		? formatDisplayDir(
+				resolve(
+					curNorm,
+					trimmed === "~"
+						? home
+						: trimmed.startsWith("~/")
+							? join(home, trimmed.slice(2))
+							: normalizeWslPath(trimmed),
+				),
+				home,
+			)
+		: trimmed;
+	const qNormLower = qNormDisplay.toLowerCase();
+
+	const scored: Array<{ display: string; score: number }> = [];
+	for (const item of displayItems) {
+		const dispLower = item.display.toLowerCase();
+		const baseLower = item.base.toLowerCase();
+		const pathHit = fuzzyMatch(trimmed, item.display);
+		const normPathHit = qNormDisplay !== trimmed ? fuzzyMatch(qNormDisplay, item.display) : pathHit;
+		const baseHit = !looksLikePath ? fuzzyMatch(trimmed, item.base) : { matches: false, score: 0 };
+		if (!pathHit.matches && !normPathHit.matches && !baseHit.matches) continue;
+
+		let best = Number.POSITIVE_INFINITY;
+		if (pathHit.matches) best = Math.min(best, pathHit.score);
+		if (normPathHit.matches) best = Math.min(best, normPathHit.score);
+		if (baseHit.matches) best = Math.min(best, baseHit.score - 40);
+
+		// Strong ranking bonuses for exact/prefix/substring matches
+		if (dispLower === qLower || dispLower === qNormLower) best -= 200;
+		else if (baseLower === qLower) best -= 160;
+		else if (baseLower.startsWith(qLower)) best -= 100;
+		else if (dispLower.startsWith(qLower) || dispLower.startsWith(qNormLower)) best -= 80;
+		else if (baseLower.includes(qLower)) best -= 50;
+		if (item.display === curDisplay) best -= 5;
+
+		scored.push({ display: item.display, score: best });
+	}
+
+	scored.sort((a, b) => a.score - b.score || a.display.length - b.display.length || a.display.localeCompare(b.display));
+	return scored.slice(0, limit).map((x) => x.display);
 }

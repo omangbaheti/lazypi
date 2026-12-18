@@ -40,6 +40,7 @@ const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "lazypi", description: "Open or control LazyPi TUI" },
 	{ name: "lazypi zen", description: "Toggle Zen mode (collapse sidebar to open-tui)" },
 	{ name: "lazypi raw", description: "View full untruncated raw transcript" },
+	{ name: "lazypi new", description: "Create a fresh parallel Pi thread (optional --worktree [name])" },
 	{ name: "lazypi threads", description: "Focus [1] Threads tree (Active & History)" },
 	{ name: "lazypi herdr-setup", description: "Hide Herdr sidebar & configure unified LazyPi keybinds" },
 	{ name: "lazypi fork", description: "Fork active checkpoint into a parallel Pi session" },
