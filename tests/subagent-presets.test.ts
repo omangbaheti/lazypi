@@ -185,6 +185,52 @@ test("Model thinking level extraction and clamping respects reasoning & thinking
 	assert.equal(clampThinkingLevel("off", partialReasoning.supportedThinkingLevels), "low");
 	assert.equal(clampThinkingLevel("medium", partialReasoning.supportedThinkingLevels), "medium");
 
+	// Sparse thinkingLevelMap (like claude-sonnet-5 / claude-fable-5-2): omitted standard levels remain enabled!
+	const sparseAll = toPresetModelOption({
+		provider: "claude-code",
+		id: "claude-sonnet-5",
+		reasoning: true,
+		thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+	});
+	assert.deepEqual(sparseAll.supportedThinkingLevels, [
+		"off",
+		"minimal",
+		"low",
+		"medium",
+		"high",
+		"xhigh",
+		"max",
+	]);
+
+	const sparseNoOff = toPresetModelOption({
+		provider: "claude-code",
+		id: "claude-fable-5-2",
+		reasoning: true,
+		thinkingLevelMap: { xhigh: "xhigh", max: "max", off: null },
+	});
+	assert.deepEqual(sparseNoOff.supportedThinkingLevels, [
+		"minimal",
+		"low",
+		"medium",
+		"high",
+		"xhigh",
+		"max",
+	]);
+
+	// Reasoning model with no thinkingLevelMap exposes standard off..high (xhigh/max are opt-in)
+	const noMapReasoning = toPresetModelOption({
+		provider: "claude-code",
+		id: "claude-haiku-4-5-20251001",
+		reasoning: true,
+	});
+	assert.deepEqual(noMapReasoning.supportedThinkingLevels, [
+		"off",
+		"minimal",
+		"low",
+		"medium",
+		"high",
+	]);
+
 	// Unknown / offline model falls back to all 7 levels
 	assert.deepEqual(extractModelSupportedThinkingLevels(undefined), [...ALL_THINKING_LEVELS]);
 });
@@ -472,14 +518,14 @@ test("PresetsModalController supports full keyboard and mouse CRUD flows includi
 				id: "gemini-4-neon",
 				name: "Gemini 4 Neon",
 				reasoning: true,
-				thinkingLevelMap: { low: "low", medium: "medium", high: "high", xhigh: "xhigh" },
+				thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null },
 			}),
 			toPresetModelOption({
 				provider: "antigravity",
 				id: "claude-opus-5-5",
 				name: "Claude Opus",
 				reasoning: true,
-				thinkingLevelMap: { low: "low", medium: "medium", high: "high" },
+				thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
 			}),
 			toPresetModelOption({
 				provider: "antigravity",

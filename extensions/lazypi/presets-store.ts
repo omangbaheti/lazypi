@@ -68,10 +68,15 @@ export function extractModelSupportedThinkingLevels(model: {
 	if (model.reasoning === false) {
 		return ["off"];
 	}
-	if (model.thinkingLevelMap && typeof model.thinkingLevelMap === "object") {
+	// Matches @earendil-works/pi-ai getSupportedThinkingLevels():
+	// thinkingLevelMap is sparse — standard levels (off..high) are supported unless explicitly
+	// disabled with null, while extended levels (xhigh, max) are opt-in when present.
+	if (model.reasoning === true || (model.thinkingLevelMap && typeof model.thinkingLevelMap === "object")) {
 		const supported = ALL_THINKING_LEVELS.filter((lvl) => {
-			const mapped = model.thinkingLevelMap![lvl];
-			return mapped !== null && mapped !== undefined && mapped !== "";
+			const mapped = model.thinkingLevelMap?.[lvl];
+			if (mapped === null) return false;
+			if (lvl === "xhigh" || lvl === "max") return mapped !== undefined && mapped !== "";
+			return true;
 		});
 		if (supported.length > 0) return supported;
 	}
