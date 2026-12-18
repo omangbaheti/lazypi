@@ -609,11 +609,11 @@ test("PresetsModalController supports full keyboard and mouse CRUD flows includi
 		for (const ch of "opus") modal.handleInput(ch);
 		modal.handleInput("\r"); // choose claude-opus-5-5
 		assert.equal(modal.getView(), "form");
+		assert.equal(modal.getFormField(), "thinking", "cursor advances to Thinking after selecting model");
 		assert.equal(modal.getDraft().model, "antigravity/claude-opus-5-5");
 		assert.equal(modal.getDraft().thinking, "high", "thinking should clamp xhigh -> high for opus");
 
 		// Skills multi-select picker
-		modal.handleInput("\t"); // thinking
 		modal.handleInput("\t"); // skills
 		assert.equal(modal.getFormField(), "skills");
 		modal.handleInput("\r");
@@ -655,13 +655,25 @@ test("PresetsModalController supports full keyboard and mouse CRUD flows includi
 		assert.equal(modal.getView(), "form");
 		assert.deepEqual(modal.getDraft().mcpServers, ["github"]);
 
+		// Tab to System Prompt box, type multiline instructions (including j/k & Enter newline)
+		modal.handleInput("\t"); // systemPrompt
+		lines = renderScreen();
+		assert.ok(lines.join("\n").includes("System Prompt"));
+		for (const ch of "Just keep diffs minimal.") modal.handleInput(ch);
+		modal.handleInput("\r"); // newline inside box
+		for (const ch of "Verify tests.") modal.handleInput(ch);
+		assert.equal(modal.getDraft().systemPrompt, "Just keep diffs minimal.\nVerify tests.");
+		lines = renderScreen();
+		assert.ok(lines.join("\n").includes("Just keep diffs minimal."));
+		assert.ok(lines.join("\n").includes("Verify tests."));
+
 		// Save via Ctrl+S
 		modal.handleInput("\x13");
 		assert.equal(modal.getView(), "list");
 		assert.equal(changedCount, 1);
 		assert.ok(toasts.some((t) => t.includes("@reviewer")));
 
-		// Verify persisted on disk
+		// Verify persisted on disk & injected into preset context block
 		const saved = store.getByName("reviewer");
 		assert.ok(saved);
 		assert.equal(saved.model, "antigravity/claude-opus-5-5");
@@ -669,6 +681,11 @@ test("PresetsModalController supports full keyboard and mouse CRUD flows includi
 		assert.deepEqual(saved.skills, ["code-review"]);
 		assert.deepEqual(saved.tools, ["bash", "read"]);
 		assert.deepEqual(saved.mcpServers, ["github"]);
+		assert.equal(saved.systemPrompt, "Just keep diffs minimal.\nVerify tests.");
+		const ctxBlock = formatPresetContextBlock([saved]);
+		assert.ok(ctxBlock.includes("systemPrompt:"));
+		assert.ok(ctxBlock.includes("Just keep diffs minimal."));
+		assert.ok(ctxBlock.includes("Verify tests."));
 
 		// Edit via mouse click on already-selected row, test custom offline model input & thinking pill click
 		lines = renderScreen();
@@ -857,7 +874,8 @@ test("LazyPi extension registers /presets, surfaces it in / fuzzy modal, and res
 		await commands.get("presets").handler("", mockCtx);
 		assert.equal(mountedView.isPresetsModalOpen(), true);
 		const modalRender = stripAnsi(mountedView.render(120).join("\n"));
-		assert.ok(modalRender.includes("Subagent Presets (@name)"));
+		assert.ok(modalRender.includes("Subagent Presets"));
+		assert.ok(!modalRender.includes("Subagent Presets (@name)"));
 		assert.ok(modalRender.includes("@reviewer"));
 		mountedView.handleInput("\x1b"); // Esc closes modal
 		assert.equal(mountedView.isPresetsModalOpen(), false);

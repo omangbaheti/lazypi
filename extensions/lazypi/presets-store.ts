@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveAgentDir } from "./persistence.ts";
-import { stripUtf8Bom } from "./terminal.ts";
+import { normalizeLineEndings, stripUtf8Bom } from "./terminal.ts";
 import type {
 	ManagedMcpServer,
 	PresetConfigScope,
@@ -32,6 +32,7 @@ interface PersistedPresetsFile {
 		skills: string[];
 		tools: string[];
 		mcpServers: string[];
+		systemPrompt?: string;
 		updatedAt?: number;
 	}>;
 }
@@ -160,6 +161,12 @@ export function validatePresetName(
 	return { ok: true, name: slug };
 }
 
+function sanitizeSystemPrompt(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const normalized = normalizeLineEndings(raw);
+	return normalized.trim().length > 0 ? normalized : undefined;
+}
+
 function sanitizeStringList(raw: unknown): string[] {
 	if (!Array.isArray(raw)) return [];
 	const seen = new Set<string>();
@@ -204,6 +211,7 @@ export function loadPresetsFile(
 				skills: sanitizeStringList(entry.skills),
 				tools: sanitizeStringList(entry.tools),
 				mcpServers: sanitizeStringList(entry.mcpServers),
+				systemPrompt: sanitizeSystemPrompt(entry.systemPrompt),
 				scope,
 				updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : undefined,
 			});
@@ -234,6 +242,7 @@ export function savePresetsFileAtomic(
 					skills: sanitizeStringList(p.skills),
 					tools: sanitizeStringList(p.tools),
 					mcpServers: sanitizeStringList(p.mcpServers),
+					...(sanitizeSystemPrompt(p.systemPrompt) ? { systemPrompt: sanitizeSystemPrompt(p.systemPrompt) } : {}),
 					updatedAt: p.updatedAt ?? Date.now(),
 				})),
 		};
@@ -350,6 +359,7 @@ export class SubagentPresetStore {
 			skills: sanitizeStringList(input.skills),
 			tools: sanitizeStringList(input.tools),
 			mcpServers: sanitizeStringList(input.mcpServers),
+			systemPrompt: sanitizeSystemPrompt(input.systemPrompt),
 			scope: targetScope,
 			updatedAt: input.updatedAt ?? Date.now(),
 		};
@@ -485,6 +495,13 @@ export function formatPresetContextBlock(
 			parts.push(`mcpServers=[${mcpNotes.join("; ")}]`);
 		}
 		lines.push(`- @${p.name}: ${parts.join(" | ")}`);
+		const sysPrompt = sanitizeSystemPrompt(p.systemPrompt);
+		if (sysPrompt) {
+			lines.push(`  systemPrompt:`);
+			for (const pline of sysPrompt.split("\n")) {
+				lines.push(`    ${pline}`);
+			}
+		}
 	}
 
 	return lines.join("\n");

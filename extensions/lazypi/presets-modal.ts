@@ -64,7 +64,16 @@ export interface PresetsModalDeps {
 }
 
 type ModalView = "list" | "form" | "picker";
-type FormField = "name" | "scope" | "model" | "thinking" | "skills" | "tools" | "mcpServers" | "actions";
+type FormField =
+	| "name"
+	| "scope"
+	| "model"
+	| "thinking"
+	| "skills"
+	| "tools"
+	| "mcpServers"
+	| "systemPrompt"
+	| "actions";
 type PickerKind = "model" | "skills" | "tools" | "mcp";
 
 const FORM_FIELDS: readonly FormField[] = [
@@ -75,6 +84,7 @@ const FORM_FIELDS: readonly FormField[] = [
 	"skills",
 	"tools",
 	"mcpServers",
+	"systemPrompt",
 	"actions",
 ] as const;
 
@@ -119,6 +129,33 @@ function summarizeList(items: readonly string[], emptyLabel: string, maxShown = 
 	return items.length > maxShown ? `${head} +${items.length - maxShown} more` : head;
 }
 
+function wrapSystemPromptLines(text: string, maxWidth: number): string[] {
+	const safeW = Math.max(8, maxWidth);
+	const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
+	const out: string[] = [];
+	for (const line of rawLines) {
+		if (line.length === 0) {
+			out.push("");
+			continue;
+		}
+		let cur = "";
+		let curW = 0;
+		for (const ch of line) {
+			const cw = visibleWidth(ch) || 1;
+			if (curW + cw > safeW && cur.length > 0) {
+				out.push(cur);
+				cur = ch;
+				curW = cw;
+			} else {
+				cur += ch;
+				curW += cw;
+			}
+		}
+		out.push(cur);
+	}
+	return out.length > 0 ? out : [""];
+}
+
 export class PresetsModalController {
 	private readonly deps: PresetsModalDeps;
 
@@ -140,6 +177,7 @@ export class PresetsModalController {
 		skills: [],
 		tools: [],
 		mcpServers: [],
+		systemPrompt: "",
 		scope: "project",
 	};
 	private formField: FormField = "name";
@@ -273,6 +311,7 @@ export class PresetsModalController {
 			skills: [],
 			tools: [],
 			mcpServers: [],
+			systemPrompt: "",
 			scope: hasProject ? "project" : "global",
 		};
 		this.formField = "name";
@@ -293,6 +332,7 @@ export class PresetsModalController {
 			skills: [...preset.skills],
 			tools: [...preset.tools],
 			mcpServers: [...preset.mcpServers],
+			systemPrompt: preset.systemPrompt ?? "",
 			scope: preset.scope ?? "project",
 		};
 		this.formField = "name";
@@ -709,6 +749,51 @@ export class PresetsModalController {
 			return;
 		}
 
+		// Multiline text input on System Prompt box
+		if (this.formField === "systemPrompt") {
+			const cur = this.draft.systemPrompt ?? "";
+			if (
+				matchesKey(data, "enter") ||
+				matchesKey(data, "shift+enter") ||
+				matchesKey(data, "ctrl+j") ||
+				data === "\r" ||
+				data === "\n"
+			) {
+				this.draft.systemPrompt = `${cur}\n`;
+				return;
+			}
+			const pasted = extractBracketedPasteText(data);
+			if (pasted !== undefined) {
+				const clean = pasted.replace(/\r\n?/g, "\n");
+				if (clean) {
+					this.draft.systemPrompt = cur + clean;
+				}
+				return;
+			}
+			if (
+				matchesKey(data, "ctrl+backspace") ||
+				matchesKey(data, "ctrl+w") ||
+				data === "\x08" ||
+				data === "\x17"
+			) {
+				const cut = findPrevWordBoundary(cur, cur.length);
+				this.draft.systemPrompt = cur.slice(0, cut);
+				return;
+			}
+			if (matchesKey(data, "backspace") || data === "\x7f") {
+				this.draft.systemPrompt = cur.slice(0, prevCodePointIndex(cur, cur.length));
+				return;
+			}
+			if (matchesKey(data, "ctrl+u")) {
+				this.draft.systemPrompt = "";
+				return;
+			}
+			if (ch !== undefined) {
+				this.draft.systemPrompt = cur + ch;
+			}
+			return;
+		}
+
 		// Non-text fields support j/k vertical navigation too
 		if (ch === "j") {
 			this.moveFormField(1);
@@ -831,6 +916,7 @@ export class PresetsModalController {
 					this.applyModelToDraft(sel.id);
 				}
 				this.view = "form";
+				this.formField = "thinking";
 				return;
 			}
 		} else {
@@ -981,7 +1067,8 @@ export class PresetsModalController {
 		this.hitRegions = [];
 
 		const modalW = Math.max(44, Math.min(totalWidth - 4, 94));
-		const modalH = Math.max(12, Math.min(termHeight - 4, 24));
+		const targetH = this.view === "form" ? 26 : 24;
+		const modalH = Math.max(14, Math.min(termHeight - 2, targetH));
 		const startRow = Math.max(1, Math.floor((termHeight - modalH) / 2));
 		const startCol = Math.max(2, Math.floor((totalWidth - modalW) / 2));
 		const innerW = modalW - 2;
@@ -991,7 +1078,7 @@ export class PresetsModalController {
 
 		this.modalBounds = { x: startCol, y: startRow, width: modalW, height: modalH };
 
-		let title = "Subagent Presets (@name)";
+		let title = "Subagent Presets";
 		let rightLabel = "Esc close";
 		let bodyLines: string[];
 
@@ -1150,6 +1237,7 @@ export class PresetsModalController {
 			if (p.skills.length > 0) counts.push(`${p.skills.length}s`);
 			if (p.tools.length > 0) counts.push(`${p.tools.length}t`);
 			if (p.mcpServers.length > 0) counts.push(`${p.mcpServers.length}mcp`);
+			if (p.systemPrompt?.trim()) counts.push("prompt");
 			const rightMeta = `${modelDisp} (${p.thinking})${counts.length ? ` · ${counts.join(" ")}` : ""} `;
 
 			if (isSel) {
@@ -1229,12 +1317,14 @@ export class PresetsModalController {
 					innerW,
 				),
 			);
-			rows.push(
-				padRight(
-					` ${paint("MCP:", PALETTE.inkMuted)} ${paint(summarizeList(selected.mcpServers, "none", 4), PALETTE.ink)}`,
-					innerW,
-				),
-			);
+			const promptPreview = selected.systemPrompt?.trim()
+				? selected.systemPrompt.trim().replace(/\s+/g, " ")
+				: "";
+			const mcpPart = ` ${paint("MCP:", PALETTE.inkMuted)} ${paint(summarizeList(selected.mcpServers, "none", 3), PALETTE.ink)}`;
+			const promptPart = promptPreview
+				? `   ${paint("Prompt:", PALETTE.inkMuted)} ${paint(truncateToWidth(promptPreview, Math.max(10, innerW - visibleWidth(mcpPart) - 12), "…"), PALETTE.ink)}`
+				: "";
+			rows.push(padRight(`${mcpPart}${promptPart}`, innerW));
 		} else {
 			rows.push(
 				padRight(
@@ -1402,7 +1492,50 @@ export class PresetsModalController {
 			this.openPicker("mcp");
 		});
 
-		rows.push("");
+		// 8. System Prompt bordered multiline input box
+		const isPromptFocused = this.formField === "systemPrompt";
+		const reservedBottom = 4; // spacer/banner + divider + actions
+		const availForBox = Math.max(3, bodyH - rows.length - reservedBottom);
+		const promptBoxH = Math.max(3, Math.min(8, availForBox));
+		const promptBoxW = Math.max(20, innerW - 4);
+		const promptInnerW = Math.max(8, promptBoxW - 2);
+		const promptInnerH = Math.max(1, promptBoxH - 2);
+		const rawPrompt = this.draft.systemPrompt ?? "";
+		const promptCursor = isPromptFocused ? paint("▏", PALETTE.accent, PALETTE.bold) : "";
+		let boxContentLines: string[];
+		if (!rawPrompt) {
+			boxContentLines = [
+				` ${promptCursor}${paint("Optional system prompt for this subagent…", PALETTE.inkMuted)}`,
+			];
+		} else {
+			const wrapped = wrapSystemPromptLines(rawPrompt, Math.max(8, promptInnerW - 3));
+			const visibleSlice = wrapped.slice(Math.max(0, wrapped.length - promptInnerH));
+			boxContentLines = visibleSlice.map((ln, idx) => {
+				const isLast = idx === visibleSlice.length - 1;
+				return ` ${paint(ln, PALETTE.ink)}${isLast ? promptCursor : ""}`;
+			});
+		}
+		const promptBox = renderBoxPane({
+			title: isPromptFocused ? `${g.play} System Prompt` : "System Prompt",
+			rightLabel: isPromptFocused ? "Enter newline · Tab next · Ctrl+U clear" : undefined,
+			width: promptBoxW,
+			height: promptBoxH,
+			focused: isPromptFocused,
+			lines: boxContentLines,
+		});
+		const promptBoxStartY = originY + rows.length;
+		for (const boxLine of promptBox) {
+			rows.push(padRight(`  ${boxLine}`, innerW));
+		}
+		this.hitRegions.push({
+			x: originX + 2,
+			y: promptBoxStartY,
+			width: promptBoxW,
+			height: promptBoxH,
+			onClick: () => {
+				this.formField = "systemPrompt";
+			},
+		});
 
 		// Validation error or note banner
 		if (this.formError) {
@@ -1755,6 +1888,7 @@ export class PresetsModalController {
 						if (this.pickerKind === "model") {
 							this.applyModelToDraft(item.id);
 							this.view = "form";
+							this.formField = "thinking";
 						} else {
 							if (this.pickerSelected.has(item.id)) this.pickerSelected.delete(item.id);
 							else this.pickerSelected.add(item.id);

@@ -259,6 +259,8 @@ export interface SubagentPreset {
 	tools: string[];
 	/** Enabled MCP server names */
 	mcpServers: string[];
+	/** Optional custom system prompt for this subagent preset */
+	systemPrompt?: string;
 	/** Persistence scope where this preset lives */
 	scope?: PresetConfigScope;
 	/** Last updated epoch ms */
