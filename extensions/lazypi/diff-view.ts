@@ -189,12 +189,10 @@ export function renderDiffViewport(options: {
 	const scopeLeft = ckptRaw
 		? ` ${ckptStyled}${paint(sepRaw, PALETTE.border)}${allStyled}`
 		: ` ${allStyled}`;
-	const hintText =
-		state.diffSubFocus === "diff" ? "Esc files · s scope" : "Enter diff · s scope";
 	const scopeRight =
 		files.length > 0
-			? `${paint(`+${totalAdd}`, PALETTE.success)} ${paint(`-${totalDel}`, PALETTE.danger)}  ${paint(hintText, PALETTE.inkMuted)} `
-			: `${paint("s scope", PALETTE.inkMuted)} `;
+			? `${paint(`+${totalAdd}`, PALETTE.success)} ${paint(`-${totalDel}`, PALETTE.danger)} `
+			: "";
 
 	out.push(fillRow(scopeLeft, scopeRight, width));
 	if (ckptRaw) {
@@ -372,7 +370,7 @@ export function renderDiffViewport(options: {
 			title: "Files",
 			titleRich: paint("Files", filesFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold),
 			bottomRight: paint(
-				`${diffFileIdx + 1} of ${files.length}`,
+				`${diffFileIdx + 1}/${files.length}`,
 				filesFocused ? PALETTE.accent : PALETTE.inkMuted,
 			),
 			width: filesW,
@@ -397,19 +395,14 @@ export function renderDiffViewport(options: {
 
 		const scrollLabel =
 			maxScroll > 0 ? `${Math.round((outputScroll / maxScroll) * 100)}%` : undefined;
-		const rightBottom = diffFocused
-			? scrollLabel
-				? `Esc files · ${scrollLabel}`
-				: "Esc files"
-			: scrollLabel
-				? `Enter diff · ${scrollLabel}`
-				: "Enter diff";
 
 		const rightBox = renderBoxPane({
 			title: selectedFile.path,
 			titleRich: `${paintDiffStatus(selSt)} ${paint(selectedFile.path, diffFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)}`,
 			rightRich: `${paint(`+${selectedFile.added}`, PALETTE.success)} ${paint(`-${selectedFile.removed}`, PALETTE.danger)}`,
-			bottomRight: paint(rightBottom, diffFocused ? PALETTE.accent : PALETTE.inkMuted),
+			bottomRight: scrollLabel
+				? paint(scrollLabel, diffFocused ? PALETTE.accent : PALETTE.inkMuted)
+				: undefined,
 			width: diffW,
 			height: splitHeight,
 			focused: diffFocused,
@@ -448,14 +441,21 @@ export function renderDiffViewport(options: {
 		const f = files[fileIdx]!;
 		const isSel = fileIdx === diffFileIdx;
 		const st = f.status ?? "M";
-		const g = getGlyphs();
 		if (isSel && filesFocused) {
-			const raw = fillRow(` ${g.caretRight} ${st} ${f.path}`, `+${f.added} -${f.removed} `, width);
+			const raw = fillRow(` ${st} ${f.path}`, `+${f.added} -${f.removed} `, width);
 			out.push(`${PALETTE.inverse}${PALETTE.bold}${raw}${PALETTE.reset}`);
+		} else if (isSel) {
+			out.push(
+				fillRow(
+					`${paint("▌", PALETTE.accent)}${paintDiffStatus(st)} ${paint(f.path, PALETTE.accent, PALETTE.bold)}`,
+					`${paint(`+${f.added}`, PALETTE.success)} ${paint(`-${f.removed}`, PALETTE.danger)} `,
+					width,
+				),
+			);
 		} else {
 			out.push(
 				fillRow(
-					` ${isSel ? paint(g.caretRight, PALETTE.accent) : " "} ${paintDiffStatus(st)} ${paint(f.path, isSel ? PALETTE.accent : PALETTE.ink)}`,
+					` ${paintDiffStatus(st)} ${paint(f.path, PALETTE.ink)}`,
 					`${paint(`+${f.added}`, PALETTE.success)} ${paint(`-${f.removed}`, PALETTE.danger)} `,
 					width,
 				),

@@ -189,7 +189,7 @@ export function buildContextTreemapSnapshot(
 			color: "\x1b[36m",
 			detail:
 				input.contextFiles && input.contextFiles.length > 0
-					? `Base + ${input.contextFiles.length} context file(s)`
+					? `Base + ${input.contextFiles.length} context file${input.contextFiles.length === 1 ? "" : "s"}`
 					: "Base system instructions",
 			children: sortDescByTokens(sysChildren),
 		});
@@ -359,7 +359,7 @@ export function buildContextTreemapSnapshot(
 			shortLabel: "Schemas",
 			tokens: toolSchemasTotal,
 			color: "\x1b[35m",
-			detail: `${activeToolCount} active tool${activeToolCount === 1 ? "" : "s"} in ${schemaGroupItems.length} group(s)`,
+			detail: `${activeToolCount} active tool${activeToolCount === 1 ? "" : "s"} in ${schemaGroupItems.length} group${schemaGroupItems.length === 1 ? "" : "s"}`,
 			children: sortDescByTokens(schemaGroupItems),
 		});
 	}
@@ -805,6 +805,7 @@ export interface ContextTreemapRenderOptions {
 	drillPath: readonly string[];
 	selectedIndex: number;
 	showWindowFree: boolean;
+	isFocused?: boolean;
 	startX: number;
 	startY: number;
 	width: number;
@@ -844,7 +845,7 @@ export function resolveDrilledItems(
 function formatFixedPercent(part: number, total: number): string {
 	if (total <= 0 || part <= 0) return " 0.0%";
 	const pct = (part / total) * 100;
-	if (pct >= 99.95) return "100.%";
+	if (pct >= 99.95) return " 100%";
 	return `${pct.toFixed(1).padStart(4)}%`;
 }
 
@@ -870,6 +871,7 @@ function renderNcduRow(options: {
 	detail?: string;
 	color: string;
 	selected: boolean;
+	focused?: boolean;
 	isFree?: boolean;
 }): string {
 	const {
@@ -882,6 +884,7 @@ function renderNcduRow(options: {
 		detail,
 		color,
 		selected,
+		focused = true,
 		isFree = false,
 	} = options;
 
@@ -891,7 +894,7 @@ function renderNcduRow(options: {
 	const barRaw = renderNcduBar(share, barWidth, tokens > 0);
 	const displayLabel = isDir ? `${label}/` : label;
 
-	const leftPlain = ` ${getGlyphs().play} ${tokStr} ${pctStr} [${barRaw}]  ${displayLabel}`;
+	const leftPlain = `  ${tokStr} ${pctStr} [${barRaw}]  ${displayLabel}`;
 	const availDetailW = width - visibleWidth(leftPlain) - 5;
 	const fittedDetail =
 		detail && width >= 68 && availDetailW >= 8
@@ -899,7 +902,7 @@ function renderNcduRow(options: {
 			: "";
 	const rightRaw = fittedDetail ? `  ${fittedDetail} ` : " ";
 
-	if (selected) {
+	if (selected && focused) {
 		return `${PALETTE.inverse}${PALETTE.bold}${fillRow(leftPlain, rightRaw, width)}${PALETTE.reset}`;
 	}
 
@@ -910,14 +913,17 @@ function renderNcduRow(options: {
 	const bracketR = paint("]", PALETTE.border);
 	const labelPainted = isFree
 		? paint(displayLabel, PALETTE.inkMuted)
-		: isDir
-			? paint(displayLabel, color, PALETTE.bold)
-			: paint(displayLabel, PALETTE.ink);
+		: selected
+			? paint(displayLabel, PALETTE.accent, PALETTE.bold)
+			: isDir
+				? paint(displayLabel, color, PALETTE.bold)
+				: paint(displayLabel, PALETTE.ink);
 	const tokPainted = isFree
 		? paint(tokStr, PALETTE.inkMuted)
-		: paint(tokStr, PALETTE.ink, PALETTE.bold);
+		: paint(tokStr, selected ? PALETTE.accent : PALETTE.ink, PALETTE.bold);
 	const pctPainted = paint(pctStr, PALETTE.inkMuted);
-	const left = `   ${tokPainted} ${pctPainted} ${bracketL}${barPainted}${bracketR}  ${labelPainted}`;
+	const lead = selected ? `${paint("▌", PALETTE.accent)} ` : "  ";
+	const left = `${lead}${tokPainted} ${pctPainted} ${bracketL}${barPainted}${bracketR}  ${labelPainted}`;
 	const right = fittedDetail ? paint(rightRaw, PALETTE.inkMuted) : " ";
 	return fillRow(left, right, width);
 }
@@ -950,13 +956,14 @@ export function renderContextTreemapViewport(
 	const freePct = formatPercent(freeTok, windowTok);
 	const isRoot = breadcrumbs.length === 0;
 
+	const isFocused = options.isFocused ?? true;
 	const ckptTag = snapshot.checkpointId
 		? snapshot.isLatestCheckpoint === false
-			? paint(`@${snapshot.checkpointId}`, PALETTE.warn, PALETTE.bold)
+			? paint(`@${snapshot.checkpointId}`, PALETTE.accent, PALETTE.bold)
 			: paint(`@${snapshot.checkpointId}`, PALETTE.info, PALETTE.bold)
 		: "";
 
-	// Row 0: Breadcrumb header + checkpoint + Used/Free summary + Window/Used toggle pill
+	// Row 0: Breadcrumb header + checkpoint + Used/Free summary + Window/Used toggle
 	const crumbParts = [
 		breadcrumbs.length > 0
 			? paint("‹ Context", PALETTE.info, PALETTE.bold)
@@ -979,16 +986,11 @@ export function renderContextTreemapViewport(
 			? `${ckptTag ? `${ckptTag}  ` : ""}${paint(usageCore, PALETTE.ink)} ${paint(`· ${freePct} free`, PALETTE.inkMuted)}`
 			: `${ckptTag ? `${ckptTag} ` : ""}${paint(usageCore, PALETTE.ink)}`;
 
-	const modePillRaw = showWindowFree ? "[f Window]" : "[f Used]";
-	const modePill = paint(modePillRaw, PALETTE.accent);
-	const hintStr =
-		breadcrumbs.length > 0
-			? paint("Esc back", PALETTE.inkMuted)
-			: paint("Enter open", PALETTE.inkMuted);
+	const modePillRaw = showWindowFree ? "Window (f)" : "Used (f)";
+	const modePill = paint(modePillRaw, PALETTE.accent, PALETTE.bold);
 
 	const headerLeft = ` ${crumbStr}  ${usageStr}`;
-	const headerRight =
-		width >= 78 ? `${hintStr}  ${modePill} ` : `${modePill} `;
+	const headerRight = `${modePill} `;
 	out.push(fillRow(headerLeft, headerRight, width));
 
 	if (breadcrumbs.length > 0) {
@@ -1104,13 +1106,20 @@ export function renderContextTreemapViewport(
 
 		if (item.id === PARENT_DIR_ITEM_ID) {
 			const padPrefix = " ".repeat(6 + 1 + 5 + 1 + barWidth + 2 + 2);
-			const row = isSel
-				? `${PALETTE.inverse}${PALETTE.bold}${fillRow(` ${getGlyphs().play} ${padPrefix}/..`, " Esc back ", width)}${PALETTE.reset}`
-				: fillRow(
-						`   ${padPrefix}${paint("/..", PALETTE.info, PALETTE.bold)}`,
-						paint(" Esc back ", PALETTE.inkMuted),
-						width,
-					);
+			const row =
+				isSel && isFocused
+					? `${PALETTE.inverse}${PALETTE.bold}${fillRow(`  ${padPrefix}/..`, " Esc back ", width)}${PALETTE.reset}`
+					: isSel
+						? fillRow(
+								`${paint("▌", PALETTE.accent)} ${padPrefix}${paint("/..", PALETTE.accent, PALETTE.bold)}`,
+								paint(" Esc back ", PALETTE.inkMuted),
+								width,
+							)
+						: fillRow(
+								`  ${padPrefix}${paint("/..", PALETTE.info, PALETTE.bold)}`,
+								paint(" Esc back ", PALETTE.inkMuted),
+								width,
+							);
 			out.push(row);
 			hitRegions.push({
 				x: startX,
@@ -1134,6 +1143,7 @@ export function renderContextTreemapViewport(
 				detail: item.detail,
 				color: item.color || PALETTE.info,
 				selected: isSel,
+				focused: isFocused,
 			}),
 		);
 		hitRegions.push({

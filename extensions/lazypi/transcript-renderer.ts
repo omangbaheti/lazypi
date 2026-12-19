@@ -462,13 +462,12 @@ export class TranscriptSectionCache {
 		const hasPrompt = displayPrompt.trim().length > 0;
 
 		if (hasPrompt) {
-			const wrappedPrompt = wrapPlain(displayPrompt, Math.max(10, width - 6));
-			const bar = paint(`  ${g.leftBarThin}`, PALETTE.accent, PALETTE.bold);
+			const wrappedPrompt = wrapPlain(displayPrompt, Math.max(10, width - 4));
 			const promptChevron = paint(`${g.promptChevron} `, PALETTE.accent, PALETTE.bold);
 			for (let i = 0; i < Math.min(6, wrappedPrompt.length); i++) {
 				const lead = i === 0 ? promptChevron : "  ";
 				lines.push({
-					line: `${bar} ${lead}${paint(wrappedPrompt[i] ?? "", PALETTE.info, PALETTE.bold)}`,
+					line: `  ${lead}${paint(wrappedPrompt[i] ?? "", PALETTE.info, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 			}
@@ -478,7 +477,7 @@ export class TranscriptSectionCache {
 		if (ckpt.summary) {
 			for (const l of wrapPlain(ckpt.summary, Math.max(10, width - 6))) {
 				lines.push({
-					line: `  ${paint(g.leftBarThin, PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
+					line: `  ${paint("│", PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
 					checkpointId: ckpt.id,
 				});
 			}
@@ -679,13 +678,12 @@ export class TranscriptSectionCache {
 		}
 
 		if (ckpt.userPrompt.trim().length > 0) {
-			const wrappedPrompt = wrapPlain(ckpt.userPrompt, innerWrapW);
-			const bar = paint(`  ${g.leftBarThin}`, PALETTE.accent, PALETTE.bold);
+			const wrappedPrompt = wrapPlain(ckpt.userPrompt, Math.max(10, width - 4));
 			const promptChevron = paint(`${g.promptChevron} `, PALETTE.accent, PALETTE.bold);
 			for (let i = 0; i < wrappedPrompt.length; i++) {
 				const lead = i === 0 ? promptChevron : "  ";
 				lines.push({
-					line: `${bar} ${lead}${paint(wrappedPrompt[i] ?? "", PALETTE.info, PALETTE.bold)}`,
+					line: `  ${lead}${paint(wrappedPrompt[i] ?? "", PALETTE.info, PALETTE.bold)}`,
 					checkpointId: ckpt.id,
 				});
 			}
@@ -695,7 +693,7 @@ export class TranscriptSectionCache {
 		if (ckpt.summary) {
 			for (const l of wrapPlain(ckpt.summary, innerWrapW)) {
 				lines.push({
-					line: `  ${paint(g.leftBarThin, PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
+					line: `  ${paint("│", PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
 					checkpointId: ckpt.id,
 				});
 			}
@@ -705,7 +703,7 @@ export class TranscriptSectionCache {
 		const pushThinkingBlock = (text: string) => {
 			if (!text) return;
 			lines.push({
-				line: `  ${paint(`${g.diamond} THINKING`, PALETTE.accent, PALETTE.bold)}`,
+				line: `  ${paint(`${g.diamond} Thinking`, PALETTE.accent, PALETTE.bold)}`,
 				checkpointId: ckpt.id,
 			});
 			for (const tl of wrapPlain(text, innerWrapW)) {
@@ -730,7 +728,8 @@ export class TranscriptSectionCache {
 						: tool.status === "running"
 							? g.diamond
 							: g.check;
-			const dur = tool.durationMs !== undefined ? ` · ${tool.durationMs}ms` : "";
+			const durCompact = formatDurationCompact(tool.durationMs);
+			const dur = durCompact ? ` · ${durCompact}` : "";
 			const railColor =
 				tool.status === "error"
 					? PALETTE.danger
@@ -785,7 +784,7 @@ export class TranscriptSectionCache {
 		const pushAssistantBlock = (text: string, isTrailing: boolean) => {
 			if (!text) return;
 			lines.push({
-				line: `  ${paint(`${g.diamond} ASSISTANT`, PALETTE.success, PALETTE.bold)}`,
+				line: `  ${paint(`${g.diamond} Assistant`, PALETTE.success, PALETTE.bold)}`,
 				checkpointId: ckpt.id,
 			});
 			const mdLines = markdown.render(text, width, 2, ckpt.streaming && isTrailing);
@@ -797,7 +796,7 @@ export class TranscriptSectionCache {
 
 		const pushErrorBlock = (text: string, aborted?: boolean) => {
 			if (!text) return;
-			const title = aborted ? `${g.diamond} ABORTED` : `${g.diamond} ERROR`;
+			const title = aborted ? `${g.diamond} Aborted` : `${g.diamond} Error`;
 			const color = aborted ? PALETTE.inkMuted : PALETTE.danger;
 			lines.push({
 				line: `  ${paint(title, color, PALETTE.bold)}`,
@@ -975,14 +974,22 @@ export function buildToolsLines(
 		const maxLines = tool.expanded ? 40 : 4;
 		if (tool.output) {
 			const highlighted = highlightRawToolOutput(tool, tool.output);
-			let emitted = 0;
+			const wrappedAll: string[] = [];
 			for (const hl of highlighted) {
-				if (emitted >= maxLines) break;
 				for (const l of wrapPlain(hl, Math.max(10, width - 6))) {
-					if (emitted >= maxLines) break;
-					out.push({ line: `    ${l}` });
-					emitted++;
+					wrappedAll.push(l);
 				}
+			}
+			const shown = Math.min(maxLines, wrappedAll.length);
+			for (let j = 0; j < shown; j++) {
+				out.push({ line: `    ${wrappedAll[j]!}` });
+			}
+			if (wrappedAll.length > maxLines) {
+				const rem = wrappedAll.length - maxLines;
+				const cue = tool.expanded
+					? `… +${rem} more ${rem === 1 ? "line" : "lines"}`
+					: `… +${rem} more ${rem === 1 ? "line" : "lines"} (Space expand)`;
+				out.push({ line: `    ${paint(cue, PALETTE.inkMuted, PALETTE.italic)}` });
 			}
 		} else {
 			out.push({ line: `    ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}` });

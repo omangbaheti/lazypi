@@ -4,8 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { renderBoxPane } from "../extensions/lazypi/ansi.ts";
 import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
+import { renderContextTreemapViewport } from "../extensions/lazypi/context-treemap.ts";
 import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
+import { PromptInput } from "../extensions/lazypi/prompt-input.ts";
 import { LazyPiWorkspaceView } from "../extensions/lazypi/workspace-view.ts";
 import type { ManagedPlugin, ManagedSkill } from "../extensions/lazypi/types.ts";
 
@@ -280,10 +283,10 @@ test("mouse clicks toggle Zen, collapse [3], toggle skills, and scroll wheel scr
 	});
 	assert.equal(skills[0]!.enabled, false);
 
-	// Click [z Zen] button in status strip
-	const zenRowY = lines.findIndex((l) => stripAnsi(l).includes("[z Zen]"));
-	assert.ok(zenRowY >= 0, "should show clickable [z Zen] button");
-	const zenX = stripAnsi(lines[zenRowY]!).indexOf("[z Zen]");
+	// Click z Zen button in status strip
+	const zenRowY = lines.findIndex((l) => stripAnsi(l).includes("z Zen"));
+	assert.ok(zenRowY >= 0, "should show clickable z Zen button");
+	const zenX = stripAnsi(lines[zenRowY]!).indexOf("z Zen");
 	view.handleMouse({
 		type: "click",
 		button: "left",
@@ -353,10 +356,10 @@ test("Zen mode collapses sidebar panels 1, 2, 3 into full-width open-tui layout 
 	// Sidebar panels [1], [2], [3] are completely collapsed
 	assert.equal(plain.includes("[1] Status"), false);
 	assert.equal(plain.includes("[2] Checkpoints"), false);
-	assert.equal(plain.includes("[3] Skills - Plugins"), false);
-	// open-tui-style header, full-width transcript, prompt box, and [z Sidebar] are active
-	assert.ok(plain.includes("π pi"));
-	assert.ok(plain.includes("[z Sidebar]"));
+	assert.equal(plain.includes("[3] Skills · Plugins"), false);
+	// Slim Zen header, full-width transcript, prompt box, and z Sidebar are active
+	assert.ok(plain.includes("π  Transcript"));
+	assert.ok(plain.includes("z Sidebar"));
 	assert.ok(plain.includes("❯"));
 	assert.ok(plain.includes("Add fuzzy /model matcher"));
 });
@@ -1202,10 +1205,10 @@ test("Skill inspector displays color-coded SKILL.md content below controls and s
 		const initialRaw = view.render(132).join("\n");
 		const initialPlain = stripAnsi(initialRaw);
 
-		// Appears under the action hints, strips frontmatter, and color-codes SKILL.md markdown
-		const hintPos = initialPlain.indexOf("unset");
+		// Appears under metadata, strips frontmatter, and color-codes SKILL.md markdown
+		const metaPos = initialPlain.indexOf("Path");
 		const mdPos = initialPlain.lastIndexOf("SKILL.md");
-		assert.ok(hintPos > 0 && mdPos > hintPos, "SKILL.md content must appear below action hints");
+		assert.ok(metaPos > 0 && mdPos > metaPos, "SKILL.md content must appear below skill metadata");
 		assert.ok(initialPlain.includes("Demo Heading"));
 		assert.ok(initialPlain.includes("demoCmd"));
 		assert.equal(initialPlain.includes("name: demo-skill"), false, "YAML frontmatter should be stripped");
@@ -1324,7 +1327,7 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 		const rawTop = stripAnsi(view.render(130).join("\n"));
 		assert.ok(rawTop.includes("▸"), "Raw view should also render a visible line cursor");
 		assert.ok(rawTop.includes("Prompt line 10"), "Raw view must show full untruncated user prompt");
-		assert.ok(rawTop.includes("◆ THINKING") && rawTop.includes("Deep reasoning step B"));
+		assert.ok(rawTop.includes("◆ Thinking") && rawTop.includes("Deep reasoning step B"));
 		assert.ok(rawTop.includes("echo raw-arg-check"), "Raw view must show tool arguments");
 
 		view.handleInput("J");
@@ -1500,7 +1503,7 @@ test("Forks sub-tab in [2] renders fork tree, previews highlighted fork in [4], 
 		view.handleInput("j");
 		const previewPlain = stripAnsi(view.render(130).join("\n"));
 		assert.equal(view.getForkCursor(), 1);
-		assert.ok(previewPlain.includes("⑂ FORK PREVIEW"));
+		assert.ok(previewPlain.includes("⑂ Fork Preview"));
 		assert.ok(previewPlain.includes("Alt fork detailed reply"));
 
 		view.handleInput("r");
@@ -1663,7 +1666,7 @@ test("Context treemap tab sits between Thinking and Raw in [4] and Zen, supports
 		// Verify tab placement directly between Thinking and Raw in [4]
 		const normalPlain = stripAnsi(view.render(130).join("\n"));
 		assert.ok(
-			normalPlain.includes("Thinking - Context - Raw"),
+			normalPlain.includes("Thinking · Context · Raw"),
 			"Panel [4] must place Context directly between Thinking and Raw",
 		);
 
@@ -1689,7 +1692,7 @@ test("Context treemap tab sits between Thinking and Raw in [4] and Zen, supports
 		assert.ok(ctxPlain.includes("@c02"));
 		assert.ok(ctxPlain.includes("Tool Calls"));
 		assert.ok(ctxPlain.includes("Free Context"));
-		assert.ok(ctxPlain.includes("[f Window]"));
+		assert.ok(ctxPlain.includes("Window (f)"));
 		assert.equal(
 			ctxScreen.some((l) => /\x1b\[48;(2|5);/.test(l)),
 			false,
@@ -1727,7 +1730,7 @@ test("Context treemap tab sits between Thinking and Raw in [4] and Zen, supports
 		view.handleInput("f");
 		assert.equal(view.isContextWindowMode(), false);
 		const usedPlain = stripAnsi(view.render(130).join("\n"));
-		assert.ok(usedPlain.includes("[f Used]"));
+		assert.ok(usedPlain.includes("Used (f)"));
 		assert.ok(!usedPlain.includes("Free Context"));
 
 		// Verify Zen mode header also places Context between Thinking and Raw
@@ -1749,9 +1752,9 @@ test("[3] Skills pane provides clickable All skills toggle row and Shift+A short
 		const initialLines = view.render(140);
 		const toggleRowY = initialLines.findIndex((l) => {
 			const leftCol = stripAnsi(l).slice(0, 48);
-			return leftCol.includes("All skills") && leftCol.includes("[Off]");
+			return leftCol.includes("All skills") && leftCol.includes("Off (A)");
 		});
-		assert.ok(toggleRowY > 0, "should render clickable All skills [Off] (A) toggle row");
+		assert.ok(toggleRowY > 0, "should render clickable All skills Off (A) toggle row");
 		assert.equal(skills.some((s) => s.enabled), true);
 
 		// Clicking the toggle row disables all skills at once
@@ -1773,8 +1776,8 @@ test("[3] Skills pane provides clickable All skills toggle row and Shift+A short
 		const offLines = view.render(140);
 		const offRowPlain = stripAnsi(offLines[toggleRowY]!).slice(0, 48);
 		assert.ok(
-			offRowPlain.includes("0/2") && offRowPlain.includes("[On]"),
-			`expected All skills (0/2) [On] row after disabling all, got: ${offRowPlain}`,
+			offRowPlain.includes("0/2") && offRowPlain.includes("On (A)"),
+			`expected All skills (0/2) On (A) row after disabling all, got: ${offRowPlain}`,
 		);
 
 		// Clicking again re-enables all skills
@@ -1803,6 +1806,157 @@ test("[3] Skills pane provides clickable All skills toggle row and Shift+A short
 		view.handleInput("\r");
 		view.handleInput("A");
 		assert.equal(skills.every((s) => !s.enabled), true);
+	} finally {
+		view.dispose();
+	}
+});
+
+test("UI audit regressions: arrowRight badge, border clipping, Context focus/100%/warn, Skills column stability, Help spacing, Fork modal click, and Extensions 'a' key", () => {
+	// 1. Prompt targetThreadLabel renders crisp arrowRight (never "undefined") and keeps streaming wave on right
+	const fuzzy = new FuzzyCommandEngine({
+		getCommands: () => [],
+		getModels: () => [],
+		getCheckpoints: () => [],
+	});
+	const prompt = new PromptInput(fuzzy);
+	const promptBox = prompt.renderPromptBox({
+		width: 80,
+		focused: true,
+		streaming: true,
+		streamingPhase: "thinking",
+		spinnerFrame: 1,
+		targetThreadLabel: "auth-worker",
+	});
+	const promptTop = stripAnsi(promptBox[0]!);
+	assert.equal(promptTop.includes("undefined"), false, "prompt border must never render undefined glyph");
+	assert.ok(promptTop.includes("→ auth-worker"), `expected → auth-worker, got: ${promptTop}`);
+	assert.ok(promptTop.includes("thinking"), "streaming badge should stay visible on right when targeting thread");
+
+	// 2. renderBoxPane never clips ╮ or ╯ or erases title when rightLabel / bottomRight are long
+	const narrowBox = renderBoxPane({
+		title: "Preset · MCP Servers",
+		rightLabel: "Space toggle · Ctrl+A all · Enter apply · Esc back",
+		bottomLeft: "Info",
+		bottomRight: "Very long bottom right metadata string here",
+		width: 44,
+		height: 4,
+		focused: true,
+		lines: ["body"],
+	});
+	assert.equal(visibleWidth(narrowBox[0]!), 44);
+	assert.equal(visibleWidth(narrowBox[3]!), 44);
+	assert.ok(stripAnsi(narrowBox[0]!).endsWith("╮"), "top right corner ╮ must remain intact");
+	assert.ok(stripAnsi(narrowBox[0]!).includes("Preset"), "title must survive long rightLabel");
+	assert.ok(stripAnsi(narrowBox[3]!).endsWith("╯"), "bottom right corner ╯ must remain intact");
+
+	// 3. Context treemap: historical checkpoint gets accent ANSI (\x1b[33m), 100% renders " 100%" (no "100.%"), and unfocused omits inverse highlight
+	const ctxSnap = {
+		reportedTokens: 1000,
+		contextWindow: 1000,
+		estimatedUsedTokens: 1000,
+		usedTokens: 1000,
+		freeTokens: 0,
+		checkpointId: "c01",
+		checkpointIndex: 1,
+		totalCheckpoints: 3,
+		isLatestCheckpoint: false,
+		categories: [
+			{
+				id: "system",
+				label: "System Prompt",
+				tokens: 1000,
+				color: "\x1b[36m",
+			},
+		],
+	};
+	const unfocusedCtx = renderContextTreemapViewport({
+		snapshot: ctxSnap,
+		drillPath: [],
+		selectedIndex: 0,
+		showWindowFree: true,
+		isFocused: false,
+		startX: 0,
+		startY: 0,
+		width: 80,
+		height: 12,
+		hitRegions: [],
+	});
+	const unfocusedRaw = unfocusedCtx.lines.join("\n");
+	const unfocusedPlain = stripAnsi(unfocusedRaw);
+	assert.ok(unfocusedRaw.includes("\x1b[33m\x1b[1m@c01"), "historical checkpoint must render in amber accent");
+	assert.equal(unfocusedPlain.includes("100.%"), false, "100% must not render with stray decimal point");
+	assert.ok(unfocusedPlain.includes(" 100%"), `expected ' 100%', got:\n${unfocusedPlain}`);
+	assert.equal(unfocusedRaw.includes("\x1b[7m"), false, "unfocused Context viewport must not emit inverse highlight");
+	assert.ok(unfocusedPlain.includes("▌"), "unfocused Context selected row should show ▌ marker");
+
+	// 4. Skills column stability (zero horizontal jump between focused & unfocused), Help modal key spacing, Fork modal click-inside, and 'a' enable-all in [3]
+	const { view, skills } = makeHarness(140, 36);
+	try {
+		view.focusPane("checkpoints");
+		const unfocusedLines = view.render(140).map(stripAnsi);
+		const skillName = skills[0]!.name;
+		const unfocusedRow = unfocusedLines.find((l) => l.slice(0, 44).includes(skillName))!;
+		const unfocusedCol = unfocusedRow.indexOf(skillName);
+
+		view.focusPane("extensions");
+		const focusedLines = view.render(140).map(stripAnsi);
+		const focusedRow = focusedLines.find((l) => l.slice(0, 44).includes(skillName))!;
+		const focusedCol = focusedRow.indexOf(skillName);
+		assert.equal(focusedCol, unfocusedCol, "skill name column must not shift horizontally on focus change");
+
+		// Pressing 'n' disables all skills, then 'a' enables all skills without stealing focus to prompt
+		view.handleInput("n");
+		assert.equal(skills.every((s) => !s.enabled), true);
+		view.handleInput("a");
+		assert.equal(skills.every((s) => s.enabled), true, "'a' in [3] Extensions should enable all skills");
+
+		// Help modal has clean gap between Shift+⏎ · Alt+Enter and Insert newline
+		view.handleInput("?");
+		const helpPlain = stripAnsi(view.render(140).join("\n"));
+		assert.equal(helpPlain.includes("Alt+EnterInsert"), false, "Help key column must not collide into description");
+		assert.equal(helpPlain.includes("Ctrl+EnterInsert"), false, "WT Help key column must not collide into description");
+		view.handleInput("\x1b"); // close Help
+
+		// Fork modal: clicking Worktree pill toggles mode without closing modal; clicking outside closes it
+		view.focusPane("checkpoints");
+		view.handleInput("f");
+		assert.equal(view.isForkModalOpen(), true);
+		assert.equal(view.isForkModalWorktree(), false);
+		const forkLines = view.render(140).map(stripAnsi);
+		const modeRowY = forkLines.findIndex((l) => l.includes("Same dir") && l.includes("Worktree"));
+		assert.ok(modeRowY > 0, "Fork modal should render Same dir and Worktree pills");
+		const wtX = forkLines[modeRowY]!.indexOf("Worktree") + 2;
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: wtX,
+			y: modeRowY,
+			screenX: wtX,
+			screenY: modeRowY,
+			width: 140,
+			height: 36,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(view.isForkModalOpen(), true, "clicking Worktree pill inside Fork modal must not close it");
+		assert.equal(view.isForkModalWorktree(), true, "clicking Worktree pill should enable worktree mode");
+
+		// Clicking outside the modal closes it cleanly
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: 1,
+			y: 1,
+			screenX: 1,
+			screenY: 1,
+			width: 140,
+			height: 36,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(view.isForkModalOpen(), false, "clicking outside Fork modal should close it");
 	} finally {
 		view.dispose();
 	}

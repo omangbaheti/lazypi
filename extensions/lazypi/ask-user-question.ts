@@ -272,7 +272,7 @@ export function formatAskUserResult(
 			answeredCount++;
 			compactPairs.push(`${header}: ${ansText}`);
 		}
-		lines.push(`${header}: ${ans ? `${g.check} ${ansText}` : "○ not answered"}`);
+		lines.push(`${header}: ${ans ? `${g.check} ${ansText}` : `${g.cross} not answered`}`);
 		const qText = q?.question || ans?.question;
 		if (qText) lines.push(`  ${qText}`);
 		if (ans?.preview?.trim()) {

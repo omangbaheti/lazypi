@@ -201,7 +201,7 @@ export function renderExtensionsPane(options: {
 		});
 		return {
 			lines: renderBoxPane({
-				title: `${getGlyphs().caretRight} [3] Skills - Plugins - MCP`,
+				title: `${getGlyphs().caretRight} [3] Skills · Plugins · MCP`,
 				rightLabel: `${counts.enabledSkills}/${counts.totalSkills} · b`,
 				width,
 				height: 1,
@@ -227,7 +227,7 @@ export function renderExtensionsPane(options: {
 			? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
 			: paint(label, PALETTE.inkMuted);
 	const prefix = "[3]";
-	const sepRaw = compactTabs ? "-" : " - ";
+	const sepRaw = compactTabs ? "·" : " · ";
 	const sep = paint(sepRaw, PALETTE.border);
 	const titleRich =
 		`${paint(prefix, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ` +
@@ -276,54 +276,76 @@ export function renderExtensionsPane(options: {
 
 	let rowOffsetY = 1;
 
-	// Skills scope (Project/Global) + sort (Group/A-Z) compact clickable toolbar
+	// Skills scope (Project/Global) + sort (Group/A-Z) + master All toggle
 	if (extensionsTab === "skills" && height >= 5) {
 		const scopeRaw = scopeMode === "project" ? "Project" : "Global";
 		const sortRaw = sortMode === "group" ? "Group" : "A-Z";
-		const leftBar = ` ${paint(scopeRaw, PALETTE.accent, PALETTE.bold)}${paint(" (t)", PALETTE.inkMuted)}`;
-		const rightBar = `${paint(sortRaw, PALETTE.info, PALETTE.bold)}${paint(" (s) ", PALETTE.inkMuted)}`;
-		extBody.push(fillRow(leftBar, rightBar, extInnerW));
-		const barY = startY + rowOffsetY;
-		hitRegions.push({
-			x: 1,
-			y: barY,
-			width: Math.max(10, Math.floor(extInnerW / 2)),
-			height: 1,
-			action: { type: "toggle_skill_scope" },
-		});
-		hitRegions.push({
-			x: 1 + Math.max(10, Math.floor(extInnerW / 2)),
-			y: barY,
-			width: Math.max(8, extInnerW - Math.max(10, Math.floor(extInnerW / 2))),
-			height: 1,
-			action: { type: "toggle_skill_sort" },
-		});
-		rowOffsetY++;
+		const activeSkills = counts.enabledSkills + (counts.modelDisabledSkills ?? 0);
+		const anyActive = activeSkills > 0;
+		const statusGlyph = !anyActive
+			? paint("○", PALETTE.danger)
+			: counts.enabledSkills > 0
+				? paint("●", PALETTE.success, PALETTE.bold)
+				: paint(getGlyphs().modelOff, PALETTE.accent, PALETTE.bold);
 
-		// Clickable master toggle to disable or re-enable all skills at once
-		if (counts.totalSkills > 0 && height >= 6) {
-			const activeSkills = counts.enabledSkills + (counts.modelDisabledSkills ?? 0);
-			const anyActive = activeSkills > 0;
-			const statusGlyph = !anyActive
-				? paint("○", PALETTE.danger)
-				: counts.enabledSkills > 0
-					? paint("●", PALETTE.success, PALETTE.bold)
-					: paint(getGlyphs().modelOff, PALETTE.accent, PALETTE.bold);
-			const labelText = extInnerW < 28 ? "All" : "All skills";
-			const countText = `(${activeSkills}/${counts.totalSkills})`;
-			const leftToggle = ` ${statusGlyph} ${paint(labelText, anyActive ? PALETTE.ink : PALETTE.inkMuted, PALETTE.bold)} ${paint(countText, PALETTE.inkMuted)}`;
+		if (counts.totalSkills > 0 && height <= 6) {
+			// Compact single-row toolbar when panel height is tight
+			const compactScope = extInnerW < 30 ? (scopeMode === "project" ? "Proj" : "Glob") : scopeRaw;
+			const compactSort = extInnerW < 30 ? (sortMode === "group" ? "Grp" : "A-Z") : sortRaw;
+			const leftBar = ` ${paint(compactScope, PALETTE.accent, PALETTE.bold)}${paint("(t)", PALETTE.inkMuted)}${paint("·", PALETTE.border)}${paint(compactSort, PALETTE.info, PALETTE.bold)}${paint("(s)", PALETTE.inkMuted)}`;
 			const actionBadge = anyActive
-				? `${paint("[Off]", PALETTE.danger, PALETTE.bold)}${paint(" (A) ", PALETTE.inkMuted)}`
-				: `${paint("[On]", PALETTE.success, PALETTE.bold)}${paint(" (A) ", PALETTE.inkMuted)}`;
-			extBody.push(fillRow(leftToggle, actionBadge, extInnerW));
+				? `${paint("Off", PALETTE.danger, PALETTE.bold)}${paint("(A) ", PALETTE.inkMuted)}`
+				: `${paint("On", PALETTE.success, PALETTE.bold)}${paint("(A) ", PALETTE.inkMuted)}`;
+			extBody.push(fillRow(leftBar, actionBadge, extInnerW));
+			const barY = startY + rowOffsetY;
+			const scopeW = compactScope.length + 4;
+			const sortW = compactSort.length + 4;
+			const toggleW = Math.max(7, extInnerW - scopeW - sortW);
+			hitRegions.push(
+				{ x: 1, y: barY, width: scopeW, height: 1, action: { type: "toggle_skill_scope" } },
+				{ x: 1 + scopeW, y: barY, width: sortW, height: 1, action: { type: "toggle_skill_sort" } },
+				{ x: 1 + scopeW + sortW, y: barY, width: toggleW, height: 1, action: { type: "toggle_all_skills" } },
+			);
+			rowOffsetY++;
+		} else {
+			const leftBar = ` ${paint(scopeRaw, PALETTE.accent, PALETTE.bold)}${paint(" (t)", PALETTE.inkMuted)}`;
+			const rightBar = `${paint(sortRaw, PALETTE.info, PALETTE.bold)}${paint(" (s) ", PALETTE.inkMuted)}`;
+			extBody.push(fillRow(leftBar, rightBar, extInnerW));
+			const barY = startY + rowOffsetY;
 			hitRegions.push({
 				x: 1,
-				y: startY + rowOffsetY,
-				width: extInnerW,
+				y: barY,
+				width: Math.max(10, Math.floor(extInnerW / 2)),
 				height: 1,
-				action: { type: "toggle_all_skills" },
+				action: { type: "toggle_skill_scope" },
+			});
+			hitRegions.push({
+				x: 1 + Math.max(10, Math.floor(extInnerW / 2)),
+				y: barY,
+				width: Math.max(8, extInnerW - Math.max(10, Math.floor(extInnerW / 2))),
+				height: 1,
+				action: { type: "toggle_skill_sort" },
 			});
 			rowOffsetY++;
+
+			// Clickable master toggle to disable or re-enable all skills at once
+			if (counts.totalSkills > 0 && height >= 7) {
+				const labelText = extInnerW < 28 ? "All" : "All skills";
+				const countText = `(${activeSkills}/${counts.totalSkills})`;
+				const leftToggle = ` ${statusGlyph} ${paint(labelText, anyActive ? PALETTE.ink : PALETTE.inkMuted, PALETTE.bold)} ${paint(countText, PALETTE.inkMuted)}`;
+				const actionBadge = anyActive
+					? `${paint("Off", PALETTE.danger, PALETTE.bold)}${paint(" (A) ", PALETTE.inkMuted)}`
+					: `${paint("On", PALETTE.success, PALETTE.bold)}${paint(" (A) ", PALETTE.inkMuted)}`;
+				extBody.push(fillRow(leftToggle, actionBadge, extInnerW));
+				hitRegions.push({
+					x: 1,
+					y: startY + rowOffsetY,
+					width: extInnerW,
+					height: 1,
+					action: { type: "toggle_all_skills" },
+				});
+				rowOffsetY++;
+			}
 		}
 	}
 
@@ -442,7 +464,8 @@ export function renderExtensionsPane(options: {
 					: srcBadge
 						? `${srcBadge} `
 						: "";
-				const leftPlain = ` ${glyphPlain} ${item.name}`;
+				const groupDotPlain = sortMode === "alpha" ? "▪ " : "";
+				const leftPlain = ` ${glyphPlain} ${groupDotPlain}${item.name}`;
 				const fitted = rightPlain
 					? fillRow(leftPlain, rightPlain, extInnerW)
 					: padRight(truncateToWidth(leftPlain, extInnerW, "…"), extInnerW);
@@ -459,11 +482,11 @@ export function renderExtensionsPane(options: {
 						? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
 						: state === "model-disabled"
 							? paint(item.name, PALETTE.inkMuted)
-							: isSelRow && extInspectorFocused
+							: isSelRow
 								? paint(item.name, PALETTE.accent, PALETTE.bold)
 								: paint(item.name, PALETTE.ink);
-				const lead = isSelRow && extInspectorFocused ? paint("▌", PALETTE.accent) : " ";
-				const groupDot = sortMode === "alpha" ? `${paint("▪", grpColor)} ` : "  ";
+				const lead = isSelRow ? paint("▌", PALETTE.accent) : " ";
+				const groupDot = sortMode === "alpha" ? `${paint("▪", grpColor)} ` : "";
 				const leftStyled = `${lead}${glyphStyled} ${groupDot}${nameStyled}`;
 				const rightStyled = showGroupTag
 					? `${paint(grpLabel, grpColor)}${srcBadge ? paint(`·${srcBadge}`, PALETTE.inkMuted) : ""} `
@@ -530,10 +553,10 @@ export function renderExtensionsPane(options: {
 						: paint(glyphPlain, PALETTE.accent);
 				const nameStyled = !item.enabled
 					? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
-					: isSelRow && extInspectorFocused
+					: isSelRow
 						? paint(item.name, PALETTE.accent, PALETTE.bold)
 						: paint(item.name, PALETTE.ink);
-				const lead = isSelRow && extInspectorFocused ? paint("▌", PALETTE.accent) : " ";
+				const lead = isSelRow ? paint("▌", PALETTE.accent) : " ";
 				const leftStyled = `${lead}${glyphStyled} ${nameStyled}`;
 				const rightStyled =
 					extInnerW >= 22
@@ -571,21 +594,25 @@ export function renderExtensionsPane(options: {
 			const realIdx = extScroll + i;
 			const item = extItems[realIdx];
 			if (!item) break;
-			const isCur = isFocused && realIdx === extCursor;
-			const boxStr = item.enabled ? "[x]" : "[ ]";
+			const isSelRow = realIdx === extCursor;
+			const isCur = isFocused && isSelRow;
+			const glyphPlain = item.enabled ? "●" : "○";
 
 			if (isCur) {
-				const rawLine = ` ${boxStr} ${item.name}`;
+				const rawLine = ` ${glyphPlain} ${item.name}`;
 				const fitted = padRight(truncateToWidth(rawLine, extInnerW, "…"), extInnerW);
 				extBody.push(`${PALETTE.inverse}${PALETTE.bold}${fitted}${PALETTE.reset}`);
 			} else {
-				const check = item.enabled
-					? paint(boxStr, PALETTE.success)
-					: paint(boxStr, PALETTE.inkMuted);
-				const nameStyled = item.enabled
-					? paint(item.name, PALETTE.ink)
-					: paint(item.name, PALETTE.inkMuted, PALETTE.strike);
-				extBody.push(padRight(truncateToWidth(` ${check} ${nameStyled}`, extInnerW, "…"), extInnerW));
+				const glyphStyled = item.enabled
+					? paint(glyphPlain, PALETTE.success, PALETTE.bold)
+					: paint(glyphPlain, PALETTE.danger);
+				const nameStyled = !item.enabled
+					? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
+					: isSelRow
+						? paint(item.name, PALETTE.accent, PALETTE.bold)
+						: paint(item.name, PALETTE.ink);
+				const lead = isSelRow ? paint("▌", PALETTE.accent) : " ";
+				extBody.push(padRight(truncateToWidth(`${lead}${glyphStyled} ${nameStyled}`, extInnerW, "…"), extInnerW));
 			}
 
 			const rowY = startY + rowOffsetY + i;
@@ -599,17 +626,17 @@ export function renderExtensionsPane(options: {
 			hitRegions.push({
 				x: 1,
 				y: rowY,
-				width: 5,
+				width: 4,
 				height: 1,
 				action: { type: "select_ext_row", index: realIdx, toggle: true },
 			});
 		}
 	}
 
-	const counter = extItems.length > 0 ? `${extCursor + 1} of ${extItems.length}` : undefined;
+	const counter = extItems.length > 0 ? `${extCursor + 1}/${extItems.length}` : undefined;
 	return {
 		lines: renderBoxPane({
-			title: "[3] Skills - Plugins - MCP",
+			title: "[3] Skills · Plugins · MCP",
 			titleRich,
 			rightLabel: collapsible ? "b" : undefined,
 			bottomRight: counter ? paint(counter, isFocused ? PALETTE.accent : PALETTE.inkMuted) : undefined,
@@ -720,15 +747,11 @@ export function renderExtensionInspector(options: {
 					);
 			lines.push(
 				"",
-				`  ${paint("group   ", PALETTE.inkMuted)}${groupTag}`,
-				`  ${paint("editing ", PALETTE.inkMuted)}${paint(activeScope === "project" ? "Project (.pi/supi/config.json)" : "Global (~/.pi/agent/supi/config.json)", PALETTE.accent, PALETTE.bold)}`,
-				`  ${paint("project ", PALETTE.inkMuted)}${projText}`,
-				`  ${paint("global  ", PALETTE.inkMuted)}${globText}`,
-				`  ${paint("sort    ", PALETTE.inkMuted)}${paint(sortMode === "group" ? "By Group" : "Alphabetical (A-Z)", PALETTE.ink)}`,
-				`  ${paint("path    ", PALETTE.inkMuted)}${paint(full.filePath || "(runtime)", PALETTE.inkMuted)}`,
-				"",
-				`  ${paint("Space", PALETTE.accent, PALETTE.bold)} ${paint(`cycle ● Visible (model catalog) → ${getGlyphs().modelOff} Model-off (/skill only) → ○ Disabled`, PALETTE.inkMuted)}`,
-				`  ${paint("Enter", PALETTE.accent, PALETTE.bold)} ${paint("read skill (j/k scroll · Esc back) · ", PALETTE.inkMuted)}${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("scope · ", PALETTE.inkMuted)}${paint("s", PALETTE.accent, PALETTE.bold)} ${paint("sort · ", PALETTE.inkMuted)}${paint("A", PALETTE.accent, PALETTE.bold)} ${paint("all off/on · ", PALETTE.inkMuted)}${paint("u", PALETTE.accent, PALETTE.bold)} ${paint("unset", PALETTE.inkMuted)}`,
+				`  ${paint("Group    ", PALETTE.inkMuted)}${groupTag}`,
+				`  ${paint("Editing  ", PALETTE.inkMuted)}${paint(activeScope === "project" ? "Project (.pi/supi/config.json)" : "Global (~/.pi/agent/supi/config.json)", PALETTE.accent, PALETTE.bold)}`,
+				`  ${paint("Project  ", PALETTE.inkMuted)}${projText}`,
+				`  ${paint("Global   ", PALETTE.inkMuted)}${globText}`,
+				`  ${paint("Path     ", PALETTE.inkMuted)}${paint(full.filePath || "(runtime)", PALETTE.inkMuted)}`,
 			);
 
 			const bodyText = readSkillMarkdownBody(full.filePath, skillContentCache);
@@ -823,15 +846,15 @@ export function renderExtensionInspector(options: {
 		const enabledToolCount = tools.filter((t) => t.enabled).length;
 
 		const statusBadge = !full.enabled
-			? paint("○ disabled", PALETTE.danger, PALETTE.bold)
+			? paint("○ Disabled", PALETTE.danger, PALETTE.bold)
 			: full.connected
-				? paint("● connected", PALETTE.success, PALETTE.bold)
-				: paint(`${getGlyphs().modelOff} enabled (reload to connect)`, PALETTE.accent, PALETTE.bold);
-		const expBadge = paint(`[${full.exposure}]`, PALETTE.info, PALETTE.bold);
+				? paint("● Connected", PALETTE.success, PALETTE.bold)
+				: paint(`${getGlyphs().modelOff} Enabled (reload to connect)`, PALETTE.accent, PALETTE.bold);
+		const expBadge = paint(full.exposure, PALETTE.info, PALETTE.bold);
 
 		const headerLines: string[] = [
 			"",
-			`  ${paint(full.name, PALETTE.ink, PALETTE.bold)}  ${statusBadge}  ${expBadge}`,
+			`  ${paint(full.name, PALETTE.ink, PALETTE.bold)}  ${statusBadge}  ${paint("·", PALETTE.border)}  ${expBadge}`,
 			`  ${paint("─".repeat(Math.max(4, innerW - 4)), PALETTE.border)}`,
 		];
 		if (full.description) {
@@ -840,14 +863,13 @@ export function renderExtensionInspector(options: {
 			}
 		}
 		headerLines.push(
-			`  ${paint("endpoint ", PALETTE.inkMuted)}${paint(`${full.transport} · ${full.endpoint}`, PALETTE.ink)}`,
-			`  ${paint("config   ", PALETTE.inkMuted)}${paint(
+			`  ${paint("Endpoint ", PALETTE.inkMuted)}${paint(`${full.transport} · ${full.endpoint}`, PALETTE.ink)}`,
+			`  ${paint("Config   ", PALETTE.inkMuted)}${paint(
 				mcpScope === "project"
 					? `${full.scope} (editing .pi/mcp.json)`
 					: `${full.scope} (editing ~/.pi/agent/mcp.json)`,
 				PALETTE.accent,
 			)}`,
-			`  ${paint("controls ", PALETTE.inkMuted)}${paint("Space/Tab", PALETTE.accent, PALETTE.bold)} ${paint("toggle · ", PALETTE.inkMuted)}${paint("e", PALETTE.accent, PALETTE.bold)} ${paint("exposure · ", PALETTE.inkMuted)}${paint("a/n", PALETTE.accent, PALETTE.bold)} ${paint("all/none · ", PALETTE.inkMuted)}${paint("t", PALETTE.accent, PALETTE.bold)} ${paint("scope", PALETTE.inkMuted)}`,
 			"",
 			`  ${paint(`Tools (${enabledToolCount}/${tools.length})`, PALETTE.info, PALETTE.bold)}${full.estimatedTokens > 0 ? paint(` · ~${full.estimatedTokens} tokens`, PALETTE.inkMuted) : ""}`,
 			`  ${paint("─".repeat(Math.max(4, innerW - 4)), PALETTE.border)}`,
@@ -902,7 +924,7 @@ export function renderExtensionInspector(options: {
 			if (!tool) break;
 			const isCur = extInspectorFocused && idx === mcpToolCursor;
 			const effectiveOn = full.enabled && tool.enabled;
-			const boxStr = tool.enabled ? "[x]" : "[ ]";
+			const glyphPlain = tool.enabled ? "●" : "○";
 			const expShort = formatMcpExposureShort(tool.exposure);
 			const overrideMark = tool.explicitExposure ? "*" : "";
 			const tokStr = tool.estimatedTokens > 0 ? ` ~${tool.estimatedTokens}t` : "";
@@ -910,14 +932,14 @@ export function renderExtensionInspector(options: {
 			const rightPlain = `${expShort}${overrideMark}${roMark}${tokStr} `;
 
 			if (isCur) {
-				const row = fillRow(`  ${boxStr} ${tool.name}`, rightPlain, innerW);
+				const row = fillRow(`  ${glyphPlain} ${tool.name}`, rightPlain, innerW);
 				bodyLines.push(`${PALETTE.inverse}${PALETTE.bold}${row}${PALETTE.reset}`);
 			} else {
-				const check = effectiveOn
-					? paint(boxStr, PALETTE.success, PALETTE.bold)
+				const glyphStyled = effectiveOn
+					? paint(glyphPlain, PALETTE.success, PALETTE.bold)
 					: tool.enabled
-						? paint(boxStr, PALETTE.inkMuted)
-						: paint(boxStr, PALETTE.danger);
+						? paint(glyphPlain, PALETTE.inkMuted)
+						: paint(glyphPlain, PALETTE.danger);
 				const nameStyled = effectiveOn
 					? paint(tool.name, PALETTE.ink)
 					: paint(tool.name, PALETTE.inkMuted, PALETTE.strike);
@@ -930,7 +952,7 @@ export function renderExtensionInspector(options: {
 								? PALETTE.accent
 								: PALETTE.info;
 				const rightStyled = `${paint(`${expShort}${overrideMark}`, expColor)}${paint(`${roMark}${tokStr} `, PALETTE.inkMuted)}`;
-				bodyLines.push(fillRow(`  ${check} ${nameStyled}`, rightStyled, innerW));
+				bodyLines.push(fillRow(`  ${glyphStyled} ${nameStyled}`, rightStyled, innerW));
 			}
 
 			hitRegions.push({
@@ -976,41 +998,55 @@ export function renderExtensionInspector(options: {
 	const plugins = extensions.getPlugins();
 	const cur = filteredItems[extCursor];
 	const full = cur ? plugins.find((p) => p.id === cur.id) : undefined;
+	const pluginKey = full ? `plugin:${full.id}` : "plugin:";
+	let pluginScroll =
+		pluginKey !== options.lastExtInspectorSkillKey ? 0 : options.extInspectorScroll;
+
 	if (!full) {
 		lines.push("", paint("  No plugin selected.", PALETTE.inkMuted));
 	} else {
 		const status = full.enabled
-			? paint("enabled", PALETTE.success, PALETTE.bold)
-			: paint("disabled", PALETTE.danger, PALETTE.bold);
+			? paint("● Enabled", PALETTE.success, PALETTE.bold)
+			: paint("○ Disabled", PALETTE.danger, PALETTE.bold);
 		lines.push(
 			"",
-			`  ${paint(full.name, PALETTE.ink, PALETTE.bold)}  ${status}  ${paint(`${full.type} · ${full.version}`, PALETTE.info)}`,
+			`  ${paint(full.name, PALETTE.ink, PALETTE.bold)}  ${status}  ${paint("·", PALETTE.border)}  ${paint(`${full.type} · ${full.version}`, PALETTE.info)}`,
 			`  ${paint("─".repeat(Math.max(4, innerW - 4)), PALETTE.border)}`,
 			"",
 		);
 		for (const dl of wrapPlain(full.description, Math.max(12, innerW - 4))) {
 			lines.push(`  ${paint(dl, PALETTE.ink)}`);
 		}
+		const toolsText = full.tools.length > 0 ? full.tools.join(", ") : "(UI / commands only)";
+		const wrappedTools = wrapPlain(toolsText, Math.max(12, innerW - 13));
 		lines.push(
 			"",
-			`  ${paint("source    ", PALETTE.inkMuted)}${paint(full.id, PALETTE.ink)}`,
-			`  ${paint("tools     ", PALETTE.inkMuted)}${paint(full.tools.length > 0 ? full.tools.join(", ") : "(UI / commands only)", PALETTE.info)}`,
-			`  ${paint("overhead  ", PALETTE.inkMuted)}${paint(full.estimatedTokens > 0 ? `~${full.estimatedTokens} tokens` : "0 tool tokens", PALETTE.inkMuted)}`,
-			`  ${paint("reload    ", PALETTE.inkMuted)}${paint(full.tools.length > 0 ? "Tools toggle live immediately" : "Saved to lazypi.json (/reload for UI)", PALETTE.success)}`,
+			`  ${paint("Source   ", PALETTE.inkMuted)}${paint(full.id, PALETTE.ink)}`,
+			`  ${paint("Tools    ", PALETTE.inkMuted)}${paint(wrappedTools[0] ?? "", PALETTE.info)}`,
+			...wrappedTools.slice(1).map((tl) => `  ${" ".repeat(9)}${paint(tl, PALETTE.info)}`),
+			`  ${paint("Overhead ", PALETTE.inkMuted)}${paint(full.estimatedTokens > 0 ? `~${full.estimatedTokens} tokens` : "0 tool tokens", PALETTE.inkMuted)}`,
+			`  ${paint("Reload   ", PALETTE.inkMuted)}${paint(full.tools.length > 0 ? "Tools toggle live immediately" : "Saved to lazypi.json (/reload for UI)", PALETTE.success)}`,
 		);
 	}
+	const pluginMaxScroll = Math.max(0, lines.length - viewportH);
+	pluginScroll = Math.max(0, Math.min(pluginMaxScroll, pluginScroll));
+	const visiblePluginLines = lines.slice(pluginScroll, pluginScroll + viewportH);
+	const pluginPct =
+		pluginMaxScroll > 0 ? `${Math.round((pluginScroll / pluginMaxScroll) * 100)}%` : undefined;
+
 	return {
 		lines: renderBoxPane({
 			title: `[4] Plugin${full ? ` · ${full.name}` : ""}`,
+			bottomRight: pluginPct ? paint(pluginPct, PALETTE.inkMuted) : undefined,
 			width,
 			height,
 			focused: false,
-			lines,
+			lines: visiblePluginLines,
 		}),
-		extInspectorScroll: options.extInspectorScroll,
-		lastExtInspectorMaxScroll: 0,
+		extInspectorScroll: pluginScroll,
+		lastExtInspectorMaxScroll: pluginMaxScroll,
 		lastExtInspectorViewportHeight: viewportH,
-		lastExtInspectorSkillKey: options.lastExtInspectorSkillKey,
+		lastExtInspectorSkillKey: pluginKey,
 		mcpToolCursor: options.mcpToolCursor,
 	};
 }

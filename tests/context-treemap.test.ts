@@ -230,7 +230,7 @@ test("renderContextTreemapViewport renders ncdu-style bars with pinned Free Cont
 	}
 	const plain = stripAnsi(root.lines.join("\n"));
 	assert.ok(plain.includes("Free Context"), "Pinned Free Context bar should render in Window mode");
-	assert.ok(plain.includes("[f Window]"));
+	assert.ok(plain.includes("Window (f)"));
 	assert.ok(plain.includes("["), "ncdu bracketed bars should render");
 	assert.ok(plain.includes("Tool Calls/"), "Drillable categories should have ncdu trailing slash");
 	assert.ok(hits.some((h) => h.action.type === "toggle_context_window_mode"));

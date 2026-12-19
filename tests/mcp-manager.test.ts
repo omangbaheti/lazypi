@@ -213,7 +213,7 @@ test("Panel [3] MCP toggles MCP servers & individual tools via keyboard and mous
 			assert.equal(view.getExtensionsTab(), "mcp");
 
 			const mcpScreen = stripAnsi(view.render(132).join("\n"));
-			assert.ok(mcpScreen.includes("[3] Skills - Plugins - MCP"), "Panel 3 should show MCP tab");
+			assert.ok(mcpScreen.includes("[3] Skills · Plugins · MCP"), "Panel 3 should show MCP tab");
 			assert.ok(mcpScreen.includes("doop"), "MCP server list should show doop");
 			assert.ok(mcpScreen.includes("create_frame"), "MCP inspector should list doop's tools");
 			assert.ok(mcpScreen.includes("delete_frame"), "MCP inspector should list delete_frame");

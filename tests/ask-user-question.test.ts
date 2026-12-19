@@ -107,16 +107,16 @@ test("transcript never repeats auto-derived prompt in checkpoint header (short, 
 	view.setZenMode(true); // isolate transcript pane from [2] Checkpoints sidebar
 	const plain = stripAnsi(view.render(120).join("\n"));
 
-	// Each prompt appears once via ▎ ❯ and is NOT repeated on the c01/c02/c03 header line
+	// Each prompt appears once via ❯ (no vertical bar) and is NOT repeated on the c01/c02/c03 header line
 	assert.equal(plain.includes(`c01  ${shortPrompt}`), false);
-	assert.ok(plain.includes(`▎ ❯ ${shortPrompt}`));
+	assert.ok(plain.includes(`  ❯ ${shortPrompt}`));
 
 	assert.equal(plain.includes("c02  This is a much longer"), false);
-	assert.ok(plain.includes("▎ ❯ This is a much longer user prompt"));
+	assert.ok(plain.includes("  ❯ This is a much longer user prompt"));
 
 	assert.equal(plain.includes("c03  Line one"), false);
-	assert.ok(plain.includes("▎ ❯ Line one"));
-	assert.ok(plain.includes("▎   Line two"));
+	assert.ok(plain.includes("  ❯ Line one"));
+	assert.ok(plain.includes("    Line two"));
 });
 
 test("transcript shows explicit checkpoint title in header alongside user prompt", () => {
@@ -131,7 +131,7 @@ test("transcript shows explicit checkpoint title in header alongside user prompt
 	const plain = stripAnsi(view.render(120).join("\n"));
 
 	assert.ok(plain.includes("c01  Integrate rpiv-ask-user-question"));
-	assert.ok(plain.includes("▎ ❯ wire ask user question"));
+	assert.ok(plain.includes("  ❯ wire ask user question"));
 });
 
 test("AskUserQuestionTracker tracks concurrent prompts and blocked state cleanly", () => {
@@ -395,8 +395,8 @@ test("LazyPiWorkspaceView docks cleanly above bottom ask_user_question overlay a
 	const topPlain = stripAnsi(dockedLines.slice(0, 20).join("\n"));
 	const bottomPlain = stripAnsi(dockedLines.slice(20).join("\n")).trim();
 	assert.equal(bottomPlain, "", "bottom rows reserved for stacked overlay must remain clear");
-	assert.ok(topPlain.includes("? Ask User Question"), "docked status strip names ask_user_question");
-	assert.ok(topPlain.includes("(Cache)"), "docked status strip displays active question headers");
+	assert.ok(topPlain.includes("● Awaiting answer"), "docked status strip names ask_user_question");
+	assert.ok(topPlain.includes("Cache"), "docked status strip displays active question headers");
 	assert.ok(topPlain.includes("◆ Waiting for your answer…"), "transcript shows waiting_user phase");
 	assert.ok(topPlain.includes("Ask Cache"), "tool row formats ask_user_question cleanly as Ask <headers>");
 
@@ -432,8 +432,8 @@ test("LazyPiWorkspaceView docks cleanly above bottom ask_user_question overlay a
 	blocked = false;
 	const restoredPlain = stripAnsi(view.render(120).join("\n"));
 	assert.ok(restoredPlain.includes("❯"));
-	assert.ok(restoredPlain.includes("[z Zen]"));
-	assert.equal(restoredPlain.includes("? Ask User Question"), false);
+	assert.ok(restoredPlain.includes("z Zen"));
+	assert.equal(restoredPlain.includes("● Awaiting answer"), false);
 });
 
 test("lazypi extension wires rpiv:ask-user:* event bus listeners and restores focus after answer", async () => {
@@ -553,8 +553,8 @@ test("lazypi extension wires rpiv:ask-user:* event bus listeners and restores fo
 		// Focus must NOT be stolen while questionnaire is blocked & visible
 		assert.equal(focusCount, focusBeforeAsk);
 		const dockedOut = stripAnsi(mountedView.render(120).join("\n"));
-		assert.ok(dockedOut.includes("? Ask User Question"));
-		assert.ok(dockedOut.includes("(Deploy)"));
+		assert.ok(dockedOut.includes("● Awaiting answer"));
+		assert.ok(dockedOut.includes("Deploy"));
 
 		// When questionnaire closes, LazyPi re-claims focus cleanly
 		mockTui.overlayStack.pop();
