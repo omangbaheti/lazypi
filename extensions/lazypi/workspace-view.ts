@@ -94,6 +94,8 @@ import {
 	formatDisplayDir,
 	fuzzyFindDirectories,
 	getVisibleThreadNodes,
+	normalizeThreadPath,
+	type ThreadUiSyncState,
 } from "./threads.ts";
 import {
 	type TranscriptAnchor,
@@ -124,6 +126,7 @@ import type {
 
 export interface WorkspaceCallbacks {
 	onSubmitPrompt(event: PromptSubmitEvent): void;
+	onSubmitPromptToThread?(node: ThreadNode, event: PromptSubmitEvent): void;
 	onToggleZen(): void;
 	onDisableLazyPi?(): void;
 	onToggleExtCollapse(collapsed: boolean): void;
@@ -615,6 +618,54 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return this.threadFilter;
 	}
 
+	exportThreadUiSync(targetSessionPath?: string): ThreadUiSyncState {
+		const cur = this.getCurrentThreadNode();
+		return {
+			lastVisitedPath: cur?.sessionPath,
+			targetSessionPath: targetSessionPath ? normalizeThreadPath(targetSessionPath) : undefined,
+			activeFocus: this.activeFocus,
+			threadFilter: this.threadFilter,
+			collapsedPaths: Array.from(this.collapsedThreadPaths),
+			sidebarWidthRatio: this.sidebarWidthRatio,
+			zenMode: this.zenMode,
+			handedOffAt: Date.now(),
+		};
+	}
+
+	applyThreadUiSync(sync: ThreadUiSyncState, currentSessionPath?: string): boolean {
+		const curNorm = normalizeThreadPath(currentSessionPath) || this.getCurrentThreadNode()?.sessionPath;
+		if (sync.lastVisitedPath && sync.lastVisitedPath !== curNorm) {
+			this.lastVisitedThreadPath = sync.lastVisitedPath;
+		}
+		if (Array.isArray(sync.collapsedPaths)) {
+			this.collapsedThreadPaths = new Set(sync.collapsedPaths);
+		}
+		if (sync.threadFilter === "active" || sync.threadFilter === "history") {
+			this.threadFilter = sync.threadFilter;
+		}
+		if (typeof sync.sidebarWidthRatio === "number" && Number.isFinite(sync.sidebarWidthRatio)) {
+			this.sidebarWidthRatio = Math.max(0.16, Math.min(0.48, sync.sidebarWidthRatio));
+		}
+		const isTargetedHere =
+			Boolean(curNorm) &&
+			Boolean(sync.targetSessionPath) &&
+			sync.targetSessionPath === curNorm &&
+			Date.now() - sync.handedOffAt < 15_000;
+		if (isTargetedHere) {
+			if (sync.activeFocus && sync.activeFocus !== "prompt") {
+				this.activeFocus = sync.activeFocus;
+				this.lastWorkspacePane = sync.activeFocus;
+			}
+			const visible = this.getVisibleThreads();
+			const selfIdx = visible.findIndex((n) => n.sessionPath === curNorm || n.isCurrent);
+			if (selfIdx >= 0) {
+				this.threadCursor = selfIdx;
+			}
+		}
+		this.tui.requestRender();
+		return isTargetedHere;
+	}
+
 	isThreadPickerOpen(): boolean {
 		return this.threadPickerOpen;
 	}
@@ -871,15 +922,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 	}
 
+	private getFocusedPreviewThread(): ThreadNode | undefined {
+		const inThreadsContext =
+			this.activeFocus === "session" ||
+			(this.activeFocus === "prompt" && this.lastWorkspacePane === "session");
+		if (!inThreadsContext || !this.hasThreadTree()) return undefined;
+		const visible = this.getVisibleThreads();
+		if (visible.length === 0) return undefined;
+		const clamped = Math.max(0, Math.min(this.threadCursor, visible.length - 1));
+		const t = visible[clamped];
+		if (t && !t.isCurrent && !t.isSynthetic && t.sessionPath) return t;
+		return undefined;
+	}
+
 	private getActiveForkPreview():
 		| { node: ForkTreeNode; checkpoints: readonly Checkpoint[] }
 		| undefined {
-		// Preview highlighted non-current thread when browsing [1] Threads
-		if (this.activeFocus === "session" && this.hasThreadTree()) {
-			const visible = this.getVisibleThreads();
-			const clamped = Math.max(0, Math.min(this.threadCursor, Math.max(0, visible.length - 1)));
-			const t = visible[clamped];
-			if (t && !t.isCurrent && !t.isSynthetic && t.sessionPath) {
+		// Preview highlighted non-current thread when browsing [1] Threads (and while typing in prompt for it)
+		const t = this.getFocusedPreviewThread();
+		if (t) {
 				const key = `thread:${t.sessionPath}:${t.modifiedMs}`;
 				if (this.lastForkPreviewKey !== key) {
 					this.lastForkPreviewKey = key;
@@ -902,7 +963,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					isSynthetic: t.isSynthetic,
 				};
 				return { node: asFork, checkpoints };
-			}
 		}
 		if (this.ckptFilter !== "forks") return undefined;
 		const forks = this.callbacks.getForkTree?.() ?? [];
@@ -1351,10 +1411,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			if (result.action === "blur") {
 				this.activeFocus = this.lastWorkspacePane;
 			} else if (result.action === "submit") {
-				this.activeFocus = "checkpoints";
-				this.lastWorkspacePane = "checkpoints";
-				this.followLive = true;
-				this.callbacks.onSubmitPrompt(result.event);
+				const targetThread = this.getFocusedPreviewThread();
+				if (targetThread && this.callbacks.onSubmitPromptToThread) {
+					this.activeFocus = "session";
+					this.lastWorkspacePane = "session";
+					this.callbacks.onSubmitPromptToThread(targetThread, result.event);
+				} else {
+					this.activeFocus = "checkpoints";
+					this.lastWorkspacePane = "checkpoints";
+					this.followLive = true;
+					this.callbacks.onSubmitPrompt(result.event);
+				}
 			}
 			this.tui.requestRender();
 			return;
@@ -3419,6 +3486,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			workspaceLines = joinColumns(leftLines, rightLines, leftWidth, rightWidth, 1);
 		}
 
+		const promptTargetThread = this.getFocusedPreviewThread();
 		const promptStartY = mainHeight;
 		const promptLines = dockedAboveOverlay
 			? []
@@ -3430,6 +3498,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					awaitingUserAnswer: meta.awaitingUserAnswer,
 					spinnerFrame: this.streamSpinnerFrame,
 					maxInnerLines: maxPromptInnerLines,
+					targetThreadLabel: promptTargetThread?.name,
 				});
 		if (!dockedAboveOverlay) {
 			this.hitRegions.push({
@@ -3480,7 +3549,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				dockedAboveOverlay && meta.awaitingUserAnswer
 					? `${paint("? Ask User Question", PALETTE.accent, PALETTE.bold)}${askHeaders ? paint(askHeaders, PALETTE.ink) : ""}${toast}`
 					: toast
-						? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)}${liveDot}${toast}`
+						? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)}${toast}`
 						: safeWidth < 96
 							? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
 							: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
@@ -3836,7 +3905,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const all = this.getAllThreads();
 		const attn = countThreadAttention(all);
 		const visible = this.getVisibleThreads();
-		const isFocused = this.activeFocus === "session";
+		const isFocused =
+			this.activeFocus === "session" ||
+			(this.activeFocus === "prompt" && this.lastWorkspacePane === "session");
 		const innerW = Math.max(8, width - 2);
 		const bodyH = Math.max(1, height - 2);
 
@@ -3998,15 +4069,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			});
 		}
 		const ckptInnerW = width - 2;
-		const isForksTab = this.ckptFilter === "forks";
+		const threadPreview = this.getFocusedPreviewThread()
+			? this.getActiveForkPreview()
+			: undefined;
+		const isForksTab = !threadPreview && this.ckptFilter === "forks";
 		const forks = isForksTab ? (this.callbacks.getForkTree?.() ?? []) : [];
-		const filtered = isForksTab ? [] : this.checkpoints.getFiltered(this.ckptFilter);
+		const filtered = threadPreview
+			? [...threadPreview.checkpoints]
+			: isForksTab
+				? []
+				: this.checkpoints.getFiltered(this.ckptFilter);
 		if (isForksTab) {
 			this.forkCursor = Math.max(0, Math.min(this.forkCursor, Math.max(0, forks.length - 1)));
 		}
+		const effectiveSelCkpt = threadPreview ? filtered.at(-1) : selectedCkpt;
 		const activeIdx = isForksTab
 			? this.forkCursor
-			: Math.max(0, filtered.findIndex((c) => c.id === selectedCkpt?.id));
+			: Math.max(0, filtered.findIndex((c) => c.id === effectiveSelCkpt?.id));
 
 		const isFocused = this.activeFocus === "checkpoints";
 		const mkTab = (label: string, active: boolean) =>
@@ -4107,7 +4186,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			for (let i = 0; i < visibleItems; i++) {
 				const ckpt = filtered[this.ckptScroll + i];
 				if (!ckpt) break;
-				const isSel = ckpt.id === selectedCkpt?.id;
+				const isSel = ckpt.id === effectiveSelCkpt?.id;
 				const bashMark = ckpt.userBash
 					? ckpt.userBash.status === "ok"
 						? g.check
@@ -4156,9 +4235,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		const counter = listLen > 0 ? `${activeIdx + 1} of ${listLen}` : undefined;
+		const previewTag = threadPreview ? paint("preview", PALETTE.accent) : undefined;
 		return renderBoxPane({
 			title: "[2] Checkpoints",
 			titleRich,
+			rightRich: previewTag,
 			bottomRight: counter
 				? paint(counter, isFocused ? PALETTE.accent : PALETTE.inkMuted)
 				: undefined,

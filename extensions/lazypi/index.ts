@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, watch, type FSWatcher } from "node:fs";
+import { basename, dirname } from "node:path";
 import {
 	copyToClipboard,
 	CustomEditor,
@@ -69,6 +69,7 @@ import {
 	parseSkillTagMentions,
 } from "./skill-tags.ts";
 import {
+	consumePendingThreadPrompt,
 	createFreshThreadSession,
 	createParallelForkSession,
 	getBulkResolvableChildThreads,
@@ -76,9 +77,12 @@ import {
 	loadThreadStore,
 	markThreadResolved,
 	markThreadUnresolved,
+	readThreadUiSync,
 	resolveBaseDirectory,
 	resolveThreadsStorePath,
 	slugifyBranchName,
+	writePendingThreadPrompt,
+	writeThreadUiSync,
 	type PersistedThreadStore,
 } from "./threads.ts";
 import type {
@@ -257,6 +261,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let threadRefreshSeq = 0;
 	let herdrSnapshot: HerdrSnapshot | null = null;
 	let threadPollTimer: ReturnType<typeof setInterval> | undefined;
+	let threadStoreWatcher: FSWatcher | undefined;
+	let lastAppliedUiSyncAt = 0;
+	const consumedPendingPromptIds = new Set<string>();
 	let forkTree: ForkTreeNode[] = [];
 	let forkRefreshSeq = 0;
 	let gitSummary: GitSummary = emptyGitSummary();
@@ -759,6 +766,60 @@ export default function lazypi(pi: ExtensionAPI): void {
 			clearInterval(threadPollTimer);
 			threadPollTimer = undefined;
 		}
+		if (threadStoreWatcher) {
+			try {
+				threadStoreWatcher.close();
+			} catch {
+				// ignore close failure
+			}
+			threadStoreWatcher = undefined;
+		}
+	};
+
+	const persistThreadUiHandoff = (targetSessionPath?: string) => {
+		if (!view) return;
+		threadStore = loadThreadStore(threadStorePath);
+		const sync = view.exportThreadUiSync(targetSessionPath);
+		lastAppliedUiSyncAt = sync.handedOffAt;
+		writeThreadUiSync(threadStore, sync, threadStorePath);
+	};
+
+	const deliverPendingPromptIfTargeted = (ctx?: ExtensionContext) => {
+		const target = ctx ?? lastCtx;
+		const sm = target?.sessionManager as unknown as {
+			getSessionFile?: () => string | undefined;
+		} | undefined;
+		const curFile = sm?.getSessionFile?.();
+		if (!curFile) return;
+		const pending = consumePendingThreadPrompt(curFile, threadStorePath);
+		if (!pending || consumedPendingPromptIds.has(pending.id)) return;
+		consumedPendingPromptIds.add(pending.id);
+		if (consumedPendingPromptIds.size > 64) {
+			const first = consumedPendingPromptIds.values().next().value;
+			if (first) consumedPendingPromptIds.delete(first);
+		}
+		void handlePromptSubmit({ text: pending.text, mode: pending.mode });
+	};
+
+	const syncUiFromThreadStore = (ctx?: ExtensionContext, triggerRefresh = false) => {
+		const target = ctx ?? lastCtx;
+		deliverPendingPromptIfTargeted(target);
+		if (!view) return;
+		const sync = readThreadUiSync(threadStorePath);
+		if (!sync || sync.handedOffAt <= lastAppliedUiSyncAt) return;
+		lastAppliedUiSyncAt = sync.handedOffAt;
+		const sm = target?.sessionManager as unknown as {
+			getSessionFile?: () => string | undefined;
+		} | undefined;
+		const curFile = sm?.getSessionFile?.();
+		const targetedHere = view.applyThreadUiSync(sync, curFile);
+		if (targetedHere && typeof sync.zenMode === "boolean" && sync.zenMode !== zenMode) {
+			zenMode = sync.zenMode;
+			view.setZenMode(zenMode);
+		}
+		if (targetedHere && triggerRefresh) {
+			void refreshThreads(target);
+		}
 	};
 
 	const refreshThreads = async (ctx?: ExtensionContext) => {
@@ -803,20 +864,38 @@ export default function lazypi(pi: ExtensionAPI): void {
 		});
 		if (seq === threadRefreshSeq) {
 			threadTree = nextTree;
+			syncUiFromThreadStore(target, false);
 			overlayTui?.requestRender();
 		}
 	};
 
 	const startThreadPolling = () => {
-		if (threadPollTimer || !overlayMounted || !lazyPiEnabled || !herdrBridge.isAvailable()) return;
-		threadPollTimer = setInterval(() => {
-			if (!overlayMounted || !lazyPiEnabled) {
-				stopThreadPolling();
-				return;
+		if (!overlayMounted || !lazyPiEnabled || !herdrBridge.isAvailable()) return;
+		if (!threadPollTimer) {
+			threadPollTimer = setInterval(() => {
+				if (!overlayMounted || !lazyPiEnabled) {
+					stopThreadPolling();
+					return;
+				}
+				void refreshThreads();
+			}, 2500);
+			threadPollTimer.unref?.();
+		}
+		if (!threadStoreWatcher) {
+			try {
+				const storeDir = dirname(threadStorePath);
+				const storeFile = basename(threadStorePath);
+				if (existsSync(storeDir)) {
+					threadStoreWatcher = watch(storeDir, (_eventType, filename) => {
+						if (filename && String(filename) !== storeFile) return;
+						syncUiFromThreadStore(undefined, true);
+					});
+					(threadStoreWatcher as unknown as { unref?: () => void }).unref?.();
+				}
+			} catch {
+				// ignore fs.watch unsupported errors; polling handles fallback
 			}
-			void refreshThreads();
-		}, 2500);
-		threadPollTimer.unref?.();
+		}
 	};
 
 	const activateThread = async (node: ThreadNode, ctx?: ExtensionContext) => {
@@ -827,9 +906,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 		if (herdrBridge.isAvailable()) {
 			if (node.paneId) {
-				const focused =
-					(await herdrBridge.focusPane(node.paneId)) ||
-					(node.tabId ? await herdrBridge.focusTab(node.tabId) : false);
+				persistThreadUiHandoff(node.sessionPath);
+				const focused = await herdrBridge.focusThreadPane(
+					node.paneId,
+					node.workspaceId,
+					node.tabId,
+				);
 				if (!focused) {
 					view?.showToast(`Could not focus Herdr pane for "${node.name}"`);
 				}
@@ -839,9 +921,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 				view?.showToast("Subagent has no saved session file to reopen");
 				return;
 			}
+			persistThreadUiHandoff(node.sessionPath);
 			const workspaceId = herdrBridge.resolveCurrentWorkspaceId(herdrSnapshot);
 			const targetCwd = node.worktreePath || node.cwd || target?.cwd || process.cwd();
-			const spawned = await herdrBridge.spawnSessionInNewTab({
+			const spawned = await herdrBridge.spawnSessionInNewWorkspace({
 				workspaceId,
 				cwd: targetCwd,
 				label: node.name,
@@ -860,6 +943,77 @@ export default function lazypi(pi: ExtensionAPI): void {
 			view?.showToast("Subagent has no saved session file");
 			return;
 		}
+		pendingSwitchSessionPath = node.sessionPath;
+		if (capturedEditor?.onSubmit) {
+			capturedEditor.onSubmit("/lazypi switch-pending");
+			return;
+		}
+		pi.sendUserMessage("/lazypi switch-pending", { expandPromptTemplates: true });
+	};
+
+	const submitPromptToThread = async (
+		node: ThreadNode,
+		event: PromptSubmitEvent,
+		ctx?: ExtensionContext,
+	) => {
+		const target = ctx ?? lastCtx;
+		if (node.isCurrent) {
+			void handlePromptSubmit(event);
+			return;
+		}
+		if (node.isSynthetic || !node.sessionPath) {
+			view?.showToast("Subagent has no saved session file");
+			return;
+		}
+		threadStore = loadThreadStore(threadStorePath);
+		if (node.resolved) {
+			markThreadUnresolved(threadStore, node.sessionPath, threadStorePath);
+		}
+		const promptId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+		writePendingThreadPrompt(
+			threadStore,
+			{
+				id: promptId,
+				targetSessionPath: node.sessionPath,
+				text: event.text,
+				mode: event.mode,
+				createdAt: Date.now(),
+			},
+			threadStorePath,
+		);
+		persistThreadUiHandoff(node.sessionPath);
+
+		if (herdrBridge.isAvailable()) {
+			if (node.paneId) {
+				const focused = await herdrBridge.focusThreadPane(
+					node.paneId,
+					node.workspaceId,
+					node.tabId,
+				);
+				if (!focused) {
+					view?.showToast(`Could not focus "${node.name}" to deliver prompt`);
+				}
+				return;
+			}
+			const workspaceId = herdrBridge.resolveCurrentWorkspaceId(herdrSnapshot);
+			const targetCwd = node.worktreePath || node.cwd || target?.cwd || process.cwd();
+			const spawned = await herdrBridge.spawnSessionInNewWorkspace({
+				workspaceId,
+				cwd: targetCwd,
+				label: node.name,
+				sessionPath: node.sessionPath,
+				focus: true,
+			});
+			if (spawned.ok) {
+				view?.showToast(`Sending prompt to "${node.name}"…`);
+				void refreshThreads(target);
+			} else {
+				view?.showToast(`Failed to open "${node.name}": ${spawned.error ?? "unknown error"}`);
+			}
+			return;
+		}
+
+		// Standalone fallback outside Herdr: switch to target session (which will consume pendingPrompt on mount)
 		pendingSwitchSessionPath = node.sessionPath;
 		if (capturedEditor?.onSubmit) {
 			capturedEditor.onSubmit("/lazypi switch-pending");
@@ -1033,7 +1187,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			view?.showToast(`Parallel fork failed: ${created.error ?? "could not create session"}`);
 			return;
 		}
-		const spawned = await herdrBridge.spawnSessionInNewTab({
+		const spawned = await herdrBridge.spawnSessionInNewWorkspace({
 			workspaceId,
 			cwd: ctx.cwd,
 			label: created.name,
@@ -1097,6 +1251,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 					view?.showToast(`New worktree thread failed: ${created.error ?? "could not create session"}`);
 					return;
 				}
+				persistThreadUiHandoff(created.sessionPath);
 				let launched = false;
 				if (wt.paneId) {
 					launched = await herdrBridge.sendTextToPane(
@@ -1105,7 +1260,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 						true,
 					);
 				} else {
-					const spawned = await herdrBridge.spawnSessionInNewTab({
+					const spawned = await herdrBridge.spawnSessionInNewWorkspace({
 						workspaceId: wt.workspaceId ?? workspaceId,
 						cwd: wt.worktreePath,
 						label: created.name,
@@ -1135,7 +1290,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 				view?.showToast(`New thread failed: ${created.error ?? "could not create session"}`);
 				return;
 			}
-			const spawned = await herdrBridge.spawnSessionInNewTab({
+			persistThreadUiHandoff(created.sessionPath);
+			const spawned = await herdrBridge.spawnSessionInNewWorkspace({
 				workspaceId,
 				cwd: baseDir,
 				label: created.name,
@@ -1501,6 +1657,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 							onSubmitPrompt: (ev) => {
 								void handlePromptSubmit(ev);
 							},
+							onSubmitPromptToThread: (node, ev) => {
+								void submitPromptToThread(node, ev);
+							},
 							onToggleZen: () => {
 								setZenMode(!zenMode);
 							},
@@ -1717,6 +1876,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 						pendingPresetsModalArg = undefined;
 						view.openPresetsModal(arg);
 					}
+					syncUiFromThreadStore(ctx, false);
 					return view;
 				},
 				{
@@ -1867,7 +2027,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 				? "reloaded Herdr config"
 				: "restart or run `herdr server reload-config`";
 			const msg = res.changed
-				? `Configured ${res.configPath} (hidden sidebar, prefix=ctrl+space) · ${reloadNote}`
+				? `Configured ${res.configPath} (hidden sidebar & tab bar, borderless panes, prefix=ctrl+space) · ${reloadNote}`
 				: `Herdr already configured for LazyPi (${res.configPath}) · ${reloadNote}`;
 			view?.showToast(msg);
 			ctx.ui?.notify?.(msg, "info");

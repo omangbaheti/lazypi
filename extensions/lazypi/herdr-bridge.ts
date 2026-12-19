@@ -259,6 +259,29 @@ export class HerdrBridge {
 		return res.ok;
 	}
 
+	async closeWorkspace(workspaceId: string): Promise<boolean> {
+		if (!workspaceId) return false;
+		const res = await this.requestFn("workspace.close", { workspace_id: workspaceId });
+		return res.ok;
+	}
+
+	/**
+	 * Focus a live thread pane seamlessly across workspaces or tabs.
+	 * Focuses the containing workspace first when known, then the pane (or tab fallback).
+	 */
+	async focusThreadPane(
+		paneId?: string,
+		workspaceId?: string,
+		tabId?: string,
+	): Promise<boolean> {
+		if (workspaceId) {
+			await this.focusWorkspace(workspaceId);
+		}
+		if (paneId && (await this.focusPane(paneId))) return true;
+		if (tabId && (await this.focusTab(tabId))) return true;
+		return Boolean(workspaceId);
+	}
+
 	async sendTextToPane(paneId: string, text: string, submit = true): Promise<boolean> {
 		if (!paneId || !text) return false;
 		const res = await this.requestFn("pane.send_text", { pane_id: paneId, text });
@@ -306,6 +329,50 @@ export class HerdrBridge {
 			return { ok: false, tabId, paneId, error: "Created Herdr tab but failed to start Pi" };
 		}
 		return { ok: true, tabId, paneId };
+	}
+
+	/**
+	 * Spawn a Pi session in its own 1-tab Herdr workspace so Herdr hides its tab bar
+	 * (with `hide_tab_bar_when_single_tab = true`), making workspace focus switches feel
+	 * like an instant, chrome-free in-place hotswap inside LazyPi.
+	 * Falls back to `spawnSessionInNewTab` if `workspace.create` is unsupported or fails.
+	 */
+	async spawnSessionInNewWorkspace(
+		options: SpawnSessionTabOptions,
+	): Promise<{ ok: boolean; workspaceId?: string; tabId?: string; paneId?: string; error?: string }> {
+		const params: Record<string, unknown> = {
+			cwd: options.cwd,
+			label: options.label,
+			focus: options.focus ?? false,
+		};
+		const created = await this.requestFn("workspace.create", params, 5000);
+		if (!created.ok) {
+			return this.spawnSessionInNewTab(options);
+		}
+		const wsObj = created.result.workspace as { workspace_id?: string; active_tab_id?: string } | undefined;
+		const tabObj = created.result.tab as { tab_id?: string } | undefined;
+		const rootPane = created.result.root_pane as { pane_id?: string } | undefined;
+		const workspaceId =
+			wsObj?.workspace_id ??
+			(typeof created.result.workspace_id === "string" ? created.result.workspace_id : undefined);
+		const tabId =
+			tabObj?.tab_id ??
+			wsObj?.active_tab_id ??
+			(typeof created.result.tab_id === "string" ? created.result.tab_id : undefined);
+		const paneId =
+			rootPane?.pane_id ??
+			(typeof created.result.pane_id === "string" ? created.result.pane_id : undefined);
+
+		if (!paneId) {
+			return this.spawnSessionInNewTab(options);
+		}
+
+		const cmd = `pi --session ${shellQuotePosix(options.sessionPath)}`;
+		const sent = await this.sendTextToPane(paneId, cmd, true);
+		if (!sent) {
+			return { ok: false, workspaceId, tabId, paneId, error: "Created Herdr workspace but failed to start Pi" };
+		}
+		return { ok: true, workspaceId, tabId, paneId };
 	}
 
 	async createWorktree(options: {
@@ -397,6 +464,9 @@ export function patchHerdrConfigToml(rawToml: string): { nextToml: string; chang
 
 	content = upsertInSection(content, "ui", "sidebar_start_collapsed", "true", false);
 	content = upsertInSection(content, "ui", "sidebar_collapsed_mode", '"hidden"', false);
+	content = upsertInSection(content, "ui", "hide_tab_bar_when_single_tab", "true", false);
+	content = upsertInSection(content, "ui", "pane_borders", '"off"', false);
+	content = upsertInSection(content, "ui", "pane_outer_borders", "false", false);
 	content = upsertInSection(content, "keys", "prefix", '"ctrl+space"', true);
 
 	return { nextToml: content, changed: content !== original };

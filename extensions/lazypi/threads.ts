@@ -28,10 +28,39 @@ export interface ThreadMetadataRecord {
 	model?: string;
 }
 
+export interface ThreadUiSyncState {
+	/** Previous thread sessionPath so gl jumps straight back across Herdr panes */
+	lastVisitedPath?: string;
+	/** Target thread sessionPath receiving focus */
+	targetSessionPath?: string;
+	/** Focused LazyPi pane at handoff time */
+	activeFocus?: "session" | "checkpoints" | "extensions" | "output" | "prompt";
+	/** Active vs History filter in [1] Threads */
+	threadFilter?: ThreadFilter;
+	/** Collapsed parent thread paths */
+	collapsedPaths?: string[];
+	/** Sidebar width ratio so [1] stays rock-solid across panes */
+	sidebarWidthRatio?: number;
+	/** Zen mode flag */
+	zenMode?: boolean;
+	/** Handoff epoch ms */
+	handedOffAt: number;
+}
+
+export interface PendingThreadPrompt {
+	id: string;
+	targetSessionPath: string;
+	text: string;
+	mode: "prompt" | "steer" | "followUp";
+	createdAt: number;
+}
+
 export interface PersistedThreadStore {
 	version: 1;
 	resolved: Record<string, ResolvedThreadRecord>;
 	metadata: Record<string, ThreadMetadataRecord>;
+	uiSync?: ThreadUiSyncState;
+	pendingPrompt?: PendingThreadPrompt;
 }
 
 export interface DiscoveredSubagentLink {
@@ -69,6 +98,41 @@ export function loadThreadStore(storePath = resolveThreadsStorePath()): Persiste
 	if (!existsSync(storePath)) return emptyThreadStore();
 	try {
 		const raw = JSON.parse(stripUtf8Bom(readFileSync(storePath, "utf8"))) as Partial<PersistedThreadStore>;
+		const rawSync = raw.uiSync as Partial<ThreadUiSyncState> | undefined;
+		const uiSync: ThreadUiSyncState | undefined =
+			rawSync && typeof rawSync === "object" && typeof rawSync.handedOffAt === "number"
+				? {
+						lastVisitedPath: rawSync.lastVisitedPath ? normalizeThreadPath(rawSync.lastVisitedPath) : undefined,
+						targetSessionPath: rawSync.targetSessionPath ? normalizeThreadPath(rawSync.targetSessionPath) : undefined,
+						activeFocus: rawSync.activeFocus,
+						threadFilter: rawSync.threadFilter === "history" ? "history" : "active",
+						collapsedPaths: Array.isArray(rawSync.collapsedPaths)
+							? rawSync.collapsedPaths.map((p) => normalizeThreadPath(String(p))).filter(Boolean)
+							: undefined,
+						sidebarWidthRatio: typeof rawSync.sidebarWidthRatio === "number" ? rawSync.sidebarWidthRatio : undefined,
+						zenMode: typeof rawSync.zenMode === "boolean" ? rawSync.zenMode : undefined,
+						handedOffAt: rawSync.handedOffAt,
+					}
+				: undefined;
+		const rawPending = raw.pendingPrompt as Partial<PendingThreadPrompt> | undefined;
+		const pendingPrompt: PendingThreadPrompt | undefined =
+			rawPending &&
+			typeof rawPending === "object" &&
+			typeof rawPending.id === "string" &&
+			typeof rawPending.targetSessionPath === "string" &&
+			typeof rawPending.text === "string" &&
+			typeof rawPending.createdAt === "number"
+				? {
+						id: rawPending.id,
+						targetSessionPath: normalizeThreadPath(rawPending.targetSessionPath),
+						text: rawPending.text,
+						mode:
+							rawPending.mode === "steer" || rawPending.mode === "followUp"
+								? rawPending.mode
+								: "prompt",
+						createdAt: rawPending.createdAt,
+					}
+				: undefined;
 		return {
 			version: 1,
 			resolved:
@@ -79,6 +143,8 @@ export function loadThreadStore(storePath = resolveThreadsStorePath()): Persiste
 				raw.metadata && typeof raw.metadata === "object" && !Array.isArray(raw.metadata)
 					? { ...raw.metadata }
 					: {},
+			...(uiSync ? { uiSync } : {}),
+			...(pendingPrompt ? { pendingPrompt } : {}),
 		};
 	} catch {
 		return emptyThreadStore();
@@ -126,6 +192,59 @@ export function markThreadUnresolved(
 	delete store.resolved[key];
 	if (storePath) saveThreadStore(store, storePath);
 	return store;
+}
+
+export function writeThreadUiSync(
+	store: PersistedThreadStore,
+	sync: ThreadUiSyncState,
+	storePath = resolveThreadsStorePath(),
+): void {
+	store.uiSync = {
+		...sync,
+		lastVisitedPath: sync.lastVisitedPath ? normalizeThreadPath(sync.lastVisitedPath) : undefined,
+		targetSessionPath: sync.targetSessionPath ? normalizeThreadPath(sync.targetSessionPath) : undefined,
+		collapsedPaths: sync.collapsedPaths?.map((p) => normalizeThreadPath(p)).filter(Boolean),
+	};
+	saveThreadStore(store, storePath);
+}
+
+export function readThreadUiSync(
+	storePath = resolveThreadsStorePath(),
+): ThreadUiSyncState | undefined {
+	return loadThreadStore(storePath).uiSync;
+}
+
+export function writePendingThreadPrompt(
+	store: PersistedThreadStore,
+	prompt: PendingThreadPrompt,
+	storePath = resolveThreadsStorePath(),
+): void {
+	store.pendingPrompt = {
+		...prompt,
+		targetSessionPath: normalizeThreadPath(prompt.targetSessionPath),
+	};
+	saveThreadStore(store, storePath);
+}
+
+export function consumePendingThreadPrompt(
+	currentSessionPath: string | undefined,
+	storePath = resolveThreadsStorePath(),
+	maxAgeMs = 25_000,
+): PendingThreadPrompt | undefined {
+	const curNorm = normalizeThreadPath(currentSessionPath);
+	if (!curNorm) return undefined;
+	const store = loadThreadStore(storePath);
+	const pending = store.pendingPrompt;
+	if (!pending) return undefined;
+	if (Date.now() - pending.createdAt > maxAgeMs) {
+		delete store.pendingPrompt;
+		saveThreadStore(store, storePath);
+		return undefined;
+	}
+	if (pending.targetSessionPath !== curNorm) return undefined;
+	delete store.pendingPrompt;
+	saveThreadStore(store, storePath);
+	return pending;
 }
 
 export function upsertThreadMetadata(
@@ -781,9 +900,17 @@ export async function listWorkspaceThreadTree(options: {
 		);
 	}
 
-	// Scan current session file + recent root/fork sessions for subagent children
+	// Scan current session file + live Herdr panes + recent root/fork sessions for subagent children
+	const herdrPanePaths: string[] = [];
+	if (options.herdrSnapshot) {
+		for (const pane of options.herdrSnapshot.panes) {
+			const p = normalizeThreadPath(pane.agent_session?.value);
+			if (p) herdrPanePaths.push(p);
+		}
+	}
 	const parentCandidates = [
 		...(currentNorm ? [currentNorm] : []),
+		...herdrPanePaths,
 		...sessions.slice(0, 12).map((s) => normalizeThreadPath(s.path)),
 	];
 	for (const p of parentCandidates) {

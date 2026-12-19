@@ -15,6 +15,7 @@ import {
 } from "../extensions/lazypi/herdr-bridge.ts";
 import {
 	buildThreadTree,
+	consumePendingThreadPrompt,
 	countThreadAttention,
 	createFreshThreadSession,
 	createParallelForkSession,
@@ -30,8 +31,11 @@ import {
 	loadThreadStore,
 	markThreadResolved,
 	markThreadUnresolved,
+	readThreadUiSync,
 	resolveBaseDirectory,
 	slugifyBranchName,
+	writePendingThreadPrompt,
+	writeThreadUiSync,
 } from "../extensions/lazypi/threads.ts";
 import type { Checkpoint, ThreadNode } from "../extensions/lazypi/types.ts";
 import { LazyPiWorkspaceView } from "../extensions/lazypi/workspace-view.ts";
@@ -52,6 +56,9 @@ sidebar_width = 28
 	assert.ok(first.nextToml.includes('name = "tokyo-night"'));
 	assert.ok(first.nextToml.includes("sidebar_start_collapsed = true"));
 	assert.ok(first.nextToml.includes('sidebar_collapsed_mode = "hidden"'));
+	assert.ok(first.nextToml.includes("hide_tab_bar_when_single_tab = true"));
+	assert.ok(first.nextToml.includes('pane_borders = "off"'));
+	assert.ok(first.nextToml.includes("pane_outer_borders = false"));
 	assert.ok(first.nextToml.includes('prefix = "ctrl+space"'));
 
 	// Second pass must be a no-op
@@ -85,6 +92,15 @@ test("HerdrBridge gates availability on Herdr env and speaks protocol RPCs clean
 						panes: [{ pane_id: "pane-1", tab_id: "tab-1", workspace_id: "ws-1", cwd: "/repo" }],
 						agents: [],
 					},
+				},
+			};
+		}
+		if (method === "workspace.create") {
+			return {
+				ok: true,
+				result: {
+					workspace: { workspace_id: "ws-2", active_tab_id: "tab-ws-2" },
+					root_pane: { pane_id: "pane-ws-2" },
 				},
 			};
 		}
@@ -140,6 +156,18 @@ test("HerdrBridge gates availability on Herdr env and speaks protocol RPCs clean
 	assert.equal(wt.ok, true);
 	assert.equal(wt.worktreePath, "/repo/.worktrees/auth-fix");
 	assert.equal(wt.paneId, "pane-3");
+
+	const wsSpawned = await bridge.spawnSessionInNewWorkspace({
+		cwd: "/repo",
+		label: "Subagent 1",
+		sessionPath: "/sessions/sub-1.jsonl",
+		focus: true,
+	});
+	assert.equal(wsSpawned.ok, true);
+	assert.equal(wsSpawned.workspaceId, "ws-2");
+	assert.equal(wsSpawned.paneId, "pane-ws-2");
+	assert.equal(await bridge.focusThreadPane("pane-ws-2", "ws-2", "tab-ws-2"), true);
+	assert.ok(calls.some((c) => c.method === "workspace.focus" && c.params.workspace_id === "ws-2"));
 
 	assert.equal(await bridge.focusPane("pane-2"), true);
 	assert.equal(await bridge.closePane("pane-2"), true);
@@ -382,6 +410,43 @@ test("createParallelForkSession writes isolated branch without mutating source s
 		assert.ok(fuzzyHits.includes("~/alpha-app"));
 		const fuzzyCli = fuzzyFindDirectories("cli", dir, { home: dir });
 		assert.equal(fuzzyCli[0], "~/alpine-cli");
+
+		// Thread UI handoff sync round-trip
+		writeThreadUiSync(
+			reloaded2,
+			{
+				lastVisitedPath: sourceFile,
+				targetSessionPath: fresh.sessionPath,
+				activeFocus: "session",
+				threadFilter: "active",
+				collapsedPaths: [sourceFile],
+				sidebarWidthRatio: 0.28,
+				zenMode: false,
+				handedOffAt: 123456789,
+			},
+			storePath,
+		);
+		const readBackSync = readThreadUiSync(storePath);
+		assert.equal(readBackSync?.lastVisitedPath, sourceFile);
+		assert.equal(readBackSync?.targetSessionPath, fresh.sessionPath);
+		assert.equal(readBackSync?.sidebarWidthRatio, 0.28);
+
+		// Pending cross-pane prompt IPC round-trip (only target consumes once)
+		writePendingThreadPrompt(
+			reloaded2,
+			{
+				id: "p-1",
+				targetSessionPath: fresh.sessionPath!,
+				text: "follow up in fresh thread",
+				mode: "prompt",
+				createdAt: Date.now(),
+			},
+			storePath,
+		);
+		assert.equal(consumePendingThreadPrompt(sourceFile, storePath), undefined);
+		const consumed = consumePendingThreadPrompt(fresh.sessionPath, storePath);
+		assert.equal(consumed?.text, "follow up in fresh thread");
+		assert.equal(consumePendingThreadPrompt(fresh.sessionPath, storePath), undefined);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -476,6 +541,8 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	const bulkParents: string[] = [];
 	const forkSubmissions: Array<{ id: string; name: string; worktree?: boolean }> = [];
 	const newThreads: Array<{ name: string; worktree?: boolean; cwd?: string }> = [];
+	const mainPrompts: string[] = [];
+	const threadPrompts: Array<{ sessionPath: string; text: string }> = [];
 
 	const previewStore = new CheckpointStore();
 	previewStore.onUserPrompt("Worktree preview prompt");
@@ -518,7 +585,12 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 		extensions,
 		fuzzy: new FuzzyCommandEngine(),
 		callbacks: {
-			onSubmitPrompt() {},
+			onSubmitPrompt(ev) {
+				mainPrompts.push(ev.text);
+			},
+			onSubmitPromptToThread(node, ev) {
+				threadPrompts.push({ sessionPath: node.sessionPath, text: ev.text });
+			},
 			onToggleZen() {},
 			onToggleExtCollapse() {},
 			onExtensionsTabChange() {},
@@ -571,11 +643,41 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	assert.ok(frame1.includes("herdr-research-1"));
 	assert.ok(frame1.includes("!1"));
 
-	// 2. Focus [1] Threads, move down to Auth worktree -> live-previews in [4], Enter activates
+	// 2. Focus [1] Threads, move down to Auth worktree -> live-previews in BOTH [2] Checkpoints & [4] Output
 	view.handleInput("1");
 	view.handleInput("j");
 	const previewFrame = stripAnsi(view.render(140).join("\n"));
+	assert.ok(previewFrame.includes("Worktree preview prompt"), "[2] should preview highlighted thread checkpoints");
+	assert.ok(previewFrame.includes("preview"), "[2] should display preview badge");
 	assert.ok(previewFrame.includes("Previewing worktree thread output in [4]!"));
+
+	// Export & apply uiSync handoff preserves lastVisitedPath so gl hops back cleanly
+	const handoff = view.exportThreadUiSync("/s/fork-wt.jsonl");
+	assert.equal(handoff.lastVisitedPath, "/s/main.jsonl");
+	assert.equal(handoff.activeFocus, "session");
+	const applied = view.applyThreadUiSync(
+		{ ...handoff, lastVisitedPath: "/s/sub-1.jsonl", targetSessionPath: "/s/main.jsonl" },
+		"/s/main.jsonl",
+	);
+	assert.equal(applied, true);
+	view.handleInput("g");
+	view.handleInput("l");
+	assert.equal(activated.at(-1)?.sessionPath, "/s/sub-1.jsonl", "gl should hop to synced lastVisitedPath");
+
+	// Re-select Auth worktree, enter prompt box (i) -> stays locked onto Auth worktree & sends input there!
+	view.handleInput("1");
+	view.handleInput("j");
+	view.handleInput("i");
+	const promptTargetFrame = stripAnsi(view.render(140).join("\n"));
+	assert.ok(promptTargetFrame.includes("Previewing worktree thread output in [4]!"), "entering prompt must not snap back to active thread");
+	assert.ok(promptTargetFrame.includes("Worktree preview prompt"), "[2] stays on focused thread while typing prompt");
+	assert.ok(promptTargetFrame.includes("Auth worktree"), "prompt box displays target thread label");
+	for (const ch of "ship oauth") view.handleInput(ch);
+	view.handleInput("\r");
+	assert.equal(mainPrompts.length, 0, "must NOT send prompt to active thread when another thread is focused in [1]");
+	assert.deepEqual(threadPrompts, [{ sessionPath: "/s/fork-wt.jsonl", text: "ship oauth" }]);
+
+	// Pressing Enter in [1] Threads still activates Auth worktree
 	view.handleInput("\r");
 	assert.equal(activated.at(-1)?.sessionPath, "/s/fork-wt.jsonl");
 

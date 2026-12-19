@@ -717,6 +717,7 @@ export class PromptInput {
 		awaitingUserAnswer?: boolean;
 		spinnerFrame?: number;
 		maxInnerLines?: number;
+		targetThreadLabel?: string;
 	}): string[] {
 		const width = Math.max(24, options.width);
 		const innerW = width - 2;
@@ -780,10 +781,15 @@ export class PromptInput {
 					PALETTE.bold,
 				)
 			: undefined;
-		const streamingLeft =
+		const targetBadge = options.targetThreadLabel
+			? paint(`${getGlyphs().arrowRight} ${options.targetThreadLabel}`, PALETTE.accent, PALETTE.bold)
+			: undefined;
+		const statusBadge =
 			options.streaming && !options.awaitingUserAnswer
 				? formatStreamingBadge(options.streamingPhase, options.spinnerFrame ?? 0, width < 68)
 				: bashDraftBadge;
+		const titleRich = targetBadge ?? statusBadge;
+		const rightRich = targetBadge ? statusBadge : undefined;
 
 		const bottomRight =
 			visualLines.length > visibleCount
@@ -792,7 +798,8 @@ export class PromptInput {
 
 		return renderBoxPane({
 			title: "",
-			titleRich: streamingLeft,
+			titleRich,
+			rightRich,
 			bottomRight,
 			width,
 			height: visibleCount + 2,
