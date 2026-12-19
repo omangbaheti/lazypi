@@ -22,6 +22,7 @@ export interface LazyPiGlyphs {
 	play: string;
 	caretRight: string;
 	caretDown: string;
+	arrowRight: string;
 	leftBarThin: string;
 	barTiny: string;
 	heavyRule: string;
@@ -43,6 +44,7 @@ export const UNICODE_GLYPHS: Readonly<LazyPiGlyphs> = {
 	play: "▶",
 	caretRight: "▸",
 	caretDown: "▾",
+	arrowRight: "→",
 	leftBarThin: "▎",
 	barTiny: "▏",
 	heavyRule: "━",
@@ -68,6 +70,7 @@ export const WT_SAFE_GLYPHS: Readonly<LazyPiGlyphs> = {
 	play: "›",
 	caretRight: "›",
 	caretDown: "v",
+	arrowRight: "→",
 	leftBarThin: "│",
 	barTiny: "│",
 	heavyRule: "─",
@@ -89,6 +92,7 @@ export const ASCII_GLYPHS: Readonly<LazyPiGlyphs> = {
 	play: ">",
 	caretRight: ">",
 	caretDown: "v",
+	arrowRight: "->",
 	leftBarThin: "|",
 	barTiny: "|",
 	heavyRule: "-",

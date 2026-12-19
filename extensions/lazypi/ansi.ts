@@ -1,4 +1,4 @@
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { normalizeLineEndings } from "./terminal.ts";
 
 /**
@@ -86,24 +86,12 @@ export function sanitizeTerminalLine(line: string): string {
 }
 
 export const PALETTE = {
-	// Always inherit terminal default background (no forced black slabs)
-	groundBg: "",
-	surfaceBg: "",
-	elevatedBg: "",
-	selectedBg: "",
-	successBg: "",
-	dangerBg: "",
-	infoBg: "",
-	accentBg: "\x1b[7m", // terminal-native reverse video for active keycaps/pills
-
 	// Terminal-native semantic foregrounds (adapt automatically to user's terminal theme)
 	border: "\x1b[2m", // dim default fg — crisp on both dark & light themes
-	borderSubtle: "\x1b[2m",
 	ink: "", // terminal default foreground
-	inkSecondary: "", // terminal default foreground for effortless contrast
+	inkSecondary: "", // alias for default foreground
 	inkMuted: "\x1b[2m", // terminal-native faint/dim
 	accent: "\x1b[33m", // user's theme yellow/amber
-	accentInk: "", // reverse-video paired with accentBg
 	success: "\x1b[32m", // user's theme green
 	danger: "\x1b[31m", // user's theme red
 	info: "\x1b[36m", // user's theme cyan
@@ -214,20 +202,40 @@ export function renderBoxPane(opts: BoxFrameOptions): string[] {
 	const rightFg = opts.focused ? PALETTE.accent : PALETTE.inkMuted;
 	const innerW = width - 2;
 
-	const rightRendered = opts.rightRich
-		? ` ${opts.rightRich} `
-		: opts.rightLabel
-			? ` ${rightFg}${opts.rightLabel}${RESET} `
-			: "";
-	const rightW = visibleWidth(rightRendered);
-	const availTitleW = Math.max(0, innerW - rightW - 2);
-
 	const rawTitle = opts.titleRich
 		? ` ${opts.titleRich} `
 		: opts.title
 			? ` ${PALETTE.bold}${titleFg}${opts.title}${RESET} `
 			: "";
-	const clippedTitle = rawTitle ? truncateToWidth(rawTitle, availTitleW, availTitleW > 1 ? "…" : "") : "";
+	const rawRight = opts.rightRich
+		? ` ${opts.rightRich} `
+		: opts.rightLabel
+			? ` ${rightFg}${opts.rightLabel}${RESET} `
+			: "";
+
+	const rawTitleW = rawTitle ? visibleWidth(rawTitle) : 0;
+	const rawRightW = rawRight ? visibleWidth(rawRight) : 0;
+
+	// Give the title protected space so long right-side labels never erase titles or clip ╮
+	const minTitleBudget = rawTitle ? Math.min(rawTitleW, Math.max(6, Math.floor(innerW * 0.55))) : 0;
+	const maxRightW = rawTitle
+		? Math.max(0, innerW - minTitleBudget - 2)
+		: Math.max(0, innerW);
+	let rightRendered = "";
+	if (rawRight && maxRightW >= 4) {
+		rightRendered =
+			rawRightW > maxRightW
+				? `${truncateToWidth(rawRight, Math.max(1, maxRightW - 1), "…")} `
+				: rawRight;
+	}
+	const rightW = visibleWidth(rightRendered);
+	const availTitleW = Math.max(0, innerW - rightW - (rawTitle ? 1 : 0));
+	const clippedTitle =
+		rawTitle && availTitleW > 0
+			? rawTitleW > availTitleW
+				? truncateToWidth(rawTitle, availTitleW, availTitleW > 1 ? "…" : "")
+				: rawTitle
+			: "";
 	const titleW = visibleWidth(clippedTitle);
 	const dashCount = Math.max(0, innerW - titleW - rightW - (clippedTitle ? 1 : 0));
 
@@ -239,7 +247,7 @@ export function renderBoxPane(opts: BoxFrameOptions): string[] {
 		`${borderFg}╮${RESET}`;
 
 	if (opts.collapsed || opts.height <= 1) {
-		return [truncateToWidth(topLine, width, "")];
+		return [topLine];
 	}
 
 	const result: string[] = [topLine];
@@ -264,11 +272,28 @@ export function renderBoxPane(opts: BoxFrameOptions): string[] {
 
 	let bottomLine: string;
 	if (opts.bottomLeft || opts.bottomRight) {
-		const bRight = opts.bottomRight ? ` ${opts.bottomRight} ` : "";
-		const bRightW = visibleWidth(bRight);
-		const bLeftMax = Math.max(0, innerW - bRightW - 2);
 		const bLeftRaw = opts.bottomLeft ? ` ${opts.bottomLeft} ` : "";
-		const bLeft = bLeftRaw ? truncateToWidth(bLeftRaw, bLeftMax, bLeftMax > 1 ? "…" : "") : "";
+		const bRightRaw = opts.bottomRight ? ` ${opts.bottomRight} ` : "";
+		const bLeftRawW = bLeftRaw ? visibleWidth(bLeftRaw) : 0;
+		const bRightRawW = bRightRaw ? visibleWidth(bRightRaw) : 0;
+
+		const minBLeft = bLeftRaw ? Math.min(bLeftRawW, Math.max(4, Math.floor(innerW * 0.45))) : 0;
+		const maxBRight = bLeftRaw ? Math.max(0, innerW - minBLeft - 2) : Math.max(0, innerW);
+		let bRight = "";
+		if (bRightRaw && maxBRight >= 4) {
+			bRight =
+				bRightRawW > maxBRight
+					? `${truncateToWidth(bRightRaw, Math.max(1, maxBRight - 1), "…")} `
+					: bRightRaw;
+		}
+		const bRightW = visibleWidth(bRight);
+		const bLeftMax = Math.max(0, innerW - bRightW - (bLeftRaw ? 1 : 0));
+		const bLeft =
+			bLeftRaw && bLeftMax > 0
+				? bLeftRawW > bLeftMax
+					? truncateToWidth(bLeftRaw, bLeftMax, bLeftMax > 1 ? "…" : "")
+					: bLeftRaw
+				: "";
 		const bLeftW = visibleWidth(bLeft);
 		const bDash = Math.max(0, innerW - bLeftW - bRightW - (bLeft ? 1 : 0));
 		bottomLine =
@@ -280,8 +305,40 @@ export function renderBoxPane(opts: BoxFrameOptions): string[] {
 	} else {
 		bottomLine = `${borderFg}╰${"─".repeat(innerW)}╯${RESET}`;
 	}
-	result.push(truncateToWidth(bottomLine, width, ""));
+	result.push(bottomLine);
 	return result;
+}
+
+/**
+ * Shared single-line input text renderer with terminal-native blinking inverse block cursor.
+ * When empty and focused, places the inverse cursor cleanly over the first placeholder character.
+ */
+export function renderInputText(
+	value: string,
+	placeholder: string,
+	focused: boolean,
+	cursorVisible: boolean,
+	valueColor: string = PALETTE.ink,
+	valueBold = false,
+): string {
+	if (!focused) {
+		return value
+			? paint(value, valueColor, valueBold ? PALETTE.bold : "")
+			: paint(placeholder, PALETTE.inkMuted);
+	}
+	if (value) {
+		const cur = cursorVisible ? `${PALETTE.inverse} ${PALETTE.reset}` : " ";
+		return `${paint(value, valueColor, valueBold ? PALETTE.bold : "")}${CURSOR_MARKER}${cur}`;
+	}
+	if (!placeholder) {
+		return `${CURSOR_MARKER}${cursorVisible ? `${PALETTE.inverse} ${PALETTE.reset}` : " "}`;
+	}
+	const first = placeholder[0]!;
+	const rest = placeholder.slice(1);
+	const head = cursorVisible
+		? `${PALETTE.inverse}${first}${PALETTE.reset}`
+		: paint(first, PALETTE.inkMuted);
+	return `${CURSOR_MARKER}${head}${rest ? paint(rest, PALETTE.inkMuted) : ""}`;
 }
 
 export function joinColumns(

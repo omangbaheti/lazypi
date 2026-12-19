@@ -329,6 +329,10 @@ export interface HitRegion {
 		| { type: "snap_live" }
 		| { type: "accept_autocomplete"; index: number }
 		| { type: "accept_quickjump"; id: string }
+		| { type: "focus_fork_field"; field: "name" | "dir" | "mode" }
+		| { type: "set_fork_worktree"; worktree: boolean }
+		| { type: "select_fork_dir"; index: number }
+		| { type: "noop" }
 		| { type: "close_modal" }
 		| { type: "open_help" }
 		| { type: "open_quickjump" };
