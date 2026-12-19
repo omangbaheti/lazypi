@@ -267,9 +267,9 @@ test("Modals and filters accept bracketed paste, WT Ctrl+Backspace, Alt+L disabl
 	view.handleInput("?");
 	const helpTop = stripAnsi(view.render(90).join("\n"));
 	assert.ok(helpTop.includes("j/k scroll"), "short terminal help modal should show scroll hint");
-	for (let i = 0; i < 8; i++) view.handleInput("j");
+	for (let i = 0; i < 20; i++) view.handleInput("j");
 	const helpBottom = stripAnsi(view.render(90).join("\n"));
-	assert.ok(helpBottom.includes("PROMPT & FUZZY COMMANDS"), "scrolling help modal reveals bottom section");
+	assert.ok(helpBottom.includes("Prompt & Fuzzy Commands"), "scrolling help modal reveals Title Case bottom section");
 	view.handleInput("?"); // close help
 
 	// Alt+L disables LazyPi just like Q

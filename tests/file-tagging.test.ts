@@ -209,9 +209,9 @@ test("LazyPiWorkspaceView renders [DIR] and [FILE] badges in @ tag autocomplete 
 		view.handleInput("i"); // focus prompt
 		view.handleInput("@");
 		const rendered = stripAnsi(view.render(120).join("\n"));
-		assert.ok(rendered.includes("@ Tag File / Folder"), "popup title should show @ tag header");
-		assert.ok(rendered.includes("[DIR]"), "popup should show [DIR] badge");
-		assert.ok(rendered.includes("[FILE]"), "popup should show [FILE] badge");
+		assert.ok(rendered.includes("@ Reference"), "popup title should show @ Reference header");
+		assert.ok(rendered.includes("dir  "), "popup should show dir tag");
+		assert.ok(rendered.includes("file "), "popup should show file tag");
 		assert.ok(rendered.includes("@extensions/"), "popup should show extensions directory");
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });

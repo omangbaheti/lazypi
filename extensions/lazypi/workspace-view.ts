@@ -294,6 +294,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private toastTimer: ReturnType<typeof setTimeout> | undefined;
 	private streamSpinnerFrame = 0;
 	private streamAnimTimer: ReturnType<typeof setInterval> | undefined;
+	private cursorBlinkVisible = true;
+	private cursorBlinkTimer: ReturnType<typeof setInterval> | undefined;
 	private lastCtrlCAt = 0;
 
 	private hitRegions: HitRegion[] = [];
@@ -402,6 +404,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			clearInterval(this.streamAnimTimer);
 			this.streamAnimTimer = undefined;
 		}
+		if (this.cursorBlinkTimer) {
+			clearInterval(this.cursorBlinkTimer);
+			this.cursorBlinkTimer = undefined;
+		}
 		this.transcriptCache.clear();
 		this.skillContentCache.clear();
 	}
@@ -420,6 +426,32 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			clearInterval(this.streamAnimTimer);
 			this.streamAnimTimer = undefined;
 			this.streamSpinnerFrame = 0;
+		}
+	}
+
+	private syncCursorBlink(active: boolean): void {
+		if (active) {
+			if (!this.cursorBlinkTimer) {
+				this.cursorBlinkVisible = true;
+				this.cursorBlinkTimer = setInterval(() => {
+					this.cursorBlinkVisible = !this.cursorBlinkVisible;
+					this.tui.requestRender();
+				}, 530);
+				this.cursorBlinkTimer.unref?.();
+			}
+		} else if (this.cursorBlinkTimer) {
+			clearInterval(this.cursorBlinkTimer);
+			this.cursorBlinkTimer = undefined;
+			this.cursorBlinkVisible = true;
+		}
+	}
+
+	private resetCursorBlink(): void {
+		this.cursorBlinkVisible = true;
+		if (this.cursorBlinkTimer) {
+			clearInterval(this.cursorBlinkTimer);
+			this.cursorBlinkTimer = undefined;
+			this.syncCursorBlink(true);
 		}
 	}
 
@@ -1382,22 +1414,26 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		if (this.presetsModal.isOpen()) {
+			this.resetCursorBlink();
 			this.presetsModal.handleInput(data);
 			this.tui.requestRender();
 			return;
 		}
 
 		if (this.forkModalOpen) {
+			this.resetCursorBlink();
 			this.handleForkModalInput(data, ch);
 			return;
 		}
 
 		if (this.threadPickerOpen) {
+			this.resetCursorBlink();
 			this.handleThreadPickerInput(data, ch);
 			return;
 		}
 
 		if (this.quickJumpOpen) {
+			this.resetCursorBlink();
 			this.handleQuickJumpInput(data, ch);
 			return;
 		}
@@ -3347,9 +3383,37 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.quickJumpOpen = false;
 				this.focusPane("output");
 				return;
+			case "focus_fork_field":
+				if (this.forkModalOpen && this.forkModalMode !== "rename") {
+					this.forkModalField = action.field;
+					this.resetCursorBlink();
+				}
+				return;
+			case "set_fork_worktree":
+				if (this.forkModalOpen && this.forkModalMode !== "rename") {
+					this.forkModalField = "mode";
+					this.forkModalWorktree = action.worktree;
+					this.resetCursorBlink();
+				}
+				return;
+			case "select_fork_dir":
+				if (this.forkModalOpen && this.forkModalMode === "new-thread") {
+					const chosen = this.forkDirMatches[action.index];
+					if (chosen) {
+						this.forkDirInput = chosen;
+						this.forkDirMatchIdx = action.index;
+						this.refreshForkDirMatches();
+						this.forkModalField = "dir";
+						this.resetCursorBlink();
+					}
+				}
+				return;
+			case "noop":
+				return;
 			case "close_modal":
 				this.forkModalOpen = false;
 				this.quickJumpOpen = false;
+				this.threadPickerOpen = false;
 				this.helpOpen = false;
 				this.presetsModal.close();
 				return;
@@ -3635,8 +3699,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				}
+				const hasBlinkingModalInput =
+					this.presetsModal.isOpen() ||
+					this.threadPickerOpen ||
+					this.forkModalOpen ||
+					this.quickJumpOpen;
+				this.syncCursorBlink(hasBlinkingModalInput);
 				if (this.presetsModal.isOpen()) {
-					this.presetsModal.composite(screen, safeWidth, termHeight);
+					this.presetsModal.composite(screen, safeWidth, termHeight, this.cursorBlinkVisible);
 				} else if (this.threadPickerOpen) {
 					compositeThreadPickerModal({
 						screen,
@@ -3645,6 +3715,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						matches: this.getThreadPickerMatches(),
 						query: this.threadPickerQuery,
 						selectedIdx: this.threadPickerIdx,
+						cursorVisible: this.cursorBlinkVisible,
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.forkModalOpen) {
@@ -3661,6 +3732,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						activeField: this.forkModalField,
 						dirMatches: this.forkDirMatches,
 						dirMatchIdx: this.forkDirMatchIdx,
+						cursorVisible: this.cursorBlinkVisible,
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.quickJumpOpen) {
@@ -3671,10 +3743,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						matches: this.getQuickJumpMatches(),
 						quickJumpQuery: this.quickJumpQuery,
 						quickJumpIdx: this.quickJumpIdx,
+						cursorVisible: this.cursorBlinkVisible,
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.helpOpen) {
-					compositeHelpModal(screen, safeWidth, termHeight, this.hitRegions, this.panelRects, this.helpScroll);
+					compositeHelpModal(
+						screen,
+						safeWidth,
+						termHeight,
+						this.hitRegions,
+						this.panelRects,
+						this.helpScroll,
+						{
+							activeFocus: this.activeFocus,
+							outputTab: this.outputTab,
+							extensionsTab: this.extensionsTab,
+							ckptFilter: this.ckptFilter,
+							hasThreadTree: this.hasThreadTree(),
+						},
+					);
 				}
 			}
 		}

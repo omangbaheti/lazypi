@@ -724,8 +724,11 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	// 7. Ctrl+T fuzzy Thread Switcher across Active + History (resolved -> unresolve & reopen, active -> activate)
 	const unresolvedBefore = unresolved.length;
 	view.handleInput("\x14"); // Ctrl+T
-	const pickerFrame = stripAnsi(view.render(140).join("\n"));
-	assert.ok(pickerFrame.includes("Switch / Reopen Thread (Ctrl+T)"));
+	const pickerRaw = view.render(140).join("\n");
+	assert.ok(pickerRaw.includes("\x1b_pi:c\x07"), "search box should emit live cursor marker");
+	const pickerFrame = stripAnsi(pickerRaw);
+	assert.ok(pickerFrame.includes("Threads (Ctrl+T)"));
+	assert.ok(!pickerFrame.includes("THREAD "));
 	assert.ok(pickerFrame.includes("Old spike"));
 	for (const ch of "spike") view.handleInput(ch);
 	view.handleInput("\r");
@@ -742,7 +745,7 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("F");
 	const wtModal = stripAnsi(view.render(140).join("\n"));
 	assert.ok(wtModal.includes("Worktree Fork c01 (F)"));
-	assert.ok(wtModal.includes("Git worktree"));
+	assert.ok(wtModal.includes("Worktree"));
 	for (const ch of "wt-exp") view.handleInput(ch);
 	view.handleInput("\r");
 	assert.deepEqual(forkSubmissions.at(-1), { id: "c01", name: "wt-exp", worktree: true });
@@ -761,9 +764,9 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("n");
 	const newModal = stripAnsi(view.render(140).join("\n"));
 	assert.ok(newModal.includes("New Thread (n)"));
-	assert.ok(newModal.includes("DIR"));
+	assert.ok(newModal.includes("Dir"));
 	assert.ok(newModal.includes("/repo"));
-	assert.ok(newModal.includes("Same directory"));
+	assert.ok(newModal.includes("Same dir"));
 	assert.ok(!newModal.includes("TYPE"));
 	assert.ok(!newModal.includes("Keeps current thread alive"));
 	for (const ch of "fresh-api") view.handleInput(ch);
@@ -808,4 +811,21 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("F");
 	assert.ok(stripAnsi(view.render(140).join("\n")).includes("Worktree Fork c01 (F)"));
 	view.handleInput("\x1b");
+
+	// Context-sensitive hotkey cheatsheet adapts to active pane with Title Case headings
+	view.handleInput("1"); // [1] Threads
+	view.handleInput("?");
+	const threadsHelp = stripAnsi(view.render(140).join("\n"));
+	assert.ok(threadsHelp.includes("Keybindings · [1] Threads"));
+	assert.ok(threadsHelp.includes("Current Pane · [1] Threads"));
+	assert.ok(threadsHelp.includes("Thread Chords"));
+	assert.ok(!threadsHelp.includes("PANES & VIM NAVIGATION"));
+	view.handleInput("?");
+
+	view.handleInput("3"); // [3] Extensions (Skills)
+	view.handleInput("?");
+	const skillsHelp = stripAnsi(view.render(140).join("\n"));
+	assert.ok(skillsHelp.includes("Keybindings · [3] Skills"));
+	assert.ok(skillsHelp.includes("Current Pane · [3] Skills"));
+	view.handleInput("?");
 });

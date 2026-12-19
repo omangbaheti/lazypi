@@ -153,7 +153,7 @@ test("compositeAutocompletePopup always preserves full skill names even when des
 		hitRegions: [],
 	});
 	const plain = stripAnsi(screen.join("\n"));
-	assert.ok(plain.includes("[SKILL] /skill:animate-expo"), `expected full selected skill name, got:\n${plain}`);
-	assert.ok(plain.includes("[SKILL] /skill:animation-performance"), `expected full unselected skill name, got:\n${plain}`);
+	assert.ok(plain.includes("skill  /skill:animate-expo"), `expected full selected skill name, got:\n${plain}`);
+	assert.ok(plain.includes("skill  /skill:animation-performance"), `expected full unselected skill name, got:\n${plain}`);
 	assert.ok(plain.includes("…"), "long description should be truncated cleanly on the right");
 });

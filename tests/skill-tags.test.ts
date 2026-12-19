@@ -410,15 +410,15 @@ test("PromptInput chains multiple @skill:<name> selections with @file tagging an
 		view.handleInput("i");
 		view.handleInput("@");
 		const renderedBare = stripAnsi(view.render(120).join("\n"));
-		assert.ok(renderedBare.includes("@ Tag File / Folder / Skill"));
-		assert.ok(renderedBare.includes("[DIR]"));
-		assert.ok(renderedBare.includes("[FILE]"));
-		assert.ok(renderedBare.includes("[SKILL]"));
+		assert.ok(renderedBare.includes("@ Reference"));
+		assert.ok(renderedBare.includes("dir  "));
+		assert.ok(renderedBare.includes("file "));
+		assert.ok(renderedBare.includes("skill"));
 		assert.ok(renderedBare.includes("@skill:"));
 
 		for (const ch of "skill:") view.handleInput(ch);
 		const renderedSkillOnly = stripAnsi(view.render(120).join("\n"));
-		assert.ok(renderedSkillOnly.includes("@ Tag Skill"));
+		assert.ok(renderedSkillOnly.includes("@ Skill"));
 		assert.ok(renderedSkillOnly.includes("model-off"));
 		assert.ok(renderedSkillOnly.includes("off"));
 	} finally {

@@ -495,11 +495,10 @@ test("Unified @ fuzzy finder returns both subagent presets and files/folders, su
 		view.handleInput("i");
 		view.handleInput("@");
 		const rendered = stripAnsi(view.render(120).join("\n"));
-		assert.ok(rendered.includes("[AGENT]"), "popup should show [AGENT] badge");
-		assert.ok(rendered.includes("@reviewer"), "popup should show @reviewer preset");
+		assert.ok(rendered.includes("agent  @reviewer"), "popup should show agent tag for @reviewer");
 		assert.ok(rendered.includes("claude-opus-5-5 (high)"), "popup should show model + thinking metadata");
-		assert.ok(rendered.includes("[DIR]"), "popup should also show [DIR] badge");
-		assert.ok(rendered.includes("[FILE]"), "popup should also show [FILE] badge");
+		assert.ok(rendered.includes("dir  "), "popup should also show dir tag");
+		assert.ok(rendered.includes("file "), "popup should also show file tag");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -648,9 +647,9 @@ test("PresetsModalController supports full keyboard and mouse CRUD flows includi
 		modal.handleMouse({ type: "click", button: "left", x: 20, y: githubRowY } as any);
 		lines = renderScreen();
 		assert.ok(lines[githubRowY]!.includes("[x]"), "mouse click should toggle MCP server");
-		// Click [ Apply (Enter) ] button
-		const applyY = lines.findIndex((l) => l.includes("[ Apply (Enter) ]"));
-		const applyX = lines[applyY]!.indexOf("[ Apply (Enter) ]") + 2;
+		// Click Apply (Enter) button
+		const applyY = lines.findIndex((l) => l.includes("Apply (Enter)"));
+		const applyX = lines[applyY]!.indexOf("Apply (Enter)") + 2;
 		modal.handleMouse({ type: "click", button: "left", x: applyX, y: applyY } as any);
 		assert.equal(modal.getView(), "form");
 		assert.deepEqual(modal.getDraft().mcpServers, ["github"]);
@@ -689,15 +688,18 @@ test("PresetsModalController supports full keyboard and mouse CRUD flows includi
 
 		// Edit via mouse click on already-selected row, test custom offline model input & thinking pill click
 		lines = renderScreen();
-		const revRowY = lines.findIndex((l) => l.includes("@reviewer") && l.includes("[proj]"));
+		const revRowY = lines.findIndex((l) => l.includes("@reviewer") && l.includes("· proj"));
 		assert.ok(revRowY > 0);
 		modal.handleMouse({ type: "click", button: "left", x: 18, y: revRowY } as any);
 		assert.equal(modal.getView(), "form");
 
-		// Click "low" thinking pill directly
+		// Click "low" thinking pill directly (no brackets on active pill, unsupported levels omitted)
 		lines = renderScreen();
 		const thinkRowY = lines.findIndex((l) => l.includes("Thinking"));
-		const lowX = lines[thinkRowY]!.indexOf(" low ") + 2;
+		const thinkLine = lines[thinkRowY]!;
+		assert.ok(!thinkLine.includes("[high]"), "active thinking pill should not have [ ] brackets");
+		assert.ok(!thinkLine.includes("xhigh") && !thinkLine.includes("off"), "unsupported levels should be hidden");
+		const lowX = thinkLine.indexOf(" low ") + 2;
 		modal.handleMouse({ type: "click", button: "left", x: lowX, y: thinkRowY } as any);
 		assert.equal(modal.getDraft().thinking, "low");
 
@@ -736,7 +738,7 @@ test("PresetsModalController supports full keyboard and mouse CRUD flows includi
 		// Delete with confirmation via keyboard
 		modal.handleInput("d");
 		lines = renderScreen();
-		assert.ok(lines.join("\n").includes("Delete preset @reviewer?"));
+		assert.ok(lines.join("\n").includes("Delete @reviewer?"));
 		modal.handleInput("y");
 		assert.equal(store.getAll().length, 0);
 
@@ -998,7 +1000,7 @@ test("PresetsModalController skills picker renders color-coded groups like panel
 		// Verify group headers & counts matching panel [3] style
 		assert.ok(plain.includes("● emil (0/1)"), "should render emil group header with selected/total count");
 		assert.ok(plain.includes("● pstack (0/2)"), "should render pstack group header with selected/total count");
-		assert.ok(plain.includes("[Group]"), "should default to Group sort mode");
+		assert.ok(plain.includes("Group (^S)"), "should default to Group sort mode");
 		// Verify terminal-native ANSI color coding from groupColor is emitted
 		const rawJoined = rawLines.join("\n");
 		assert.ok(rawJoined.includes("\x1b[36m"), "should emit cyan ANSI color for emil group");
@@ -1025,7 +1027,7 @@ test("PresetsModalController skills picker renders color-coded groups like panel
 		modal.handleInput("\x1b[B"); // move cursor off animate so both emil & pstack unselected rows render colors
 		const alphaRaw = renderRaw().join("\n");
 		const alphaPlain = stripAnsi(alphaRaw);
-		assert.ok(alphaPlain.includes("[A-Z]"), "Ctrl+S should switch to A-Z sort");
+		assert.ok(alphaPlain.includes("A-Z (^S)"), "Ctrl+S should switch to A-Z sort");
 		assert.ok(!alphaPlain.includes("● pstack (2/2)"), "A-Z view should not show group header rows");
 		assert.ok(alphaRaw.includes("\x1b[35m") && alphaRaw.includes("\x1b[36m"), "A-Z view should retain group colors");
 

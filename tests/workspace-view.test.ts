@@ -1424,7 +1424,7 @@ test("pressing f in [2] Checkpoints opens fork name modal and submits onForkChec
 		assert.equal(view.isForkModalOpen(), true);
 		const modalPlain = stripAnsi(view.render(120).join("\n"));
 		assert.ok(modalPlain.includes("Fork Checkpoint c01 (f)"));
-		assert.ok(modalPlain.includes("FROM") && modalPlain.includes("NAME"));
+		assert.ok(modalPlain.includes("From") && modalPlain.includes("Name"));
 
 		// Esc cancels without forking
 		view.handleInput("\x1b");
