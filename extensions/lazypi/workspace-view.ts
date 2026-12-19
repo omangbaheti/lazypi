@@ -343,11 +343,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			new SubagentPresetStore({ cwd: options.callbacks.getSessionMeta().cwd ?? "" });
 		this.presetsModal = new PresetsModalController({
 			store: presetStore,
+			markdown: this.markdown,
+			skillContentCache: this.skillContentCache,
 			getAvailableModels: () => this.callbacks.getAvailableModels?.() ?? [],
 			getAvailableSkills: () =>
 				this.extensions.getSkills().map((s) => ({
 					name: s.name,
 					description: s.description,
+					filePath: s.filePath,
 					group: s.group,
 					groupColor: s.groupColor,
 					enabled: s.enabled,

@@ -1115,3 +1115,175 @@ test("Unified @ fuzzy finder surfaces subagent presets, hidden skills, and files
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("PresetsModalController skills picker renders full adjacent SKILL.md panel with live preview, scrolling, focus toggle, and narrow fallback", () => {
+	const root = mkdtempSync(join(tmpdir(), "lazypi-preset-skill-preview-"));
+	try {
+		const longSkillPath = join(root, "formal-verify", "SKILL.md");
+		mkdirSync(join(root, "formal-verify"), { recursive: true });
+		writeFileSync(
+			longSkillPath,
+			[
+				"---",
+				"name: create-formal-verification-skill",
+				"description: Frontmatter summary that should be stripped",
+				"---",
+				"# Formal Verification Guide",
+				"",
+				"Verify critical state machines before shipping.",
+				"",
+				...Array.from(
+					{ length: 28 },
+					(_, i) => `- Step ${i + 1}: verify invariant #${i + 1} across all transitions.`,
+				),
+				"",
+				"END_OF_FULL_SKILL_CONTENT_MARKER",
+			].join("\n"),
+			"utf8",
+		);
+
+		const store = new SubagentPresetStore({ cwd: root, agentDir: join(root, "agent") });
+		const modal = new PresetsModalController({
+			store,
+			getAvailableModels: () => [],
+			getAvailableSkills: () => [
+				{
+					name: "animate",
+					description: "Build fluid UI animations",
+					group: "emil",
+					groupColor: "\x1b[36m",
+					content: "---\nname: animate\n---\n# Animate\n\nINLINE_SKILL_BODY_MARKER\n",
+					enabled: false,
+					state: "disabled",
+				},
+				{
+					name: "create-formal-verification-skill",
+					description: "Generate a formal verification skill for critical invariants",
+					group: "pstack",
+					groupColor: "\x1b[35m",
+					filePath: longSkillPath,
+					enabled: true,
+					state: "enabled",
+				},
+				{
+					name: "missing-file-skill",
+					description: "Skill whose file no longer exists",
+					group: "z-missing",
+					filePath: join(root, "does-not-exist", "SKILL.md"),
+					enabled: true,
+					state: "enabled",
+				},
+			],
+			getAvailableTools: () => [],
+			getAvailableMcpServers: () => [],
+		});
+
+		const renderAt = (w: number, h: number): { raw: string[]; plain: string } => {
+			const screen = Array.from({ length: h }, () => " ".repeat(w));
+			modal.composite(screen, w, h, true);
+			return { raw: screen, plain: stripAnsi(screen.join("\n")) };
+		};
+
+		modal.open();
+		modal.handleInput("n");
+		for (let i = 0; i < 4; i++) modal.handleInput("\t");
+		assert.equal(modal.getFormField(), "skills");
+		modal.handleInput("\r");
+		assert.equal(modal.getView(), "picker");
+		assert.equal(modal.getPickerKind(), "skills");
+		assert.equal(modal.getPickerFocus(), "list");
+
+		// 1. First skill ("animate" under group "emil") renders inline content with frontmatter stripped
+		let snap = renderAt(118, 26);
+		assert.ok(snap.plain.includes("SKILL.md · animate"), "adjacent right panel should show active skill title");
+		assert.ok(snap.plain.includes("INLINE_SKILL_BODY_MARKER"), "adjacent panel should render skill body");
+		assert.ok(!snap.plain.includes("name: animate"), "YAML frontmatter should be stripped");
+		assert.ok(
+			!/\x1b\[48;[25];/.test(snap.raw.join("\n")),
+			"adjacent skill preview must not emit forced RGB/256 backgrounds",
+		);
+
+		// 2. Navigate down to file-backed skill ("create-formal-verification-skill"): reads full SKILL.md from disk
+		modal.handleInput("\x1b[B");
+		snap = renderAt(118, 26);
+		assert.ok(snap.plain.includes("SKILL.md · create-formal-verification-skill"));
+		assert.ok(snap.plain.includes("Formal Verification Guide"));
+		assert.ok(!snap.plain.includes("Frontmatter summary that should be stripped"));
+		assert.ok(snap.plain.includes("Tab read · 0%"), "long skill should advertise scroll progress");
+
+		// 3. Peek-scroll from list focus using PageDown & Shift+Down without leaving list focus
+		modal.handleInput("\x1b[6~"); // PageDown
+		assert.equal(modal.getPickerFocus(), "list");
+		const afterPgDn = modal.getSkillPreviewScroll();
+		assert.ok(afterPgDn > 0, "PageDown should scroll adjacent preview from list focus");
+		modal.handleInput("\x1b[1;2B"); // Shift+Down
+		assert.ok(modal.getSkillPreviewScroll() > afterPgDn, "Shift+Down should peek-scroll preview");
+
+		// 4. Tab focuses preview pane; left row switches to unfocused ▌ marker; G scrolls to very end of file
+		modal.handleInput("\t");
+		assert.equal(modal.getPickerFocus(), "preview");
+		modal.handleInput("G");
+		snap = renderAt(118, 26);
+		assert.ok(snap.plain.includes("▌"), "left list should show unfocused ▌ marker while preview is focused");
+		assert.ok(
+			snap.plain.includes("END_OF_FULL_SKILL_CONTENT_MARKER"),
+			"scrolling to bottom should reach the very end of SKILL.md",
+		);
+		assert.ok(snap.plain.includes("Esc list · 100%"), "bottom indicator should show 100%");
+
+		// 5. Space in preview focus toggles the skill in the preset; g returns to top and shows ● In preset
+		modal.handleInput(" ");
+		modal.handleInput("g");
+		assert.equal(modal.getSkillPreviewScroll(), 0);
+		snap = renderAt(118, 26);
+		assert.ok(snap.plain.includes("● In preset"), "Space in preview should toggle skill into preset");
+
+		// 6. Esc in preview focus returns to list without closing picker
+		modal.handleInput("\x1b");
+		assert.equal(modal.getView(), "picker");
+		assert.equal(modal.getPickerFocus(), "list");
+
+		// 7. Mouse wheel over right pane scrolls preview; clicking right pane focuses preview; clicking sort pill returns to list
+		const rightX = 80;
+		const midY = 12;
+		modal.handleMouse({ type: "wheel", wheelDelta: 1, x: rightX, y: midY });
+		assert.ok(modal.getSkillPreviewScroll() > 0, "mouse wheel over preview should scroll content");
+		modal.handleMouse({ type: "click", button: "left", x: rightX, y: midY });
+		assert.equal(modal.getPickerFocus(), "preview", "clicking right panel should focus preview");
+		const sortY = snap.raw.findIndex((l) => stripAnsi(l).includes("Group (^S)"));
+		const sortX = stripAnsi(snap.raw[sortY]!).indexOf("Group (^S)") + 2;
+		modal.handleMouse({ type: "click", button: "left", x: sortX, y: sortY });
+		assert.equal(modal.getPickerFocus(), "list", "clicking left toolbar should return focus to list");
+
+		// Switch back to Group sort so cursor order is predictable, then verify moving cursor resets scroll & handles missing file
+		modal.handleInput("\x13"); // Ctrl+S -> group
+		modal.handleInput("\x1b[B"); // create-formal-verification-skill
+		modal.handleInput("\x1b[6~"); // scroll down
+		assert.ok(modal.getSkillPreviewScroll() > 0);
+		modal.handleInput("\x1b[B"); // move to missing-file-skill
+		snap = renderAt(118, 26);
+		assert.equal(modal.getSkillPreviewScroll(), 0, "switching skills must reset preview scroll to 0");
+		assert.ok(snap.plain.includes("(Could not read skill file)"), "missing SKILL.md should show clean fallback");
+
+		// 8. Minimum split width (88 cols): left footer stays intact (no truncated Esc) and badges wrap cleanly
+		modal.handleInput("\x1b[A"); // back to create-formal-verification-skill (selected)
+		snap = renderAt(88, 24);
+		assert.ok(snap.plain.includes("Apply (Enter) · Esc"), "88-col split footer should keep Apply · Esc intact");
+		assert.ok(snap.plain.includes("● In preset"), "long skill name should wrap badges cleanly without clipping");
+
+		// 9. Narrow terminal fallback (< 88 cols): single-pane picker, Tab does not trap focus in hidden preview
+		snap = renderAt(76, 22);
+		assert.ok(!snap.plain.includes("SKILL.md · "), "narrow terminal should fall back to single-pane picker");
+		assert.ok(snap.plain.includes("Apply (Enter) · Cancel (Esc)"));
+		assert.equal(modal.getPickerFocus(), "list");
+		modal.handleInput("\t");
+		assert.equal(modal.getPickerFocus(), "list", "Tab on narrow single-pane picker must not focus hidden preview");
+
+		// Apply selected skill and verify it persisted into the preset draft
+		modal.handleInput("\r");
+		assert.equal(modal.getView(), "form");
+		assert.deepEqual(modal.getDraft().skills, ["create-formal-verification-skill"]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

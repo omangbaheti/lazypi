@@ -119,6 +119,7 @@ export function getFilteredExtensions(
 export function readSkillMarkdownBody(
 	filePath: string,
 	cache: Map<string, string>,
+	maxBytes = 262144,
 ): string | undefined {
 	if (!filePath) return undefined;
 	const cached = cache.get(filePath);
@@ -128,7 +129,7 @@ export function readSkillMarkdownBody(
 		cache.set(filePath, cached);
 		return cached;
 	}
-	const raw = readFileHead(filePath, 65536);
+	const raw = readFileHead(filePath, maxBytes);
 	if (raw === undefined) return undefined;
 	const normalized = normalizeLineEndings(stripUtf8Bom(raw));
 	// Strip leading YAML frontmatter (`--- ... ---`) so the reader jumps straight to the skill content

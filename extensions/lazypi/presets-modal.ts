@@ -8,7 +8,18 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { PALETTE, fillRow, padRight, paint, renderBoxPane, renderInputText } from "./ansi.ts";
+import {
+	PALETTE,
+	fillRow,
+	joinColumns,
+	padRight,
+	paint,
+	renderBoxPane,
+	renderInputText,
+	wrapPlain,
+} from "./ansi.ts";
+import { readSkillMarkdownBody } from "./extensions-pane.ts";
+import { TranscriptMarkdownRenderer } from "./markdown.ts";
 import {
 	ALL_THINKING_LEVELS,
 	clampThinkingLevel,
@@ -23,7 +34,8 @@ import {
 	prevCodePointIndex,
 } from "./prompt-input.ts";
 import { GROUP_COLOR_PALETTE } from "./skill-groups.ts";
-import { getGlyphs } from "./terminal.ts";
+import { formatSkillStateLabel } from "./supi-skills-store.ts";
+import { getGlyphs, normalizeLineEndings } from "./terminal.ts";
 import type {
 	PresetConfigScope,
 	PresetModelOption,
@@ -35,6 +47,8 @@ import type {
 export interface PresetSkillChoice {
 	name: string;
 	description: string;
+	filePath?: string;
+	content?: string;
 	group?: string;
 	groupColor?: string;
 	enabled: boolean;
@@ -56,6 +70,8 @@ export interface PresetMcpChoice {
 
 export interface PresetsModalDeps {
 	store: SubagentPresetStore;
+	markdown?: TranscriptMarkdownRenderer;
+	skillContentCache?: Map<string, string>;
 	getAvailableModels(): PresetModelOption[];
 	getAvailableSkills(): PresetSkillChoice[];
 	getAvailableTools(): PresetToolChoice[];
@@ -101,6 +117,8 @@ interface PickerRowItem {
 	id: string;
 	label: string;
 	detail: string;
+	filePath?: string;
+	content?: string;
 	group?: string;
 	groupColor?: string;
 	state?: SkillInvocationState;
@@ -193,14 +211,33 @@ export class PresetsModalController {
 	private pickerScroll = 0;
 	private pickerSelected = new Set<string>();
 	private skillsSortMode: "group" | "alpha" = "group";
+	private pickerFocus: "list" | "preview" = "list";
+	private splitPreviewVisible = true;
+	private skillPreviewScroll = 0;
+	private lastSkillPreviewKey = "";
+	private lastSkillPreviewMaxScroll = 0;
+	private lastSkillPreviewViewportH = 12;
+	private fallbackMarkdown: TranscriptMarkdownRenderer | undefined;
+	private readonly fallbackSkillCache = new Map<string, string>();
 
 	// Mouse hit-testing state from most recent composite()
 	private modalBounds: { x: number; y: number; width: number; height: number } | undefined;
+	private previewBounds: { x: number; y: number; width: number; height: number } | undefined;
 	private hitRegions: ModalHitRegion[] = [];
 	private cursorVisible = true;
 
 	constructor(deps: PresetsModalDeps) {
 		this.deps = deps;
+	}
+
+	private getMarkdownRenderer(): TranscriptMarkdownRenderer {
+		if (this.deps.markdown) return this.deps.markdown;
+		if (!this.fallbackMarkdown) this.fallbackMarkdown = new TranscriptMarkdownRenderer();
+		return this.fallbackMarkdown;
+	}
+
+	private getSkillContentCache(): Map<string, string> {
+		return this.deps.skillContentCache ?? this.fallbackSkillCache;
 	}
 
 	isOpen(): boolean {
@@ -217,6 +254,14 @@ export class PresetsModalController {
 
 	getPickerKind(): PickerKind {
 		return this.pickerKind;
+	}
+
+	getPickerFocus(): "list" | "preview" {
+		return this.pickerFocus;
+	}
+
+	getSkillPreviewScroll(): number {
+		return this.skillPreviewScroll;
 	}
 
 	getDraft(): Readonly<SubagentPreset> {
@@ -264,8 +309,12 @@ export class PresetsModalController {
 		this.confirmDeleteName = undefined;
 		this.formError = undefined;
 		this.formNote = undefined;
+		this.pickerFocus = "list";
+		this.splitPreviewVisible = true;
+		this.skillPreviewScroll = 0;
 		this.hitRegions = [];
 		this.modalBounds = undefined;
+		this.previewBounds = undefined;
 	}
 
 	private findModelOption(modelStr: string): PresetModelOption | undefined {
@@ -350,6 +399,11 @@ export class PresetsModalController {
 		this.pickerQuery = "";
 		this.pickerCursor = 0;
 		this.pickerScroll = 0;
+		this.pickerFocus = "list";
+		this.splitPreviewVisible = true;
+		this.skillPreviewScroll = 0;
+		this.lastSkillPreviewKey = "";
+		this.lastSkillPreviewMaxScroll = 0;
 		this.pickerSelected = new Set(
 			kind === "skills"
 				? this.draft.skills
@@ -433,6 +487,8 @@ export class PresetsModalController {
 					id: s.name,
 					label: s.name,
 					detail: s.description || "skill",
+					filePath: s.filePath,
+					content: s.content,
 					group,
 					groupColor: resolveSkillGroupColor(group, s.groupColor),
 					state: s.state ?? (s.enabled ? "enabled" : "disabled"),
@@ -895,8 +951,96 @@ export class PresetsModalController {
 		}
 	}
 
+	private scrollSkillPreview(delta: number): void {
+		this.skillPreviewScroll = Math.max(
+			0,
+			Math.min(this.lastSkillPreviewMaxScroll, this.skillPreviewScroll + delta),
+		);
+	}
+
 	private handlePickerInput(data: string, ch: string | undefined): void {
 		const rows = this.getPickerRows();
+
+		// Skills picker adjacent preview focus & scrolling
+		if (this.pickerKind === "skills") {
+			if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
+				if (this.splitPreviewVisible) {
+					this.pickerFocus = this.pickerFocus === "list" ? "preview" : "list";
+				}
+				return;
+			}
+			const pageStep = Math.max(4, this.lastSkillPreviewViewportH - 2);
+			if (this.splitPreviewVisible && matchesKey(data, "pageDown")) {
+				this.scrollSkillPreview(pageStep);
+				return;
+			}
+			if (this.splitPreviewVisible && matchesKey(data, "pageUp")) {
+				this.scrollSkillPreview(-pageStep);
+				return;
+			}
+
+			if (this.pickerFocus === "preview") {
+				if (matchesKey(data, "escape") || matchesKey(data, "left") || ch === "h") {
+					this.pickerFocus = "list";
+					return;
+				}
+				if (ch === "j" || matchesKey(data, "down") || matchesKey(data, "ctrl+n")) {
+					this.scrollSkillPreview(1);
+					return;
+				}
+				if (ch === "k" || matchesKey(data, "up") || matchesKey(data, "ctrl+p")) {
+					this.scrollSkillPreview(-1);
+					return;
+				}
+				if (ch === "J" || matchesKey(data, "shift+down")) {
+					this.scrollSkillPreview(pageStep);
+					return;
+				}
+				if (ch === "K" || matchesKey(data, "shift+up")) {
+					this.scrollSkillPreview(-pageStep);
+					return;
+				}
+				if (matchesKey(data, "ctrl+d")) {
+					this.scrollSkillPreview(Math.max(3, Math.floor(this.lastSkillPreviewViewportH / 2)));
+					return;
+				}
+				if (matchesKey(data, "ctrl+u")) {
+					this.scrollSkillPreview(-Math.max(3, Math.floor(this.lastSkillPreviewViewportH / 2)));
+					return;
+				}
+				if (ch === "g" || matchesKey(data, "home")) {
+					this.skillPreviewScroll = 0;
+					return;
+				}
+				if (ch === "G" || matchesKey(data, "end")) {
+					this.skillPreviewScroll = this.lastSkillPreviewMaxScroll;
+					return;
+				}
+				if (ch === " ") {
+					const sel = rows[Math.min(this.pickerCursor, Math.max(0, rows.length - 1))];
+					if (sel) {
+						if (this.pickerSelected.has(sel.id)) this.pickerSelected.delete(sel.id);
+						else this.pickerSelected.add(sel.id);
+					}
+					return;
+				}
+				if (matchesKey(data, "enter") || data === "\r") {
+					this.commitPicker();
+					return;
+				}
+				return;
+			}
+
+			// Allow peeking down/up the adjacent skill preview without leaving search/list focus
+			if (matchesKey(data, "shift+down")) {
+				this.scrollSkillPreview(3);
+				return;
+			}
+			if (matchesKey(data, "shift+up")) {
+				this.scrollSkillPreview(-3);
+				return;
+			}
+		}
 
 		if (matchesKey(data, "escape")) {
 			this.view = "form";
@@ -1020,6 +1164,18 @@ export class PresetsModalController {
 				this.moveFormField(delta);
 				return { handled: true, render: true };
 			}
+			if (
+				this.view === "picker" &&
+				this.pickerKind === "skills" &&
+				this.previewBounds &&
+				event.x >= this.previewBounds.x &&
+				event.x < this.previewBounds.x + this.previewBounds.width &&
+				event.y >= this.previewBounds.y &&
+				event.y < this.previewBounds.y + this.previewBounds.height
+			) {
+				this.scrollSkillPreview(delta * 3);
+				return { handled: true, render: true };
+			}
 			const rows = this.getPickerRows();
 			if (rows.length > 0) {
 				this.pickerCursor = Math.max(0, Math.min(rows.length - 1, this.pickerCursor + delta));
@@ -1069,7 +1225,87 @@ export class PresetsModalController {
 		this.cursorVisible = cursorVisible;
 		this.hitRegions = [];
 
+		// Split-pane Skills picker with full adjacent SKILL.md preview on terminals >= 88 cols
+		if (this.view === "picker" && this.pickerKind === "skills" && totalWidth >= 88) {
+			const items = this.getPickerRows();
+			const modalW = Math.max(
+				84,
+				Math.min(totalWidth - 4, Math.min(156, Math.max(104, Math.floor(totalWidth * 0.92)))),
+			);
+			const modalH = Math.max(
+				14,
+				Math.min(termHeight - 4, Math.max(20, Math.floor(termHeight * 0.84))),
+			);
+			const leftW = Math.max(36, Math.min(48, Math.round(modalW * 0.37)));
+			const rightW = Math.max(36, modalW - leftW - 1);
+			const startRow = Math.max(1, Math.floor((termHeight - modalH) / 2));
+			const startCol = Math.max(2, Math.floor((totalWidth - modalW) / 2));
+			const bodyH = Math.max(4, modalH - 2);
+			const rightStartX = startCol + leftW + 1;
+
+			this.modalBounds = { x: startCol, y: startRow, width: modalW, height: modalH };
+			this.previewBounds = { x: rightStartX, y: startRow, width: rightW, height: modalH };
+			this.splitPreviewVisible = true;
+
+			// Base pane focus hit regions (registered first so interactive rows take priority)
+			this.hitRegions.push(
+				{
+					x: startCol,
+					y: startRow,
+					width: leftW,
+					height: modalH,
+					onClick: () => {
+						this.pickerFocus = "list";
+					},
+				},
+				{
+					x: rightStartX,
+					y: startRow,
+					width: rightW,
+					height: modalH,
+					onClick: () => {
+						this.pickerFocus = "preview";
+					},
+				},
+			);
+
+			const leftBody = this.renderPickerBody(
+				leftW - 2,
+				bodyH,
+				startCol + 1,
+				startRow + 1,
+				items,
+				true,
+			);
+			const selectedSkill =
+				items.length > 0
+					? items[Math.max(0, Math.min(this.pickerCursor, items.length - 1))]
+					: undefined;
+			const leftBox = renderBoxPane({
+				title: "Preset · Skills",
+				rightLabel: this.pickerFocus === "list" ? "Space · Tab" : "Tab list",
+				width: leftW,
+				height: modalH,
+				focused: this.pickerFocus === "list",
+				lines: leftBody,
+			});
+			const rightBox = this.renderSkillPreviewBox(selectedSkill, rightW, modalH);
+			const combined = joinColumns(leftBox, rightBox, leftW, rightW, 1);
+
+			for (let i = 0; i < combined.length; i++) {
+				const r = startRow + i;
+				if (r >= 0 && r < screen.length) {
+					screen[r] = compositeTuiLine(screen[r]!, combined[i]!, startCol, modalW, totalWidth);
+				}
+			}
+			return;
+		}
+
+		this.previewBounds = undefined;
+		this.splitPreviewVisible = false;
+		if (this.pickerFocus !== "list") this.pickerFocus = "list";
 		const modalW = Math.max(44, Math.min(totalWidth - 4, 92));
+		const pickerItems = this.view === "picker" ? this.getPickerRows() : undefined;
 		let targetH: number;
 		if (this.view === "form") {
 			targetH = 24;
@@ -1077,7 +1313,7 @@ export class PresetsModalController {
 			const count = this.deps.store.getAll().length;
 			targetH = count === 0 ? 11 : Math.min(24, Math.max(12, count + 8));
 		} else {
-			const count = this.getPickerRows().length;
+			const count = pickerItems?.length ?? 0;
 			const extra = this.pickerKind === "skills" && this.skillsSortMode === "group" ? 9 : 6;
 			targetH = Math.min(24, Math.max(11, count + extra));
 		}
@@ -1118,7 +1354,7 @@ export class PresetsModalController {
 				this.pickerKind === "model"
 					? "Enter · Esc"
 					: "Space · Enter · Esc";
-			bodyLines = this.renderPickerBody(innerW, bodyH, bodyOriginX, bodyOriginY);
+			bodyLines = this.renderPickerBody(innerW, bodyH, bodyOriginX, bodyOriginY, pickerItems, false);
 		}
 
 		const box = renderBoxPane({
@@ -1620,14 +1856,133 @@ export class PresetsModalController {
 		return rows.slice(0, bodyH);
 	}
 
+	private renderSkillPreviewBox(
+		item: PickerRowItem | undefined,
+		width: number,
+		height: number,
+	): string[] {
+		const innerW = Math.max(12, width - 2);
+		const viewportH = Math.max(1, height - 2);
+		const previewFocused = this.pickerFocus === "preview";
+		const skillKey = item ? `${item.id}:${item.filePath ?? ""}:${item.content ? item.content.length : 0}` : "";
+		if (skillKey !== this.lastSkillPreviewKey) {
+			this.lastSkillPreviewKey = skillKey;
+			this.skillPreviewScroll = 0;
+		}
+
+		const lines: string[] = [];
+		if (!item) {
+			lines.push(paint("  No matching skill selected.", PALETTE.inkMuted));
+		} else {
+			const isSelected = this.pickerSelected.has(item.id);
+			const st = item.state ?? "enabled";
+			const stGlyph = st === "enabled" ? "●" : st === "model-disabled" ? getGlyphs().modelOff : "○";
+			const stColor =
+				st === "enabled"
+					? PALETTE.success
+					: st === "model-disabled"
+						? PALETTE.accent
+						: PALETTE.danger;
+			const statusBadge = paint(`${stGlyph} ${formatSkillStateLabel(st)}`, stColor, PALETTE.bold);
+			const grpName = item.group ?? "local";
+			const grpColor = item.groupColor ?? resolveSkillGroupColor(grpName);
+			const groupBadge = paint(`● ${grpName}`, grpColor, PALETTE.bold);
+			const pickedBadge = isSelected ? paint("● In preset", PALETTE.success, PALETTE.bold) : "";
+
+			const metaBadges = [statusBadge, groupBadge, pickedBadge].filter(Boolean).join("  ");
+			const combinedHeader = `  ${paint(item.label, PALETTE.ink, PALETTE.bold)}  ${metaBadges}`;
+			if (visibleWidth(combinedHeader) <= innerW) {
+				lines.push(combinedHeader);
+			} else {
+				lines.push(`  ${paint(item.label, PALETTE.ink, PALETTE.bold)}`, `  ${metaBadges}`);
+			}
+
+			if (item.detail && item.detail !== "skill" && !item.isUnavailable) {
+				for (const dl of wrapPlain(item.detail, Math.max(12, innerW - 4))) {
+					lines.push(`  ${paint(dl, PALETTE.inkMuted)}`);
+				}
+			}
+
+			if (item.filePath) {
+				lines.push(
+					`  ${paint("Path ", PALETTE.inkMuted)}${paint(truncateToWidth(item.filePath, Math.max(10, innerW - 9), "…"), PALETTE.inkMuted)}`,
+				);
+			}
+
+			let bodyText: string | undefined;
+			if (item.content !== undefined) {
+				const normalized = normalizeLineEndings(item.content);
+				const stripped = normalized.replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
+				bodyText = stripped || normalized.trim();
+			} else if (item.filePath) {
+				bodyText = readSkillMarkdownBody(item.filePath, this.getSkillContentCache());
+			}
+
+			lines.push(paint("─".repeat(innerW), PALETTE.border));
+			if (bodyText) {
+				const renderedMd = this.getMarkdownRenderer().render(bodyText, innerW, 2);
+				lines.push(...renderedMd);
+			} else {
+				lines.push(
+					paint(
+						item.isUnavailable
+							? "  (Saved skill — not currently discovered)"
+							: item.filePath
+								? "  (Could not read skill file)"
+								: "  (No SKILL.md file path available)",
+						PALETTE.inkMuted,
+					),
+				);
+			}
+		}
+
+		const maxScroll = Math.max(0, lines.length - viewportH);
+		this.lastSkillPreviewMaxScroll = maxScroll;
+		this.lastSkillPreviewViewportH = viewportH;
+		this.skillPreviewScroll = Math.max(0, Math.min(maxScroll, this.skillPreviewScroll));
+
+		const visibleLines = lines.slice(this.skillPreviewScroll, this.skillPreviewScroll + viewportH);
+		const pct =
+			maxScroll > 0 ? `${Math.round((this.skillPreviewScroll / maxScroll) * 100)}%` : undefined;
+		const bottomMeta = previewFocused
+			? pct
+				? `Esc list · ${pct}`
+				: "Esc list"
+			: pct
+				? `Tab read · ${pct}`
+				: undefined;
+		const rightHint = previewFocused
+			? width >= 58
+				? "j/k · PgUp/Dn · Space"
+				: "j/k · Space"
+			: width >= 52
+				? "PgUp/Dn · Tab"
+				: "Tab";
+
+		return renderBoxPane({
+			title: item ? `SKILL.md · ${item.label}` : "SKILL.md",
+			rightLabel: rightHint,
+			bottomRight: bottomMeta
+				? paint(bottomMeta, previewFocused ? PALETTE.accent : PALETTE.inkMuted)
+				: undefined,
+			width,
+			height,
+			focused: previewFocused,
+			lines: visibleLines,
+		});
+	}
+
 	private renderPickerBody(
 		innerW: number,
 		bodyH: number,
 		originX: number,
 		originY: number,
+		precomputedItems?: readonly PickerRowItem[],
+		compactForSplit = false,
 	): string[] {
 		const g = getGlyphs();
-		const items = this.getPickerRows();
+		const items = precomputedItems ?? this.getPickerRows();
+		const listFocused = !(compactForSplit && this.pickerFocus === "preview");
 		const rows: string[] = [];
 
 		// Row 0: Minimal search bar
@@ -1636,8 +1991,8 @@ export class PresetsModalController {
 				? "Search or type provider/model…"
 				: "Search…";
 		const filterLeft =
-			` ${paint(g.promptChevron, PALETTE.accent, PALETTE.bold)} ` +
-			renderInputText(this.pickerQuery, filterPlaceholder, true, this.cursorVisible);
+			` ${paint(g.promptChevron, listFocused ? PALETTE.accent : PALETTE.inkMuted, PALETTE.bold)} ` +
+			renderInputText(this.pickerQuery, filterPlaceholder, listFocused, this.cursorVisible);
 		const sortPillRaw =
 			this.pickerKind === "skills"
 				? this.skillsSortMode === "group"
@@ -1661,6 +2016,7 @@ export class PresetsModalController {
 				width: sortPillRaw.length,
 				height: 1,
 				onClick: () => {
+					this.pickerFocus = "list";
 					this.skillsSortMode = this.skillsSortMode === "group" ? "alpha" : "group";
 					this.pickerCursor = 0;
 					this.pickerScroll = 0;
@@ -1761,6 +2117,7 @@ export class PresetsModalController {
 						width: innerW,
 						height: 1,
 						onClick: () => {
+							this.pickerFocus = "list";
 							this.toggleSkillGroupIds(row.itemIds);
 						},
 					});
@@ -1782,11 +2139,14 @@ export class PresetsModalController {
 				const detailPlain = stateHint ? `${stateHint} · ${item.detail}` : item.detail;
 
 				const indent = this.skillsSortMode === "group" ? "   " : "  ";
-				if (isSel) {
+				if (isSel && listFocused) {
 					const left = `${indent}${checkMark} ▪ ${item.label}`;
 					const budget = Math.max(8, innerW - visibleWidth(left) - 3);
-					const rightLabel =
-						this.skillsSortMode === "alpha"
+					const rightLabel = compactForSplit
+						? this.skillsSortMode === "alpha"
+							? grpLabel
+							: stateHint
+						: this.skillsSortMode === "alpha"
 							? `${grpLabel}${detailPlain ? ` · ${detailPlain}` : ""}`
 							: detailPlain;
 					const right = rightLabel ? `${truncateToWidth(rightLabel, budget, "…")} ` : "";
@@ -1796,15 +2156,26 @@ export class PresetsModalController {
 						? paint(checkMark, PALETTE.success, PALETTE.bold)
 						: paint(checkMark, PALETTE.inkMuted);
 					const dotStyled = paint("▪", grpColor);
-					const lblStyled = item.isUnavailable
-						? paint(item.label, PALETTE.inkMuted)
-						: isChecked
-							? paint(item.label, PALETTE.ink, PALETTE.bold)
-							: paint(item.label, PALETTE.ink);
-					const left = `${indent}${markStyled} ${dotStyled} ${lblStyled}`;
+					const lblStyled = isSel
+						? paint(item.label, PALETTE.accent, PALETTE.bold)
+						: item.isUnavailable
+							? paint(item.label, PALETTE.inkMuted)
+							: isChecked
+								? paint(item.label, PALETTE.ink, PALETTE.bold)
+								: paint(item.label, PALETTE.ink);
+					const rowLead = isSel
+						? `${paint("▌", PALETTE.accent)}${indent.slice(1)}`
+						: indent;
+					const left = `${rowLead}${markStyled} ${dotStyled} ${lblStyled}`;
 					const budget = Math.max(8, innerW - visibleWidth(left) - 3);
 					let right = "";
-					if (this.skillsSortMode === "alpha" && budget >= grpLabel.length + 2) {
+					if (compactForSplit) {
+						if (this.skillsSortMode === "alpha" && budget >= grpLabel.length + 1) {
+							right = `${paint(grpLabel, grpColor)} `;
+						} else if (stateHint && budget >= stateHint.length + 1) {
+							right = paint(`${stateHint} `, PALETTE.inkMuted);
+						}
+					} else if (this.skillsSortMode === "alpha" && budget >= grpLabel.length + 2) {
 						const rem = budget - grpLabel.length - 3;
 						const descPart =
 							detailPlain && rem >= 8
@@ -1823,6 +2194,7 @@ export class PresetsModalController {
 					width: innerW,
 					height: 1,
 					onClick: () => {
+						this.pickerFocus = "list";
 						this.pickerCursor = itemIdx;
 						if (this.pickerSelected.has(item.id)) this.pickerSelected.delete(item.id);
 						else this.pickerSelected.add(item.id);
@@ -1904,10 +2276,14 @@ export class PresetsModalController {
 			// Footer action row (clean text actions without bracket clutter)
 			const footerY = originY + rows.length;
 			const applyBtn = "Apply (Enter)";
-			const backBtn = "Cancel (Esc)";
+			const backBtn = compactForSplit && innerW < 42 ? "Esc" : "Cancel (Esc)";
 			const footerHint =
 				this.pickerKind === "skills"
-					? "Space toggle · ^G group · ^S sort "
+					? compactForSplit && innerW < 38
+						? "^G · ^S "
+						: compactForSplit && innerW < 46
+							? "^G grp · ^S sort "
+							: "Space toggle · ^G group · ^S sort "
 					: "Space toggle · ^A all ";
 			rows.push(
 				fillRow(
