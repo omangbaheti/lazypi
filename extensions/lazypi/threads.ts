@@ -547,14 +547,37 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 		}
 	}
 
-	// 2. Index discovered subagent links by normalized child session path
+	// 2. Index discovered subagent links by normalized child session path.
+	// When forked child sessions contain copied subagent entries from an ancestor, prefer the
+	// earliest-created parent session (the original launcher) on equal modifiedMs so forks never
+	// steal their parent's subagents.
+	const sessionCreatedByPath = new Map<string, number>();
+	for (const s of options.sessions) {
+		const norm = normalizeThreadPath(s.path);
+		if (!norm) continue;
+		const createdMs = s.created instanceof Date ? s.created.getTime() : Number(s.created) || 0;
+		sessionCreatedByPath.set(norm, createdMs);
+	}
 	const subagentByPath = new Map<string, DiscoveredSubagentLink>();
 	for (const link of options.subagentLinks ?? []) {
 		const norm = normalizeThreadPath(link.sessionPath);
 		if (!norm) continue;
+		const parentNorm = normalizeThreadPath(link.parentSessionPath);
 		const prev = subagentByPath.get(norm);
-		if (!prev || link.modifiedMs >= prev.modifiedMs) {
-			subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: normalizeThreadPath(link.parentSessionPath) });
+		if (!prev) {
+			subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
+			continue;
+		}
+		if (link.modifiedMs > prev.modifiedMs) {
+			subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
+			continue;
+		}
+		if (link.modifiedMs === prev.modifiedMs && parentNorm && parentNorm !== prev.parentSessionPath) {
+			const candCreated = sessionCreatedByPath.get(parentNorm) ?? Number.POSITIVE_INFINITY;
+			const prevCreated = sessionCreatedByPath.get(prev.parentSessionPath) ?? Number.POSITIVE_INFINITY;
+			if (candCreated < prevCreated) {
+				subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
+			}
 		}
 	}
 
@@ -1133,7 +1156,7 @@ export function createFreshThreadSession(options: {
 	}
 }
 
-/** Filter and flatten ThreadNodes for Active vs History view (honoring collapsed parent subtrees). */
+/** Filter and flatten ThreadNodes for Active vs History view (preserving tree connectors and collapsed subtrees). */
 export function getVisibleThreadNodes(
 	nodes: readonly ThreadNode[],
 	filter: ThreadFilter,
@@ -1149,21 +1172,76 @@ export function getVisibleThreadNodes(
 			);
 	}
 
+	const activeNodes = nodes.filter((n) => !n.resolved);
+	if (activeNodes.length === 0) return [];
+
+	// Rebuild active tree connectors (depth, prefix, hasChildren, childCount) over unresolved nodes
+	// while preserving the exact recency-sorted sibling order from buildThreadTree().
+	const activeByPath = new Map<string, ThreadNode>();
+	for (const n of activeNodes) {
+		activeByPath.set(n.sessionPath, n);
+	}
+	const childrenByParent = new Map<string, ThreadNode[]>();
+	const roots: ThreadNode[] = [];
+	for (const n of activeNodes) {
+		const parentKey = n.parentSessionPath;
+		if (parentKey && parentKey !== n.sessionPath && activeByPath.has(parentKey)) {
+			const bucket = childrenByParent.get(parentKey) ?? [];
+			bucket.push(n);
+			childrenByParent.set(parentKey, bucket);
+		} else {
+			roots.push(n);
+		}
+	}
+
 	const out: ThreadNode[] = [];
-	let hiddenBelowDepth: number | null = null;
-	for (const node of nodes) {
-		if (hiddenBelowDepth !== null) {
-			if (node.depth > hiddenBelowDepth) continue;
-			hiddenBelowDepth = null;
+	const visited = new Set<string>();
+	const visit = (node: ThreadNode, depth: number, ancestorHasMore: boolean[], isLast: boolean) => {
+		if (visited.has(node.sessionPath)) return;
+		visited.add(node.sessionPath);
+
+		let prefix = "";
+		if (depth > 0) {
+			for (let i = 0; i < ancestorHasMore.length; i++) {
+				prefix += ancestorHasMore[i] ? "│ " : "  ";
+			}
+			prefix += isLast ? "└─" : "├─";
 		}
-		if (node.resolved) {
-			// Resolved nodes are hidden in Active view (and their resolved subtrees too)
-			continue;
+
+		const kids = (childrenByParent.get(node.sessionPath) ?? []).filter(
+			(k) => !visited.has(k.sessionPath),
+		);
+		const hasChildren = kids.length > 0;
+		const childCount = kids.length;
+
+		if (
+			node.depth === depth &&
+			node.prefix === prefix &&
+			node.hasChildren === hasChildren &&
+			node.childCount === childCount
+		) {
+			out.push(node);
+		} else {
+			out.push({
+				...node,
+				depth,
+				prefix,
+				hasChildren,
+				childCount,
+			});
 		}
-		out.push(node);
-		if (collapsedPaths?.has(node.sessionPath) && node.hasChildren) {
-			hiddenBelowDepth = node.depth;
+
+		if (collapsedPaths?.has(node.sessionPath) && hasChildren) {
+			return;
 		}
+		const nextAncestors = depth > 0 ? [...ancestorHasMore, !isLast] : [];
+		for (let i = 0; i < kids.length; i++) {
+			visit(kids[i]!, depth + 1, nextAncestors, i === kids.length - 1);
+		}
+	};
+
+	for (let i = 0; i < roots.length; i++) {
+		visit(roots[i]!, 0, [], i === roots.length - 1);
 	}
 	return out;
 }

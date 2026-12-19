@@ -25,6 +25,16 @@ test("buildForkTree constructs parent/child/sibling tree with prefixes and filte
 	assert.deepEqual(tree.map((n) => n.prefix + n.name), ["main-session", "├─ try-oauth", "│ └─ pkce-experiment", "└─ try-jwt"]);
 	assert.equal(tree[1]!.isCurrent, true);
 	assert.equal(tree[0]!.isCurrent, false);
+
+	// Subtree recency: when try-jwt is updated more recently than try-oauth's subtree, try-jwt moves ahead while preserving tree structure
+	const reordered = buildForkTree(
+		sessions.map((s) => (s.id === "s-b" ? { ...s, modified: t(25) } : s)),
+		{ currentSessionFile: "/sessions/fork-a.jsonl", currentSessionId: "s-a" },
+	);
+	assert.deepEqual(
+		reordered.map((n) => n.prefix + n.name),
+		["main-session", "├─ try-jwt", "└─ try-oauth", "  └─ pkce-experiment"],
+	);
 });
 
 test("loadForkPreviewCheckpoints and renameForkSession work on real Pi session files", () => {

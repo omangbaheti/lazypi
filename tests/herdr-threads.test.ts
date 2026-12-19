@@ -1102,3 +1102,100 @@ test("buildThreadTree always sorts roots and children by recency (newest first),
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("Recency sorting preserves multi-level tree connectors across resolved nodes and prevents forked children from stealing parent subagents", () => {
+	const makeSession = (
+		id: string,
+		path: string,
+		name: string,
+		createdMs: number,
+		modifiedMs: number,
+		parentSessionPath?: string,
+	): SessionInfo => ({
+		id,
+		path,
+		cwd: "/repo",
+		name,
+		firstMessage: name,
+		created: new Date(createdMs),
+		modified: new Date(modifiedMs),
+		messageCount: 2,
+		allMessagesText: "",
+		parentSessionPath,
+	});
+
+	const rootPath = "/s/root.jsonl";
+	const childOldWithHotGrandPath = "/s/child-a.jsonl";
+	const hotGrandPath = "/s/grand-hot.jsonl";
+	const childMidPath = "/s/child-b.jsonl";
+	const childResolvedLastPath = "/s/child-c-resolved.jsonl";
+	const subagentPath = "/s/sub-original.jsonl";
+
+	const resolvedParentPath = "/s/resolved-parent.jsonl";
+	const orphanActiveChildPath = "/s/active-child-of-resolved.jsonl";
+
+	const tree = buildThreadTree({
+		sessions: [
+			makeSession("root", rootPath, "Root", 100, 1000),
+			makeSession("child-a", childOldWithHotGrandPath, "Branch A", 200, 1500, rootPath),
+			makeSession("grand-hot", hotGrandPath, "Hot Grandchild", 300, 5000, childOldWithHotGrandPath),
+			makeSession("child-b", childMidPath, "Branch B", 250, 3000, rootPath),
+			makeSession("child-c", childResolvedLastPath, "Branch C Resolved", 260, 1100, rootPath),
+			makeSession("sub", subagentPath, "Orig Subagent", 150, 1600),
+			makeSession("res-parent", resolvedParentPath, "Resolved Parent", 100, 900),
+			makeSession("act-child", orphanActiveChildPath, "Promoted Child", 120, 2000, resolvedParentPath),
+		],
+		// Both root (created 100) and later fork child-b (created 250) contain the copied subagent entry at modifiedMs=1600
+		subagentLinks: [
+			{
+				parentSessionPath: childMidPath,
+				sessionPath: subagentPath,
+				name: "Orig Subagent",
+				status: "done",
+				createdMs: 150,
+				modifiedMs: 1600,
+			},
+			{
+				parentSessionPath: rootPath,
+				sessionPath: subagentPath,
+				name: "Orig Subagent",
+				status: "done",
+				createdMs: 150,
+				modifiedMs: 1600,
+			},
+		],
+		persisted: {
+			version: 1,
+			resolved: {
+				[childResolvedLastPath]: { resolvedAt: 6000 },
+				[resolvedParentPath]: { resolvedAt: 6100 },
+			},
+			metadata: {},
+		},
+		currentSessionFile: rootPath,
+		currentSessionId: "root",
+		currentCwd: "/repo",
+	});
+
+	const visible = getVisibleThreadNodes(tree, "active");
+	// Branch A rises above Branch B because its grandchild was active at 5000;
+	// Orig Subagent stays under Root (NOT stolen by Branch B);
+	// Resolved Branch C is excluded so Orig Subagent becomes the final child with `└─` (no dangling `├─`);
+	// Active child of Resolved Parent promotes cleanly to depth 0 root (no orphaned `└─`).
+	assert.deepEqual(
+		visible.map((n) => `${n.prefix}${n.name}`),
+		[
+			"Root",
+			"├─Branch A",
+			"│ └─Hot Grandchild",
+			"├─Branch B",
+			"└─Orig Subagent",
+			"Promoted Child",
+		],
+	);
+	assert.equal(visible[0]!.hasChildren, true);
+	assert.equal(visible[0]!.childCount, 3, "Root childCount should only count unresolved active children");
+	assert.equal(visible[3]!.hasChildren, false, "Branch B must not steal Root's subagent");
+	assert.equal(visible[5]!.depth, 0, "active child of a resolved parent promotes cleanly to root");
+	assert.equal(visible[5]!.prefix, "");
+});

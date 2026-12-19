@@ -52,8 +52,31 @@ export function buildForkTree(
 			childrenByParent.set(parentNorm, list);
 		}
 	}
+	const subtreeRecencyCache = new Map<string, number>();
+	const subtreeRecencyMs = (normPath: string, seen = new Set<string>()): number => {
+		if (subtreeRecencyCache.has(normPath)) return subtreeRecencyCache.get(normPath)!;
+		if (seen.has(normPath)) return 0;
+		seen.add(normPath);
+		const info = byPath.get(normPath);
+		if (!info) return 0;
+		let best = info.modified.getTime();
+		for (const child of childrenByParent.get(normPath) ?? []) {
+			best = Math.max(best, subtreeRecencyMs(normalizeSessionPath(child.path), seen));
+		}
+		subtreeRecencyCache.set(normPath, best);
+		return best;
+	};
+
 	for (const list of childrenByParent.values()) {
-		list.sort((a, b) => a.created.getTime() - b.created.getTime());
+		list.sort((a, b) => {
+			const ra = subtreeRecencyMs(normalizeSessionPath(a.path));
+			const rb = subtreeRecencyMs(normalizeSessionPath(b.path));
+			if (ra !== rb) return rb - ra;
+			const ma = a.modified.getTime();
+			const mb = b.modified.getTime();
+			if (ma !== mb) return mb - ma;
+			return b.created.getTime() - a.created.getTime();
+		});
 	}
 
 	const rootOf = (s: SessionInfo): string => {
@@ -86,19 +109,14 @@ export function buildForkTree(
 		rootGroups.set(r, arr);
 	}
 
-	const orderedRoots: string[] = [];
-	if (currentRoot && rootGroups.has(currentRoot)) {
-		orderedRoots.push(currentRoot);
-	}
-	const otherForkRoots = [...rootGroups.entries()]
-		.filter(([r, arr]) => r !== currentRoot && arr.length > 1)
+	const orderedRoots = [...rootGroups.entries()]
+		.filter(([r, arr]) => r === currentRoot || arr.length > 1)
 		.sort((a, b) => {
 			const aMod = Math.max(...a[1].map((x) => x.modified.getTime()));
 			const bMod = Math.max(...b[1].map((x) => x.modified.getTime()));
 			return bMod - aMod;
 		})
 		.map(([r]) => r);
-	orderedRoots.push(...otherForkRoots);
 
 	const nodes: ForkTreeNode[] = [];
 
