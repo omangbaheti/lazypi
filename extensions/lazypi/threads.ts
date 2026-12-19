@@ -460,6 +460,19 @@ function summarizeSessionLabel(info: Pick<SessionInfo, "name" | "firstMessage" |
 	return basename(info.path, ".jsonl") || "main";
 }
 
+function statSessionTimes(filePath: string): { createdMs?: number; modifiedMs?: number } {
+	try {
+		if (!filePath || !existsSync(filePath)) return {};
+		const st = statSync(filePath);
+		return {
+			createdMs: st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs,
+			modifiedMs: st.mtimeMs,
+		};
+	} catch {
+		return {};
+	}
+}
+
 export interface BuildThreadTreeOptions {
 	sessions: readonly SessionInfo[];
 	herdrSnapshot?: HerdrSnapshot | null;
@@ -615,7 +628,10 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 			isCurrent,
 			messageCount: s.messageCount,
 			createdMs: s.created instanceof Date ? s.created.getTime() : Number(s.created) || Date.now(),
-			modifiedMs: s.modified instanceof Date ? s.modified.getTime() : Number(s.modified) || Date.now(),
+			modifiedMs: Math.max(
+				s.modified instanceof Date ? s.modified.getTime() : Number(s.modified) || Date.now(),
+				sub?.modifiedMs ?? 0,
+			),
 			sourceCheckpointId: meta?.sourceCheckpointId,
 			summary: sub?.summary ?? resRec?.summary,
 		});
@@ -626,6 +642,7 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 		if (byPath.has(childNorm)) continue;
 		const resRec = persisted.resolved[childNorm];
 		const livePane = paneBySession.get(childNorm);
+		const fileTimes = statSessionTimes(childNorm);
 		const status: ThreadStatus = livePane
 			? mapHerdrStatus(livePane.agent_status)
 			: sub.status === "working"
@@ -650,8 +667,8 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 			workspaceId: livePane?.workspace_id,
 			isCurrent: Boolean(currentPath) && childNorm === currentPath,
 			messageCount: 0,
-			createdMs: sub.createdMs,
-			modifiedMs: sub.modifiedMs,
+			createdMs: sub.createdMs || fileTimes.createdMs || Date.now(),
+			modifiedMs: Math.max(sub.modifiedMs, fileTimes.modifiedMs ?? 0),
 			summary: sub.summary,
 		});
 	}
@@ -663,6 +680,7 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 		const resRec = persisted.resolved[norm];
 		const isCurrent = Boolean(currentPath) && norm === currentPath;
 		const parentNorm = normalizeThreadPath(meta?.parentSessionPath);
+		const fileTimes = statSessionTimes(norm);
 		byPath.set(norm, {
 			sessionPath: norm,
 			id: norm,
@@ -686,8 +704,8 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 			workspaceId: livePane.workspace_id,
 			isCurrent,
 			messageCount: 0,
-			createdMs: Date.now(),
-			modifiedMs: Date.now(),
+			createdMs: fileTimes.createdMs ?? Date.now(),
+			modifiedMs: fileTimes.modifiedMs ?? Date.now(),
 			sourceCheckpointId: meta?.sourceCheckpointId,
 		});
 	}
@@ -721,8 +739,7 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 		});
 	}
 
-	// 7. Build parent -> children adjacency and emit DFS forest
-	// Prioritize roots containing the current thread or live panes first
+	// 7. Build parent -> children adjacency and emit DFS forest strictly sorted by recency
 	const childrenByParent = new Map<string, RawThreadRecord[]>();
 	const roots: RawThreadRecord[] = [];
 
@@ -758,47 +775,77 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 		return false;
 	};
 
-	const statusRank = (r: RawThreadRecord): number => {
-		if (r.isCurrent) return 0;
-		if (r.status === "blocked") return 1;
-		if (r.status === "working") return 2;
-		if (r.paneId) return 3;
-		if (r.kind === "fork") return 4;
-		return 5;
+	const hasLivePaneCache = new Map<string, boolean>();
+	const hasLivePane = (path: string, seen = new Set<string>()): boolean => {
+		if (hasLivePaneCache.has(path)) return hasLivePaneCache.get(path)!;
+		if (seen.has(path)) return false;
+		seen.add(path);
+		const rec = byPath.get(path);
+		if (!rec) return false;
+		if (rec.paneId) {
+			hasLivePaneCache.set(path, true);
+			return true;
+		}
+		for (const c of childrenByParent.get(path) ?? []) {
+			if (hasLivePane(c.sessionPath, seen)) {
+				hasLivePaneCache.set(path, true);
+				return true;
+			}
+		}
+		hasLivePaneCache.set(path, false);
+		return false;
 	};
 
-	// Sort roots: active lineage containing current first, then live panes, then most recently active
-	roots.sort((a, b) => {
-		const ca = containsCurrent(a.sessionPath) ? 0 : 1;
-		const cb = containsCurrent(b.sessionPath) ? 0 : 1;
-		if (ca !== cb) return ca - cb;
-		const la = a.paneId ? 0 : 1;
-		const lb = b.paneId ? 0 : 1;
-		if (la !== lb) return la - lb;
-		return b.modifiedMs - a.modifiedMs;
-	});
+	const activeRecencyCache = new Map<string, number>();
+	const activeRecencyMs = (path: string, seen = new Set<string>()): number => {
+		if (activeRecencyCache.has(path)) return activeRecencyCache.get(path)!;
+		if (seen.has(path)) return 0;
+		seen.add(path);
+		const rec = byPath.get(path);
+		if (!rec) return 0;
+		let best = rec.modifiedMs;
+		for (const c of childrenByParent.get(path) ?? []) {
+			// Ignore hidden resolved children when ranking an unresolved lineage in Active view
+			if (!rec.resolved && c.resolved) continue;
+			best = Math.max(best, activeRecencyMs(c.sessionPath, seen));
+		}
+		activeRecencyCache.set(path, best);
+		return best;
+	};
+
+	const compareByRecency = (a: RawThreadRecord, b: RawThreadRecord): number => {
+		const ra = activeRecencyMs(a.sessionPath);
+		const rb = activeRecencyMs(b.sessionPath);
+		if (ra !== rb) return rb - ra;
+		if (a.modifiedMs !== b.modifiedMs) return b.modifiedMs - a.modifiedMs;
+		if (a.createdMs !== b.createdMs) return b.createdMs - a.createdMs;
+		return a.name.localeCompare(b.name);
+	};
+
+	// Always sort both root lineages and child threads newest-first by recency
+	roots.sort(compareByRecency);
 
 	for (const bucket of childrenByParent.values()) {
-		bucket.sort((a, b) => {
-			const ra = statusRank(a);
-			const rb = statusRank(b);
-			if (ra !== rb) return ra - rb;
-			return a.createdMs - b.createdMs || a.name.localeCompare(b.name);
-		});
+		bucket.sort(compareByRecency);
 	}
 
 	// Keep the current lineage + any live Herdr pane lineages + recent unresolved roots
 	const keepRoot = (r: RawThreadRecord): boolean => {
 		if (containsCurrent(r.sessionPath)) return true;
-		if (r.paneId) return true;
+		if (hasLivePane(r.sessionPath)) return true;
 		const kids = childrenByParent.get(r.sessionPath) ?? [];
-		if (kids.some((k) => Boolean(k.paneId) || !k.resolved)) return true;
+		if (kids.some((k) => !k.resolved)) return true;
 		return !r.resolved;
 	};
 
 	const activeRoots = roots.filter(keepRoot);
 	const resolvedRoots = roots.filter((r) => !keepRoot(r));
-	const orderedRoots = [...activeRoots.slice(0, 12), ...resolvedRoots.slice(0, 20)];
+	// Keep the 12 most recent active roots plus any current/live-pane lineage even if older,
+	// preserving strict descending recency order across all kept roots.
+	const keptActiveRoots = activeRoots.filter(
+		(r, idx) => idx < 12 || containsCurrent(r.sessionPath) || hasLivePane(r.sessionPath),
+	);
+	const orderedRoots = [...keptActiveRoots, ...resolvedRoots.slice(0, 20)];
 
 	const out: ThreadNode[] = [];
 	const visited = new Set<string>();
@@ -908,10 +955,18 @@ export async function listWorkspaceThreadTree(options: {
 			if (p) herdrPanePaths.push(p);
 		}
 	}
+	const recentSessionPaths = [...sessions]
+		.sort((a, b) => {
+			const ma = a.modified instanceof Date ? a.modified.getTime() : Number(a.modified) || 0;
+			const mb = b.modified instanceof Date ? b.modified.getTime() : Number(b.modified) || 0;
+			return mb - ma;
+		})
+		.slice(0, 12)
+		.map((s) => normalizeThreadPath(s.path));
 	const parentCandidates = [
 		...(currentNorm ? [currentNorm] : []),
 		...herdrPanePaths,
-		...sessions.slice(0, 12).map((s) => normalizeThreadPath(s.path)),
+		...recentSessionPaths,
 	];
 	for (const p of parentCandidates) {
 		if (!p || scannedParents.has(p)) continue;
@@ -1087,7 +1142,11 @@ export function getVisibleThreadNodes(
 	if (filter === "history") {
 		return nodes
 			.filter((n) => n.resolved)
-			.sort((a, b) => (b.resolvedAt ?? b.modifiedMs) - (a.resolvedAt ?? a.modifiedMs));
+			.sort(
+				(a, b) =>
+					Math.max(b.resolvedAt ?? 0, b.modifiedMs) - Math.max(a.resolvedAt ?? 0, a.modifiedMs) ||
+					b.modifiedMs - a.modifiedMs,
+			);
 	}
 
 	const out: ThreadNode[] = [];

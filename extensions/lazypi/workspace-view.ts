@@ -253,6 +253,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private threadFilter: ThreadFilter = "active";
 	private threadCursor = 0;
 	private threadScroll = 0;
+	private selectedThreadPath: string | undefined;
 	private collapsedThreadPaths = new Set<string>();
 	private lastVisitedThreadPath: string | undefined;
 	private threadPickerOpen = false;
@@ -268,6 +269,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			selectedCheckpointId: string | undefined;
 			forkCursor: number;
 			threadCursor: number;
+			selectedThreadPath: string | undefined;
 			extCursor: number;
 			extScroll: number;
 			extInspectorScroll: number;
@@ -695,6 +697,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const selfIdx = visible.findIndex((n) => n.sessionPath === curNorm || n.isCurrent);
 			if (selfIdx >= 0) {
 				this.threadCursor = selfIdx;
+				this.selectedThreadPath = visible[selfIdx]?.sessionPath;
 			}
 		}
 		this.tui.requestRender();
@@ -936,6 +939,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		);
 	}
 
+	private syncThreadCursor(visible: readonly ThreadNode[]): number {
+		if (visible.length === 0) {
+			this.threadCursor = 0;
+			return -1;
+		}
+		if (this.selectedThreadPath) {
+			const pinnedIdx = visible.findIndex((t) => t.sessionPath === this.selectedThreadPath);
+			if (pinnedIdx >= 0) {
+				this.threadCursor = pinnedIdx;
+				return pinnedIdx;
+			}
+		}
+		this.threadCursor = Math.max(0, Math.min(visible.length - 1, this.threadCursor));
+		this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
+		return this.threadCursor;
+	}
+
 	private getCurrentThreadNode(): ThreadNode | undefined {
 		return this.getAllThreads().find((t) => t.isCurrent);
 	}
@@ -964,7 +984,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (!inThreadsContext || !this.hasThreadTree()) return undefined;
 		const visible = this.getVisibleThreads();
 		if (visible.length === 0) return undefined;
-		const clamped = Math.max(0, Math.min(this.threadCursor, visible.length - 1));
+		const clamped = this.syncThreadCursor(visible);
 		const t = visible[clamped];
 		if (t && !t.isCurrent && !t.isSynthetic && t.sessionPath) return t;
 		return undefined;
@@ -1724,6 +1744,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			selectedCheckpointId: this.selectedCheckpointId,
 			forkCursor: this.forkCursor,
 			threadCursor: this.threadCursor,
+			selectedThreadPath: this.selectedThreadPath,
 			extCursor: this.extCursor,
 			extScroll: this.extScroll,
 			extInspectorScroll: this.extInspectorScroll,
@@ -1739,6 +1760,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.selectedCheckpointId = snap.selectedCheckpointId;
 		this.forkCursor = snap.forkCursor;
 		this.threadCursor = snap.threadCursor;
+		this.selectedThreadPath = snap.selectedThreadPath;
 		this.extCursor = snap.extCursor;
 		this.extScroll = snap.extScroll;
 		this.extInspectorScroll = snap.extInspectorScroll;
@@ -1767,6 +1789,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (key === "H") {
 			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
 			this.threadCursor = 0;
+			this.selectedThreadPath = undefined;
 			this.threadScroll = 0;
 			this.focusPane("session");
 			this.tui.requestRender();
@@ -1817,6 +1840,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (ch === "H") {
 			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
 			this.threadCursor = 0;
+			this.selectedThreadPath = undefined;
 			this.threadScroll = 0;
 			this.tui.requestRender();
 			return;
@@ -1842,11 +1866,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (visible.length === 0) return;
-		this.threadCursor = Math.max(0, Math.min(visible.length - 1, this.threadCursor));
+		this.syncThreadCursor(visible);
 		const selected = visible[this.threadCursor];
 
 		if (ch === "j" || matchesKey(data, "down")) {
 			this.threadCursor = Math.min(visible.length - 1, this.threadCursor + 1);
+			this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
 			this.outputScroll = 0;
 			this.transcriptCursor = 0;
 			this.tui.requestRender();
@@ -1854,6 +1879,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		if (ch === "k" || matchesKey(data, "up")) {
 			this.threadCursor = Math.max(0, this.threadCursor - 1);
+			this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
 			this.outputScroll = 0;
 			this.transcriptCursor = 0;
 			this.tui.requestRender();
@@ -1861,6 +1887,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		if (ch === "g") {
 			this.threadCursor = 0;
+			this.selectedThreadPath = visible[0]?.sessionPath;
 			this.outputScroll = 0;
 			this.transcriptCursor = 0;
 			this.tui.requestRender();
@@ -1868,6 +1895,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		if (ch === "G") {
 			this.threadCursor = Math.max(0, visible.length - 1);
+			this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
 			this.outputScroll = 0;
 			this.transcriptCursor = 0;
 			this.tui.requestRender();
@@ -1893,6 +1921,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
 			this.threadCursor = 0;
+			this.selectedThreadPath = undefined;
 			this.threadScroll = 0;
 			this.tui.requestRender();
 			return;
@@ -1905,6 +1934,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
 			this.threadCursor = 0;
+			this.selectedThreadPath = undefined;
 			this.threadScroll = 0;
 			this.tui.requestRender();
 			return;
@@ -1964,6 +1994,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (pane === "session" && this.hasThreadTree()) {
 			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
 			this.threadCursor = 0;
+			this.selectedThreadPath = undefined;
 			this.threadScroll = 0;
 			this.tui.requestRender();
 			return;
@@ -2847,8 +2878,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (!q) {
 			return [...all].sort((a, b) => {
 				if (a.resolved !== b.resolved) return a.resolved ? 1 : -1;
-				if (a.status === "blocked" && b.status !== "blocked") return -1;
-				if (b.status === "blocked" && a.status !== "blocked") return 1;
 				return b.modifiedMs - a.modifiedMs;
 			});
 		}
@@ -3207,6 +3236,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.focusPane("session");
 				this.threadFilter = action.filter;
 				this.threadCursor = 0;
+				this.selectedThreadPath = undefined;
 				this.threadScroll = 0;
 				return;
 			case "toggle_thread_collapse":
@@ -3220,16 +3250,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			case "select_thread": {
 				this.focusPane("session");
 				const visible = this.getVisibleThreads();
+				this.syncThreadCursor(visible);
 				const idx = visible.findIndex((t) => t.sessionPath === action.sessionPath);
 				if (idx < 0) return;
 				const target = visible[idx]!;
 				if (action.activate || this.threadCursor === idx) {
 					this.threadCursor = idx;
+					this.selectedThreadPath = target.sessionPath;
 					if (target.resolved) this.callbacks.onUnresolveThread?.(target);
 					else this.activateThreadNode(target);
 					return;
 				}
 				this.threadCursor = idx;
+				this.selectedThreadPath = target.sessionPath;
 				this.outputScroll = 0;
 				this.transcriptCursor = 0;
 				return;
@@ -4037,7 +4070,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			});
 		}
 
-		this.threadCursor = Math.max(0, Math.min(visible.length - 1, this.threadCursor));
+		this.syncThreadCursor(visible);
 		if (this.threadCursor < this.threadScroll) this.threadScroll = this.threadCursor;
 		if (this.threadCursor >= this.threadScroll + bodyH) {
 			this.threadScroll = this.threadCursor - bodyH + 1;

@@ -2477,6 +2477,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		lastCtx = ctx;
 		isStreaming = true;
 		overlayTui?.requestRender();
+		void refreshThreads(ctx);
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {

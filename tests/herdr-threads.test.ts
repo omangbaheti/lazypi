@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -828,4 +828,277 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	assert.ok(skillsHelp.includes("Keybindings · [3] Skills"));
 	assert.ok(skillsHelp.includes("Current Pane · [3] Skills"));
 	view.handleInput("?");
+});
+
+test("buildThreadTree always sorts roots and children by recency (newest first), uses real file mtime for live panes, and preserves cursor across reorders", () => {
+	const dir = mkdtempSync(join(tmpdir(), "lazypi-thread-recency-"));
+	try {
+		const liveWorktreeFile = join(dir, "old-worktree.jsonl");
+		writeFileSync(liveWorktreeFile, '{"type":"session"}\n', "utf8");
+		// Stamp file mtime in the past (t = 1_500_000 ms) so it must NOT get a fake Date.now() recency boost
+		const oldFileSec = 1_500;
+		utimesSync(liveWorktreeFile, oldFileSec, oldFileSec);
+
+		const makeSession = (
+			id: string,
+			path: string,
+			name: string,
+			createdMs: number,
+			modifiedMs: number,
+			parentSessionPath?: string,
+		): SessionInfo => ({
+			id,
+			path,
+			cwd: "/repo",
+			name,
+			firstMessage: name,
+			created: new Date(createdMs),
+			modified: new Date(modifiedMs),
+			messageCount: 2,
+			allMessagesText: "",
+			parentSessionPath,
+		});
+
+		const currentOldPath = "/sessions/current-old.jsonl";
+		const newestRootPath = "/sessions/newest-root.jsonl";
+		const parentWithHotChildPath = "/sessions/parent-with-hot-child.jsonl";
+		const hotChildPath = "/sessions/hot-child.jsonl";
+		const warmChildBlockedPath = "/sessions/warm-child-blocked.jsonl";
+		const resolvedChildPath = "/sessions/resolved-child.jsonl";
+		const parentWithResolvedChildPath = "/sessions/parent-with-resolved-child.jsonl";
+
+		const sessions: SessionInfo[] = [
+			// Current thread is older than newest-root and parent-with-hot-child
+			makeSession("cur", currentOldPath, "Current Old", 1000, 2_000_000),
+			// Newest standalone root (no pane, not current)
+			makeSession("newest", newestRootPath, "Newest Root", 2000, 4_000_000),
+			// Parent itself is old (1_000_000), but has an active child modified at 5_000_000 -> lineage recency = 5_000_000
+			makeSession("p-hot", parentWithHotChildPath, "Parent With Hot Child", 1000, 1_000_000),
+			makeSession("c-warm", warmChildBlockedPath, "Warm Blocked Fork", 1200, 3_000_000, parentWithHotChildPath),
+			makeSession("c-hot", hotChildPath, "Hot Done Fork", 1100, 5_000_000, parentWithHotChildPath),
+			// Parent whose ONLY newer child is resolved -> resolved child should NOT pull parent up in Active view
+			makeSession("p-res", parentWithResolvedChildPath, "Parent With Resolved Child", 1000, 1_200_000),
+			makeSession("c-res", resolvedChildPath, "Resolved Very New Child", 1000, 9_000_000, parentWithResolvedChildPath),
+		];
+
+		const snapshot: HerdrSnapshot = {
+			focused_workspace_id: "ws-1",
+			focused_tab_id: "tab-1",
+			focused_pane_id: "pane-cur",
+			workspaces: [{ workspace_id: "ws-1", name: "lazypi", cwd: "/repo" }],
+			tabs: [{ tab_id: "tab-1", workspace_id: "ws-1", label: "Main" }],
+			panes: [
+				{
+					pane_id: "pane-cur",
+					tab_id: "tab-1",
+					workspace_id: "ws-1",
+					cwd: "/repo",
+					agent_status: "idle",
+					agent_session: { value: currentOldPath },
+				},
+				{
+					pane_id: "pane-warm",
+					tab_id: "tab-1",
+					workspace_id: "ws-1",
+					cwd: "/repo",
+					agent_status: "blocked",
+					agent_session: { value: warmChildBlockedPath },
+				},
+				{
+					pane_id: "pane-wt",
+					tab_id: "tab-1",
+					workspace_id: "ws-1",
+					cwd: "/repo/.worktrees/old",
+					agent_status: "idle",
+					agent_session: { value: liveWorktreeFile },
+				},
+			],
+			agents: [],
+		};
+
+		const persisted = {
+			version: 1 as const,
+			resolved: {
+				[resolvedChildPath]: { resolvedAt: 9_500_000, name: "Resolved Very New Child" },
+			},
+			metadata: {
+				[liveWorktreeFile]: { name: "Old Worktree Pane", kind: "main" as const },
+			},
+		};
+
+		const tree = buildThreadTree({
+			sessions,
+			herdrSnapshot: snapshot,
+			persisted,
+			currentSessionFile: currentOldPath,
+			currentSessionId: "cur",
+			currentCwd: "/repo",
+			currentPaneId: "pane-cur",
+		});
+
+		const activeVisible = getVisibleThreadNodes(tree, "active");
+		assert.deepEqual(
+			activeVisible.map((n) => n.name),
+			[
+				"Parent With Hot Child", // active subtree recency 5_000_000
+				"Hot Done Fork", // child modifiedMs 5_000_000 (ahead of blocked child at 3_000_000!)
+				"Warm Blocked Fork", // child modifiedMs 3_000_000
+				"Newest Root", // modifiedMs 4_000_000 (ahead of older current thread!)
+				"Current Old", // modifiedMs 2_000_000 (isCurrent stays in true recency slot!)
+				"Old Worktree Pane", // real file mtime 1_500_000 (NOT fake Date.now()!)
+				"Parent With Resolved Child", // modifiedMs 1_200_000 (resolved child at 9_000_000 ignored!)
+			],
+		);
+
+		// When >12 active roots are newer than current, current thread is still retained at its true recency position
+		const manySessions: SessionInfo[] = [
+			makeSession("old-cur", "/sessions/old-cur.jsonl", "Old Current", 100, 100),
+			...Array.from({ length: 14 }, (_, i) =>
+				makeSession(
+					`recent-${i}`,
+					`/sessions/recent-${i}.jsonl`,
+					`Recent ${i}`,
+					1000 + i * 100,
+					1000 + i * 100,
+				),
+			),
+		];
+		const manyTree = buildThreadTree({
+			sessions: manySessions,
+			currentSessionFile: "/sessions/old-cur.jsonl",
+			currentSessionId: "old-cur",
+			currentCwd: "/repo",
+		});
+		const manyActive = getVisibleThreadNodes(manyTree, "active");
+		assert.equal(manyActive.length, 13, "should keep 12 newest active roots plus older current root");
+		assert.equal(manyActive[0]!.name, "Recent 13", "newest thread must be first");
+		assert.equal(manyActive[manyActive.length - 1]!.name, "Old Current", "older current stays at its true recency slot");
+
+		// Workspace view preserves user's selected thread cursor when background refreshes reorder [1] by recency
+		let liveThreads: ThreadNode[] = [
+			{
+				id: "a",
+				sessionPath: "/s/a.jsonl",
+				kind: "main",
+				name: "Thread A",
+				status: "idle",
+				resolved: false,
+				cwd: "/repo",
+				isCurrent: true,
+				depth: 0,
+				prefix: "",
+				hasChildren: false,
+				childCount: 0,
+				messageCount: 2,
+				createdMs: 1000,
+				modifiedMs: 3000,
+			},
+			{
+				id: "b",
+				sessionPath: "/s/b.jsonl",
+				kind: "main",
+				name: "Thread B",
+				status: "idle",
+				resolved: false,
+				cwd: "/repo",
+				isCurrent: false,
+				depth: 0,
+				prefix: "",
+				hasChildren: false,
+				childCount: 0,
+				messageCount: 2,
+				createdMs: 900,
+				modifiedMs: 2000,
+			},
+			{
+				id: "c",
+				sessionPath: "/s/c.jsonl",
+				kind: "main",
+				name: "Thread C",
+				status: "idle",
+				resolved: false,
+				cwd: "/repo",
+				isCurrent: false,
+				depth: 0,
+				prefix: "",
+				hasChildren: false,
+				childCount: 0,
+				messageCount: 2,
+				createdMs: 800,
+				modifiedMs: 1000,
+			},
+		];
+		const activated: ThreadNode[] = [];
+		const view = new LazyPiWorkspaceView({
+			tui: { terminal: { columns: 120, rows: 30 }, requestRender() {} } as any,
+			checkpoints: new CheckpointStore(),
+			extensions: {
+				getSkills: () => [],
+				getPlugins: () => [],
+				getMcpServers: () => [],
+				getMcpTotalToolCount: () => 0,
+				getPendingChangeCount: () => 0,
+				getEnabledSkillCount: () => 0,
+				areAllSkillsDisabled: () => false,
+				getSkillGroups: () => [],
+				getCounts: () => ({
+					enabledSkills: 0,
+					totalSkills: 0,
+					enabledPlugins: 0,
+					totalPlugins: 0,
+					enabledMcp: 0,
+					totalMcp: 0,
+				}),
+			} as any,
+			fuzzy: new FuzzyCommandEngine(),
+			callbacks: {
+				onSubmitPrompt() {},
+				onToggleZen() {},
+				onToggleExtCollapse() {},
+				onExtensionsTabChange() {},
+				onPinCheckpoint() {},
+				onRefreshAll: async () => {},
+				onReloadSession() {},
+				onAbortStreaming() {},
+				getThreadTree: () => liveThreads,
+				onActivateThread: (n) => activated.push(n),
+				getSessionMeta: () => ({
+					cwd: "/repo",
+					cwdLabel: "lazypi",
+					modelLabel: "claude-opus-5-5",
+					thinkingLevel: "high",
+					contextLabel: "10k/1m",
+					costLabel: "$0.01",
+					streaming: false,
+					git: {
+						isRepo: true,
+						branch: "main",
+						staged: 0,
+						unstaged: 0,
+						untracked: 0,
+						insertions: 0,
+						deletions: 0,
+						files: [],
+					},
+				}),
+			},
+		});
+
+		view.handleInput("1"); // focus [1] Threads
+		view.handleInput("j"); // select Thread B (index 1)
+		view.render(120);
+
+		// Simulate Thread C receiving new activity and jumping to index 0
+		liveThreads = [
+			{ ...liveThreads[2]!, modifiedMs: 5000 },
+			liveThreads[0]!,
+			liveThreads[1]!,
+		];
+		view.render(120);
+		// Pressing Enter must still activate Thread B (not Thread A which slid into index 1!)
+		view.handleInput("\r");
+		assert.equal(activated.at(-1)?.sessionPath, "/s/b.jsonl");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
