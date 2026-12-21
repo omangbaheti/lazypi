@@ -1013,6 +1013,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.selectedThreadPath = visible[currentIdx]!.sessionPath;
 				return currentIdx;
 			}
+			const firstThreadIdx = visible.findIndex((t) => t.kind !== "project");
+			if (firstThreadIdx >= 0) {
+				this.threadCursor = firstThreadIdx;
+				this.selectedThreadPath = visible[firstThreadIdx]!.sessionPath;
+				return firstThreadIdx;
+			}
 		}
 		this.threadCursor = Math.max(0, Math.min(visible.length - 1, this.threadCursor));
 		this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
@@ -1956,7 +1962,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (ch === "h" || matchesKey(data, "left")) {
 			if (
 				selected &&
-				this.threadFilter !== "history" &&
 				selected.hasChildren &&
 				!this.collapsedThreadPaths.has(selected.sessionPath)
 			) {
@@ -1971,7 +1976,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (ch === "l" || matchesKey(data, "right")) {
 			if (
 				selected &&
-				this.threadFilter !== "history" &&
 				selected.hasChildren &&
 				this.collapsedThreadPaths.has(selected.sessionPath)
 			) {
@@ -2031,7 +2035,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		if (!selected) return;
 		if (ch === " " || matchesKey(data, "space")) {
-			if (selected.hasChildren && this.threadFilter !== "history") {
+			if (selected.hasChildren) {
 				if (this.collapsedThreadPaths.has(selected.sessionPath)) {
 					this.collapsedThreadPaths.delete(selected.sessionPath);
 				} else {
@@ -2070,9 +2074,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.callbacks.onResolveThread?.(selected);
 			return;
 		}
-		if (ch === "u" && selected.resolved) {
-			this.callbacks.onUnresolveThread?.(selected);
-			return;
+		if (ch === "u") {
+			if (selected.kind === "project") {
+				if (this.threadFilter === "history") {
+					this.showToast("Select a thread to restore");
+				}
+				return;
+			}
+			if (selected.resolved) {
+				this.callbacks.onUnresolveThread?.(selected);
+				return;
+			}
 		}
 		if (ch === "r" && selected.kind !== "project" && !selected.isSynthetic && selected.sessionPath) {
 			this.openRenameForkModal({
@@ -4456,13 +4468,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				t.kind === "main" ? "●" : t.kind === "fork" ? g.fork : g.diamond;
 			const collapseTag = t.hasChildren && isCollapsed ? `+${t.childCount} ` : "";
 			const wtTag = t.worktreeBranch ? ` · ${t.worktreeBranch}` : "";
-			const histProjTag =
-				this.threadFilter === "history" &&
-				t.projectName &&
-				t.projectRoot &&
-				t.projectRoot !== currentProjectRoot
-					? `[${t.projectName}] `
-					: "";
+
 			const statusRaw =
 				t.resolved
 					? "hist"
@@ -4483,13 +4489,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						: t.status === "done"
 							? PALETTE.success
 							: PALETTE.inkMuted;
-			const treePre =
-				this.threadFilter !== "history" && t.prefix
-					? `${t.prefix.replace(/└/g, "╰")} `
-					: "";
+			const treePre = t.prefix ? `${t.prefix.replace(/└/g, "╰")} ` : "";
 
 			if (isSel && isFocused) {
-				const left = ` ${treePre}${kindGlyph} ${collapseTag}${histProjTag}${t.name}${wtTag}`;
+				const left = ` ${treePre}${kindGlyph} ${collapseTag}${t.name}${wtTag}`;
 				const right = `${t.isCurrent ? "● " : ""}${statusRaw} `;
 				rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
 			} else {
@@ -4504,7 +4507,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					t.isCurrent ? PALETTE.accent : t.resolved ? PALETTE.inkMuted : PALETTE.ink,
 					t.isCurrent ? PALETTE.bold : "",
 				);
-				const left = `${lead}${paint(treePre, PALETTE.border)}${kindPainted} ${collapseTag ? paint(collapseTag, PALETTE.accent) : ""}${histProjTag ? paint(histProjTag, PALETTE.info) : ""}${namePainted}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
+				const left = `${lead}${paint(treePre, PALETTE.border)}${kindPainted} ${collapseTag ? paint(collapseTag, PALETTE.accent) : ""}${namePainted}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
 				const right = `${paint(statusRaw, statusColor, t.status === "blocked" ? PALETTE.bold : "")} `;
 				rows.push(fillRow(left, right, innerW));
 			}

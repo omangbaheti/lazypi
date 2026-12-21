@@ -95,6 +95,10 @@ export function normalizeThreadFilter(raw: unknown): ThreadFilter {
 
 export function normalizeCollapseKey(p: string | undefined): string {
 	if (!p) return "";
+	if (p.startsWith("history:project:")) {
+		const root = normalizeThreadPath(p.slice("history:project:".length));
+		return root ? `history:project:${root}` : "";
+	}
 	if (p.startsWith("project:")) {
 		const root = normalizeThreadPath(p.slice("project:".length));
 		return root ? `project:${root}` : "";
@@ -1609,7 +1613,7 @@ export function resolveCurrentProjectRoot(
 
 /**
  * Filter and flatten ThreadNodes for Global (project -> thread -> children),
- * Project (current project thread -> children), or History (resolved) view.
+ * Project (current project thread -> children), or History (project -> resolved thread -> children) view.
  */
 export function getVisibleThreadNodes(
 	nodes: readonly ThreadNode[],
@@ -1621,13 +1625,190 @@ export function getVisibleThreadNodes(
 	const realNodes = nodes.filter((n) => n.kind !== "project");
 
 	if (normFilter === "history") {
-		return realNodes
-			.filter((n) => n.resolved)
-			.sort(
-				(a, b) =>
-					Math.max(b.resolvedAt ?? 0, b.modifiedMs) - Math.max(a.resolvedAt ?? 0, a.modifiedMs) ||
-					b.modifiedMs - a.modifiedMs,
+		const resolvedNodes = realNodes.filter((n) => n.resolved);
+		if (resolvedNodes.length === 0) return [];
+
+		const resolvedByPath = new Map<string, ThreadNode>();
+		for (const n of resolvedNodes) {
+			resolvedByPath.set(n.sessionPath, n);
+		}
+		const histChildrenByParent = new Map<string, ThreadNode[]>();
+		const histRoots: ThreadNode[] = [];
+		for (const n of resolvedNodes) {
+			const parentKey = n.parentSessionPath;
+			if (parentKey && parentKey !== n.sessionPath && resolvedByPath.has(parentKey)) {
+				const bucket = histChildrenByParent.get(parentKey) ?? [];
+				bucket.push(n);
+				histChildrenByParent.set(parentKey, bucket);
+			} else {
+				histRoots.push(n);
+			}
+		}
+
+		const histActivityCache = new Map<string, number>();
+		const histActivityMs = (node: ThreadNode, seen = new Set<string>()): number => {
+			if (histActivityCache.has(node.sessionPath)) return histActivityCache.get(node.sessionPath)!;
+			if (seen.has(node.sessionPath)) return Math.max(node.resolvedAt ?? 0, node.modifiedMs);
+			seen.add(node.sessionPath);
+			let best = Math.max(node.resolvedAt ?? 0, node.modifiedMs);
+			for (const kid of histChildrenByParent.get(node.sessionPath) ?? []) {
+				best = Math.max(best, histActivityMs(kid, seen));
+			}
+			histActivityCache.set(node.sessionPath, best);
+			return best;
+		};
+
+		const compareHistory = (a: ThreadNode, b: ThreadNode): number =>
+			histActivityMs(b) - histActivityMs(a) ||
+			Math.max(b.resolvedAt ?? 0, b.modifiedMs) - Math.max(a.resolvedAt ?? 0, a.modifiedMs) ||
+			b.modifiedMs - a.modifiedMs ||
+			a.name.localeCompare(b.name);
+
+		histRoots.sort(compareHistory);
+		for (const kids of histChildrenByParent.values()) {
+			kids.sort(compareHistory);
+		}
+
+		// Collect non-worktree roots across ALL threads so deleted worktree history still maps back to its project
+		const knownRoots = new Set<string>();
+		if (currentCwd) knownRoots.add(resolveProjectRoot(currentCwd));
+		for (const n of realNodes) {
+			const pr = n.projectRoot || resolveProjectRoot(n.cwd);
+			if (pr && !pr.includes("/.herdr-worktrees/")) knownRoots.add(pr);
+		}
+		const rootProjectFor = (r: ThreadNode): string =>
+			r.projectRoot || resolveProjectRoot(r.cwd, knownRoots) || normalizeThreadPath(r.cwd) || "default";
+		const currentProjectRoot = resolveCurrentProjectRoot(realNodes, currentCwd);
+
+		interface HistoryProjectBucket {
+			projectRoot: string;
+			roots: ThreadNode[];
+			allThreads: ThreadNode[];
+			hasCurrent: boolean;
+			maxActivityMs: number;
+			minCreatedMs: number;
+			explicitName?: string;
+		}
+
+		const collectHistSubtree = (root: ThreadNode, acc: ThreadNode[], seen = new Set<string>()) => {
+			if (seen.has(root.sessionPath)) return;
+			seen.add(root.sessionPath);
+			acc.push(root);
+			for (const kid of histChildrenByParent.get(root.sessionPath) ?? []) {
+				collectHistSubtree(kid, acc, seen);
+			}
+		};
+
+		const buckets = new Map<string, HistoryProjectBucket>();
+		for (const root of histRoots) {
+			const projRoot = rootProjectFor(root);
+			let bucket = buckets.get(projRoot);
+			if (!bucket) {
+				bucket = {
+					projectRoot: projRoot,
+					roots: [],
+					allThreads: [],
+					hasCurrent: Boolean(currentProjectRoot && projRoot === currentProjectRoot),
+					maxActivityMs: 0,
+					minCreatedMs: Number.POSITIVE_INFINITY,
+					explicitName: root.projectName,
+				};
+				buckets.set(projRoot, bucket);
+			}
+			bucket.roots.push(root);
+			const sub: ThreadNode[] = [];
+			collectHistSubtree(root, sub);
+			for (const item of sub) {
+				bucket.allThreads.push(item);
+				const actMs = Math.max(item.resolvedAt ?? 0, item.modifiedMs);
+				if (actMs > bucket.maxActivityMs) bucket.maxActivityMs = actMs;
+				if (item.createdMs < bucket.minCreatedMs) bucket.minCreatedMs = item.createdMs;
+			}
+		}
+
+		const displayNames = buildProjectDisplayNames(buckets.keys());
+		const orderedBuckets = Array.from(buckets.values()).sort((a, b) => {
+			if (a.hasCurrent !== b.hasCurrent) return a.hasCurrent ? -1 : 1;
+			if (a.maxActivityMs !== b.maxActivityMs) return b.maxActivityMs - a.maxActivityMs;
+			const na = displayNames.get(a.projectRoot) ?? a.explicitName ?? a.projectRoot;
+			const nb = displayNames.get(b.projectRoot) ?? b.explicitName ?? b.projectRoot;
+			return na.localeCompare(nb);
+		});
+
+		const histOut: ThreadNode[] = [];
+		const histVisited = new Set<string>();
+		const visitHist = (node: ThreadNode, depth: number, ancestorHasMore: boolean[], isLast: boolean) => {
+			if (histVisited.has(node.sessionPath)) return;
+			histVisited.add(node.sessionPath);
+
+			let prefix = "";
+			if (depth > 0) {
+				for (let i = 0; i < ancestorHasMore.length; i++) {
+					prefix += ancestorHasMore[i] ? "│ " : "  ";
+				}
+				prefix += isLast ? "└─" : "├─";
+			}
+
+			const kids = (histChildrenByParent.get(node.sessionPath) ?? []).filter(
+				(k) => !histVisited.has(k.sessionPath),
 			);
+			const hasChildren = kids.length > 0;
+			const childCount = kids.length;
+
+			histOut.push({
+				...node,
+				depth,
+				prefix,
+				hasChildren,
+				childCount,
+			});
+
+			if (collapsedPaths?.has(node.sessionPath) && hasChildren) {
+				return;
+			}
+			const nextAncestors = depth > 0 ? [...ancestorHasMore, !isLast] : [];
+			for (let i = 0; i < kids.length; i++) {
+				visitHist(kids[i]!, depth + 1, nextAncestors, i === kids.length - 1);
+			}
+		};
+
+		for (const bucket of orderedBuckets) {
+			const projName =
+				displayNames.get(bucket.projectRoot) ??
+				bucket.explicitName ??
+				basename(bucket.projectRoot) ??
+				bucket.projectRoot;
+			const groupKey = `history:project:${bucket.projectRoot}`;
+			const projectNode: ThreadNode = {
+				id: groupKey,
+				sessionPath: groupKey,
+				kind: "project",
+				name: projName,
+				status: "parked",
+				resolved: false,
+				cwd: bucket.projectRoot,
+				projectRoot: bucket.projectRoot,
+				projectName: projName,
+				isCurrent: false,
+				depth: 0,
+				prefix: "",
+				hasChildren: bucket.allThreads.length > 0,
+				childCount: bucket.allThreads.length,
+				messageCount: bucket.allThreads.reduce((sum, t) => sum + (t.messageCount || 0), 0),
+				createdMs: Number.isFinite(bucket.minCreatedMs) ? bucket.minCreatedMs : bucket.maxActivityMs,
+				modifiedMs: bucket.maxActivityMs,
+				isSynthetic: true,
+			};
+			histOut.push(projectNode);
+
+			if (collapsedPaths?.has(groupKey)) continue;
+
+			for (let i = 0; i < bucket.roots.length; i++) {
+				visitHist(bucket.roots[i]!, 1, [], i === bucket.roots.length - 1);
+			}
+		}
+
+		return histOut;
 	}
 
 	const activeNodes = realNodes.filter((n) => !n.resolved);

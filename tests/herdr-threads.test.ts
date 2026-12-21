@@ -31,6 +31,7 @@ import {
 	loadThreadStore,
 	markThreadResolved,
 	markThreadUnresolved,
+	normalizeCollapseKey,
 	readThreadUiSync,
 	resolveBaseDirectory,
 	slugifyBranchName,
@@ -1518,3 +1519,192 @@ test("Cross-project Global/Project/History tree, 3-column layout, full scrolling
 	}
 });
 
+test("History auto-categorizes resolved threads by project with independent collapse, tree connectors, and clean minimized [1] bar", () => {
+	const now = Date.now();
+	const sessions: SessionInfo[] = [
+		{
+			path: "/s/lazy-main.jsonl",
+			id: "l-main",
+			cwd: "/work/lazypi",
+			name: "UI polish",
+			created: new Date(now - 60_000),
+			modified: new Date(now - 5_000),
+			messageCount: 8,
+			firstMessage: "UI polish",
+		},
+		{
+			path: "/s/lazy-old.jsonl",
+			id: "l-old",
+			cwd: "/work/lazypi",
+			name: "Old spike",
+			created: new Date(now - 120_000),
+			modified: new Date(now - 100_000),
+			messageCount: 5,
+			firstMessage: "Old spike",
+		},
+		{
+			path: "/s/lazy-old-fork.jsonl",
+			id: "l-old-fork",
+			cwd: "/work/lazypi/.herdr-worktrees/lazypi-spike",
+			parentSessionPath: "/s/lazy-old.jsonl",
+			name: "Spike fork",
+			created: new Date(now - 110_000),
+			modified: new Date(now - 90_000),
+			messageCount: 3,
+			firstMessage: "Spike fork",
+		},
+		{
+			path: "/s/work-app-old.jsonl",
+			id: "w-app-old",
+			cwd: "/work/app",
+			name: "Work API cleanup",
+			created: new Date(now - 90_000),
+			modified: new Date(now - 80_000),
+			messageCount: 4,
+			firstMessage: "Work API cleanup",
+		},
+		{
+			path: "/s/personal-app-old.jsonl",
+			id: "p-app-old",
+			cwd: "/personal/app",
+			name: "Personal deploy",
+			created: new Date(now - 85_000),
+			modified: new Date(now - 70_000),
+			messageCount: 2,
+			firstMessage: "Personal deploy",
+		},
+	];
+
+	const tree = buildThreadTree({
+		sessions,
+		persisted: {
+			version: 1,
+			resolved: {
+				"/s/lazy-old.jsonl": { resolvedAt: now - 40_000 },
+				"/s/lazy-old-fork.jsonl": { resolvedAt: now - 35_000 },
+				"/s/work-app-old.jsonl": { resolvedAt: now - 20_000 },
+				"/s/personal-app-old.jsonl": { resolvedAt: now - 10_000 },
+			},
+			metadata: {},
+		},
+		currentSessionFile: "/s/lazy-main.jsonl",
+		currentSessionId: "l-main",
+		currentSessionName: "UI polish",
+		currentCwd: "/work/lazypi",
+	});
+
+	// 1. getVisibleThreadNodes("history") categorizes by project: current project first, then recency, disambiguating colliding basenames
+	const histVis = getVisibleThreadNodes(tree, "history", undefined, "/work/lazypi");
+	assert.deepEqual(
+		histVis.map((n) => [n.kind, n.name, n.depth, n.prefix]),
+		[
+			["project", "lazypi", 0, ""],
+			["main", "Old spike", 1, "└─"],
+			["fork", "Spike fork", 2, "  └─"],
+			["project", "personal/app", 0, ""],
+			["main", "Personal deploy", 1, "└─"],
+			["project", "work/app", 0, ""],
+			["main", "Work API cleanup", 1, "└─"],
+		],
+	);
+	assert.equal(histVis[0]!.sessionPath, "history:project:/work/lazypi");
+	assert.equal(histVis[0]!.childCount, 2);
+	assert.equal(normalizeCollapseKey("history:project:/work/lazypi/"), "history:project:/work/lazypi");
+
+	// 2. Collapsing a history project does NOT collapse the same project in Global view
+	const histCollapsed = new Set(["history:project:/work/lazypi"]);
+	const histAfterCollapse = getVisibleThreadNodes(tree, "history", histCollapsed, "/work/lazypi");
+	assert.equal(histAfterCollapse.some((n) => n.name === "Old spike"), false);
+	assert.equal(histAfterCollapse.some((n) => n.name === "Personal deploy"), true);
+	const globalUnchanged = getVisibleThreadNodes(tree, "global", histCollapsed, "/work/lazypi");
+	assert.equal(globalUnchanged.some((n) => n.name === "UI polish"), true, "history collapse key must stay independent from Global");
+
+	// 3. UI check: minimized [1] at tight width (82 cols) stays untruncated, and History tab shows project headers + collapses with Space/h/l
+	const unresolved: ThreadNode[] = [];
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Verify history categorization");
+	const view = new LazyPiWorkspaceView({
+		tui: { requestRender() {}, terminal: { rows: 20, columns: 130 } } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getMcpServers: () => [],
+			getSkillScope: () => "global",
+			getMcpScope: () => "global",
+			getSkillSort: () => "alpha",
+			getMcpTotalToolCount: () => 0,
+			getPendingChangeCount: () => 0,
+			getEnabledSkillCount: () => 0,
+			areAllSkillsDisabled: () => false,
+			getSkillGroups: () => [],
+			getCounts: () => ({
+				enabledSkills: 2,
+				totalSkills: 4,
+				enabledPlugins: 1,
+				totalPlugins: 1,
+				enabledMcp: 0,
+				totalMcp: 0,
+			}),
+		} as any,
+		fuzzy: new FuzzyCommandEngine(),
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getThreadTree: () => tree,
+			onUnresolveThread: (node) => unresolved.push(node),
+			getSessionMeta: () => ({
+				cwd: "/work/lazypi",
+				cwdLabel: "lazypi",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "10k/1m",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		// Minimized [1] renders as clean borderless left strip with [1], caret, and active count
+		const minFrame = view.render(130).map(stripAnsi);
+		assert.ok(minFrame[0]!.startsWith(" [1] │ "), `expected borderless [1] strip on row 0, got: ${minFrame[0]!.slice(0, 12)}`);
+		assert.ok(minFrame[1]!.startsWith("  ▸  │ "), `expected caret on row 1, got: ${minFrame[1]!.slice(0, 12)}`);
+		assert.ok(minFrame[2]!.startsWith("  1  │ "), `expected active count on row 2, got: ${minFrame[2]!.slice(0, 12)}`);
+
+		// Focus [1] and switch to History -> shows project headers and auto-selects first resolved thread
+		view.handleInput("1");
+		view.handleInput("H");
+		const histFrame = stripAnsi(view.render(130).join("\n"));
+		assert.ok(histFrame.includes("▾ lazypi"), "History should show current project header");
+		assert.ok(histFrame.includes("▾ personal/app"), "History should show disambiguated other project header");
+		assert.ok(histFrame.includes("▾ work/app"), "History should show second disambiguated project header");
+		assert.ok(!histFrame.includes("[personal/app]"), "History rows should not duplicate inline [project] tag when grouped under headers");
+		assert.ok(histFrame.includes("╰─ ● Old spike"), "History should render tree connector under project header");
+
+		// Immediate 'u' restores the auto-selected first resolved thread (Old spike)
+		view.handleInput("u");
+		assert.equal(unresolved.at(-1)?.sessionPath, "/s/lazy-old.jsonl");
+
+		// Move up ('k') to lazypi project header, collapse with 'h', verify children hide, expand with 'l'
+		view.handleInput("k");
+		view.handleInput("h");
+		assert.equal(view.getThreadFilter(), "history", "h on expanded history project should collapse it instead of switching tabs");
+		const collapsedFrame = stripAnsi(view.render(130).join("\n"));
+		assert.ok(collapsedFrame.includes("▸ lazypi"), "collapsed history project should show ▸ caret");
+		assert.ok(!collapsedFrame.includes("Old spike"), "collapsed history project should hide its resolved threads");
+		view.handleInput("l");
+		assert.equal(view.getThreadFilter(), "history", "l on collapsed history project should expand it");
+		const expandedFrame = stripAnsi(view.render(130).join("\n"));
+		assert.ok(expandedFrame.includes("Old spike"), "expanded history project should show its resolved threads again");
+	} finally {
+		view.dispose();
+	}
+});
