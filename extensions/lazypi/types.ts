@@ -287,6 +287,8 @@ export interface FuzzyCommandSuggestion {
 	kind: "command" | "model" | "thinking" | "skill" | "prompt" | "checkpoint" | "preset" | "file" | "dir";
 	/** Lower = better */
 	score: number;
+	/** When true, accepting with Tab appends a trailing space and immediately refreshes nested completions */
+	trailingSpace?: boolean;
 }
 
 export interface HitRegion {

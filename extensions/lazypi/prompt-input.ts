@@ -391,10 +391,10 @@ export class PromptInput {
 
 	refreshSuggestions(): void {
 		const before = this.text.slice(0, this.cursor);
-		// Slash fuzzy completion on first line
+		// Slash fuzzy completion on first line (keep generous cap so all command sub-commands are scrollable)
 		if (before.startsWith("/") && !before.includes("\n")) {
 			this.suggestionPrefix = before;
-			this.suggestions = this.fuzzy.searchSlash(before, 8);
+			this.suggestions = this.fuzzy.searchSlash(before, 64);
 			this.suggestionIdx = Math.min(this.suggestionIdx, Math.max(0, this.suggestions.length - 1));
 			return;
 		}
@@ -418,7 +418,8 @@ export class PromptInput {
 		const after = this.text.slice(this.cursor);
 		const prefixStart = Math.max(0, before.length - this.suggestionPrefix.length);
 		const needsTrailingSpace =
-			(item.kind === "checkpoint" ||
+			(item.trailingSpace === true ||
+				item.kind === "checkpoint" ||
 				item.kind === "file" ||
 				item.kind === "preset" ||
 				(item.kind === "skill" && item.value.startsWith("@"))) &&
@@ -427,8 +428,8 @@ export class PromptInput {
 		const inserted = `${item.value}${spacer}`;
 		this.text = `${this.text.slice(0, prefixStart)}${inserted}${after}`;
 		this.cursor = prefixStart + inserted.length;
-		if (item.kind === "dir") {
-			// Immediately show files & subfolders inside the selected directory
+		if (item.kind === "dir" || item.trailingSpace === true) {
+			// Immediately show nested directory entries or deeper sub-command completions
 			this.suggestionIdx = 0;
 			this.refreshSuggestions();
 			return true;
@@ -532,11 +533,18 @@ export class PromptInput {
 				this.acceptSuggestion(this.suggestionIdx);
 				return { action: "handled" };
 			}
+			const trimmedSlash = this.text.trim();
+			const selectedSlash = this.suggestions[this.suggestionIdx];
+			// Never let autocomplete strip arguments the user has already typed (e.g. "/hunk config" -> "/hunk")
+			const stripsTypedArgs =
+				selectedSlash !== undefined &&
+				trimmedSlash.toLowerCase().startsWith(`${selectedSlash.value.toLowerCase()} `);
 			if (
 				this.suggestions.length > 0 &&
 				this.text.startsWith("/") &&
-				this.suggestions[this.suggestionIdx] &&
-				this.suggestions[this.suggestionIdx]!.value !== this.text.trim()
+				selectedSlash &&
+				selectedSlash.value !== trimmedSlash &&
+				!stripsTypedArgs
 			) {
 				this.acceptSuggestion(this.suggestionIdx);
 				const resolved = this.text.trim();

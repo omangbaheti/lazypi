@@ -861,6 +861,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
+	refreshPromptSuggestions(): void {
+		this.prompt.refreshSuggestions();
+		this.tui.requestRender();
+	}
+
 	onCheckpointsChanged(): void {
 		this.contextSnapshotDirty = true;
 		if (this.followLive) {

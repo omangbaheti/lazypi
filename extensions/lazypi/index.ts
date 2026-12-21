@@ -35,7 +35,7 @@ import {
 import { getGlyphs } from "./terminal.ts";
 import { buildContextTreemapSnapshot } from "./context-treemap.ts";
 import { ExtensionsManager } from "./extensions-manager.ts";
-import { FuzzyCommandEngine, THINKING_LEVELS } from "./fuzzy-commands.ts";
+import { FuzzyCommandEngine, LAZYPI_SUBCOMMANDS, THINKING_LEVELS } from "./fuzzy-commands.ts";
 import {
 	listForkTreeForSession,
 	loadForkPreviewCheckpoints,
@@ -727,6 +727,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 		getPresets: () => presetStore.getAll(),
 		getSkills: () => extensions.getSkills(),
 		getCwd: () => lastCtx?.cwd ?? process.cwd(),
+		onSuggestionsUpdated: () => {
+			view?.refreshPromptSuggestions();
+		},
 	});
 
 	const updateZenStatusBar = (ctx?: ExtensionContext) => {
@@ -2251,6 +2254,17 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	pi.registerCommand("lazypi", {
 		description: "Open LazyPi TUI or run subcommand (on | off | zen | presets | context | raw | fork | forks | skills | plugins | mcp | checkpoints | reload)",
+		getArgumentCompletions: (prefix) => {
+			const clean = prefix.trim().toLowerCase();
+			const hits = LAZYPI_SUBCOMMANDS.filter(
+				(s) => !clean || s.name.startsWith(clean) || s.name.includes(clean),
+			).map((s) => ({
+				value: s.name,
+				label: s.name,
+				description: s.description,
+			}));
+			return hits.length > 0 ? hits : null;
+		},
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			await runLazyPiCommand(args, ctx);

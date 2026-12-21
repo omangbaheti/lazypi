@@ -19,10 +19,16 @@ export interface ModelCandidate {
 	name?: string;
 }
 
+export type ArgumentCompletionsFn = (
+	argumentPrefix: string,
+) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
+
 export interface CommandCandidate {
 	name: string;
 	description?: string;
 	source?: string;
+	argumentHint?: string;
+	getArgumentCompletions?: ArgumentCompletionsFn;
 }
 
 export interface FuzzyCommandSource {
@@ -32,27 +38,38 @@ export interface FuzzyCommandSource {
 	getPresets?: () => readonly SubagentPreset[];
 	getSkills?: () => ManagedSkill[];
 	getCwd?: () => string;
+	/** Called when async sub-command discovery completes so an open popup can refresh */
+	onSuggestionsUpdated?: () => void;
 }
+
+export const LAZYPI_SUBCOMMANDS: ReadonlyArray<{ name: string; description: string }> = [
+	{ name: "zen", description: "Toggle Zen mode (collapse sidebar to open-tui)" },
+	{ name: "context", description: "Inspect context usage treemap in [4] Output" },
+	{ name: "raw", description: "View full untruncated raw transcript" },
+	{ name: "new", description: "Create a fresh parallel Pi thread (optional --worktree [name])" },
+	{ name: "threads", description: "Focus [1] Threads tree (Active & History)" },
+	{ name: "herdr-setup", description: "Hide Herdr sidebar & configure unified LazyPi keybinds" },
+	{ name: "fork", description: "Fork active checkpoint into a parallel Pi session" },
+	{ name: "forks", description: "Open Forks tree tab in [2] Checkpoints" },
+	{ name: "checkpoints", description: "Focus [2] Checkpoints panel" },
+	{ name: "off", description: "Disable LazyPi overlay and show native Pi TUI" },
+	{ name: "on", description: "Re-enable LazyPi overlay" },
+	{ name: "skills", description: "Focus Skills panel" },
+	{ name: "plugins", description: "Focus Plugins panel" },
+	{ name: "presets", description: "Open Subagent Presets configuration modal" },
+	{ name: "mcp", description: "Focus MCP servers & tools panel" },
+	{ name: "reload", description: "Refresh skills, plugins, and checkpoints" },
+];
 
 const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "model", description: "Switch active model" },
 	{ name: "thinking", description: "Set thinking budget (off/minimal/low/medium/high/xhigh)" },
 	{ name: "lazypi", description: "Open or control LazyPi TUI" },
-	{ name: "lazypi zen", description: "Toggle Zen mode (collapse sidebar to open-tui)" },
-	{ name: "lazypi raw", description: "View full untruncated raw transcript" },
-	{ name: "lazypi new", description: "Create a fresh parallel Pi thread (optional --worktree [name])" },
-	{ name: "lazypi threads", description: "Focus [1] Threads tree (Active & History)" },
-	{ name: "lazypi herdr-setup", description: "Hide Herdr sidebar & configure unified LazyPi keybinds" },
-	{ name: "lazypi fork", description: "Fork active checkpoint into a parallel Pi session" },
-	{ name: "lazypi forks", description: "Open Forks tree tab in [2] Checkpoints" },
-	{ name: "lazypi off", description: "Disable LazyPi overlay and show native Pi TUI" },
-	{ name: "lazypi on", description: "Re-enable LazyPi overlay" },
-	{ name: "lazypi skills", description: "Focus Skills panel" },
-	{ name: "lazypi plugins", description: "Focus Plugins panel" },
+	...LAZYPI_SUBCOMMANDS.map((sub) => ({
+		name: `lazypi ${sub.name}`,
+		description: sub.description,
+	})),
 	{ name: "presets", description: "Configure subagent presets (@name)" },
-	{ name: "lazypi presets", description: "Open Subagent Presets configuration modal" },
-	{ name: "lazypi mcp", description: "Focus MCP servers & tools panel" },
-	{ name: "lazypi reload", description: "Refresh skills, plugins, and checkpoints" },
 	{ name: "settings", description: "Open Pi settings" },
 	{ name: "reload", description: "Reload extensions, skills, prompts, and MCP servers" },
 	{ name: "compact", description: "Compact conversation context" },
@@ -96,6 +113,307 @@ interface IndexedEntry {
 	labelLower: string;
 	/** Pre-lowercased full searchable string */
 	searchLower: string;
+	trailingSpace?: boolean;
+}
+
+export interface ExtractedSubcommand {
+	value: string;
+	trailingSpace?: boolean;
+}
+
+const LITERAL_SUBCMD_TOKEN_RE = /^[a-z][a-z0-9_-]*$/i;
+const PLACEHOLDER_WORDS = new Set([
+	"alias",
+	"arg",
+	"args",
+	"branch",
+	"cmd",
+	"command",
+	"commit",
+	"count",
+	"desc",
+	"description",
+	"dir",
+	"file",
+	"id",
+	"index",
+	"key",
+	"level",
+	"message",
+	"model",
+	"n",
+	"name",
+	"number",
+	"path",
+	"pattern",
+	"prompt",
+	"provider",
+	"query",
+	"ref",
+	"runid",
+	"server",
+	"target",
+	"task",
+	"text",
+	"title",
+	"url",
+	"value",
+]);
+
+const PROSE_VERB_STOPWORDS = new Set([
+	"a",
+	"an",
+	"and",
+	"cycles",
+	"for",
+	"from",
+	"in",
+	"into",
+	"is",
+	"of",
+	"on",
+	"opens",
+	"or",
+	"runs",
+	"sets",
+	"shows",
+	"takes",
+	"the",
+	"to",
+	"toggles",
+	"uses",
+	"with",
+]);
+
+function splitTopLevelPipes(text: string): string[] {
+	const parts: string[] = [];
+	let depthSquare = 0;
+	let depthAngle = 0;
+	let depthParen = 0;
+	let start = 0;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]!;
+		if (ch === "[") depthSquare++;
+		else if (ch === "]" && depthSquare > 0) depthSquare--;
+		else if (ch === "<") depthAngle++;
+		else if (ch === ">" && depthAngle > 0) depthAngle--;
+		else if (ch === "(") depthParen++;
+		else if (ch === ")" && depthParen > 0) depthParen--;
+		else if (ch === "|" && depthSquare === 0 && depthAngle === 0 && depthParen === 0) {
+			parts.push(text.slice(start, i).trim());
+			start = i + 1;
+		}
+	}
+	parts.push(text.slice(start).trim());
+	return parts.filter(Boolean);
+}
+
+function extractBalancedGroup(
+	text: string,
+	openIdx: number,
+	openChar: string,
+	closeChar: string,
+): { inner: string; endIdx: number } | null {
+	if (text[openIdx] !== openChar) return null;
+	let depth = 0;
+	for (let i = openIdx; i < text.length; i++) {
+		const ch = text[i]!;
+		if (ch === openChar) depth++;
+		else if (ch === closeChar) {
+			depth--;
+			if (depth === 0) {
+				return { inner: text.slice(openIdx + 1, i), endIdx: i };
+			}
+		}
+	}
+	return null;
+}
+
+function escapeRegExp(str: string): string {
+	return str.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+}
+
+function parseUsagePipeSpec(spec: string, prefix = ""): ExtractedSubcommand[] {
+	const out: ExtractedSubcommand[] = [];
+	const seen = new Set<string>();
+	const emit = (value: string, trailingSpace = false) => {
+		const clean = value.trim();
+		if (!clean || seen.has(clean)) return;
+		seen.add(clean);
+		out.push(trailingSpace ? { value: clean, trailingSpace: true } : { value: clean });
+	};
+
+	const segments = splitTopLevelPipes(spec);
+	let activeHead: string | undefined;
+	let activeHeadSawOn = false;
+
+	for (const rawSeg of segments) {
+		const seg = rawSeg.trim();
+		if (!seg) continue;
+
+		// Placeholder-only branch like "<alias>" or "[runId]"
+		if (seg.startsWith("<") || seg.startsWith("[")) {
+			activeHead = undefined;
+			activeHeadSawOn = false;
+			continue;
+		}
+
+		// Single literal token (either a standalone subcommand or another value for activeHead)
+		if (!/\s/.test(seg)) {
+			if (!LITERAL_SUBCMD_TOKEN_RE.test(seg)) {
+				activeHead = undefined;
+				activeHeadSawOn = false;
+				continue;
+			}
+			if (activeHead) {
+				const full = prefix ? `${prefix} ${activeHead} ${seg}` : `${activeHead} ${seg}`;
+				emit(full);
+				if (activeHeadSawOn && seg.toLowerCase() === "off") {
+					activeHead = undefined;
+					activeHeadSawOn = false;
+				}
+			} else {
+				emit(prefix ? `${prefix} ${seg}` : seg);
+			}
+			continue;
+		}
+
+		// Multi-part segment: "<head> <rest>"
+		const spaceIdx = seg.search(/\s/);
+		const head = seg.slice(0, spaceIdx).trim();
+		const rest = seg.slice(spaceIdx + 1).trim();
+		if (!LITERAL_SUBCMD_TOKEN_RE.test(head)) {
+			activeHead = undefined;
+			activeHeadSawOn = false;
+			continue;
+		}
+
+		const headWithPrefix = prefix ? `${prefix} ${head}` : head;
+
+		// Nested bracket group: e.g. "tools [hide|show <name>|reset]" or "artifacts [open <n|name>]"
+		if (rest.startsWith("[")) {
+			activeHead = undefined;
+			activeHeadSawOn = false;
+			emit(headWithPrefix);
+			const group = extractBalancedGroup(rest, 0, "[", "]");
+			if (group) {
+				for (const nested of parseUsagePipeSpec(group.inner, headWithPrefix)) {
+					emit(nested.value, nested.trailingSpace);
+				}
+			}
+			continue;
+		}
+
+		// Angle-bracket argument placeholder: e.g. "model <alias>" or "timeout <1-1440|off>"
+		if (rest.startsWith("<")) {
+			activeHead = undefined;
+			activeHeadSawOn = false;
+			emit(headWithPrefix, true);
+			continue;
+		}
+
+		// Literal second token: e.g. "readonly on" (followed by "|off") or "engine stream-json" (followed by "|acp")
+		const restFirst = rest.split(/\s+/)[0] ?? "";
+		const restHasPlaceholder = rest.includes("<") || rest.includes("[");
+		if (LITERAL_SUBCMD_TOKEN_RE.test(restFirst)) {
+			if (restHasPlaceholder) {
+				activeHead = undefined;
+				activeHeadSawOn = false;
+				emit(`${headWithPrefix} ${restFirst}`, true);
+			} else {
+				activeHead = head;
+				activeHeadSawOn = restFirst.toLowerCase() === "on";
+				emit(`${headWithPrefix} ${restFirst}`);
+			}
+		} else {
+			activeHead = undefined;
+			activeHeadSawOn = false;
+			emit(headWithPrefix, true);
+		}
+	}
+
+	return out;
+}
+
+/**
+ * Fallback parser that extracts documented sub-commands from a command's description
+ * when the command does not implement Pi's `getArgumentCompletions` hook.
+ */
+export function extractSubcommandsFromDescription(
+	cmdName: string,
+	description: string,
+): ExtractedSubcommand[] {
+	const cleanName = cmdName.replace(/^\//, "").trim();
+	if (!cleanName || !description) return [];
+
+	const out: ExtractedSubcommand[] = [];
+	const seen = new Set<string>();
+	const add = (item: ExtractedSubcommand) => {
+		const key = item.value.toLowerCase();
+		if (!item.value || seen.has(key)) return;
+		seen.add(key);
+		out.push(item);
+	};
+
+	const escapedName = escapeRegExp(cleanName);
+
+	// Pattern A: "/<cmd> [a|b|c|...]" or "/<cmd> {a|b|c}" or "/<cmd> <a|b|c>"
+	// (requires at least one top-level "|" so single optional args like "[runId]" are ignored)
+	const bracketRe = new RegExp(`/${escapedName}\\s+([\\[{<])`, "gi");
+	for (const match of description.matchAll(bracketRe)) {
+		const openChar = match[1]!;
+		const closeChar = openChar === "[" ? "]" : openChar === "{" ? "}" : ">";
+		const openIdx = (match.index ?? 0) + match[0].length - 1;
+		const group = extractBalancedGroup(description, openIdx, openChar, closeChar);
+		if (group && group.inner.includes("|")) {
+			const parsed = parseUsagePipeSpec(group.inner);
+			// For angle-bracket choices like "<name|off>" vs "<start|stop|status>",
+			// skip if any branch is a placeholder word like "name"/"id"
+			if (
+				openChar === "<" &&
+				(parsed.length < 2 ||
+					parsed.some((p) => PLACEHOLDER_WORDS.has(p.value.toLowerCase())))
+			) {
+				continue;
+			}
+			for (const item of parsed) {
+				add(item);
+			}
+		}
+	}
+	if (out.length > 0) return out;
+
+	// Pattern B: "subcommand(s) (a | b | c)" or "/<cmd> (a|b|c)" or "/<cmd> a|b|c"
+	const parenListRe = new RegExp(
+		`(?:subcommands?\\s*|/${escapedName}\\s+)\\(([^()]+\\|[^()]+)\\)`,
+		"gi",
+	);
+	for (const match of description.matchAll(parenListRe)) {
+		for (const item of parseUsagePipeSpec(match[1] ?? "")) {
+			add(item);
+		}
+	}
+	const inlinePipeRe = new RegExp(
+		`/${escapedName}\\s+([a-z][a-z0-9_-]*(?:\\s*\\|\\s*[a-z][a-z0-9_-]*)+)`,
+		"gi",
+	);
+	for (const match of description.matchAll(inlinePipeRe)) {
+		for (const item of parseUsagePipeSpec(match[1] ?? "")) {
+			add(item);
+		}
+	}
+	if (out.length > 0) return out;
+
+	// Pattern C: explicit examples like "list agents: /subagent list"
+	const exampleRe = new RegExp(`/${escapedName}\\s+([a-z][a-z0-9_-]*)(?=[\\s,;.)]|$)`, "g");
+	for (const match of description.matchAll(exampleRe)) {
+		const token = match[1] ?? "";
+		if (token && !PROSE_VERB_STOPWORDS.has(token.toLowerCase())) {
+			add({ value: token });
+		}
+	}
+
+	return out;
 }
 
 function scoreTokens(tokens: readonly string[], entry: IndexedEntry): number | null {
@@ -142,6 +460,14 @@ function scoreTokens(tokens: readonly string[], entry: IndexedEntry): number | n
 export class FuzzyCommandEngine {
 	private readonly source: FuzzyCommandSource;
 	private readonly fileIndex = new WorkspaceFileIndex();
+	private piProvider: AutocompleteProvider | undefined;
+	private providerGeneration = 0;
+	private piProviderCommands: CommandCandidate[] = [];
+	private readonly providerSubcommandCache = new Map<string, AutocompleteItem[]>();
+	private readonly providerDynamicCache = new Map<string, AutocompleteItem[]>();
+	private readonly pendingDynamicProbes = new Set<string>();
+	private readonly asyncArgCache = new Map<string, AutocompleteItem[]>();
+	private readonly pendingAsyncArgFetches = new Set<string>();
 
 	constructor(source: FuzzyCommandSource) {
 		this.source = source;
@@ -151,9 +477,175 @@ export class FuzzyCommandEngine {
 		this.fileIndex.invalidate();
 	}
 
-	private buildEntries(): IndexedEntry[] {
+	/**
+	 * Sync command metadata (including `getArgumentCompletions`) discovered from Pi's
+	 * underlying `CombinedAutocompleteProvider`.
+	 */
+	setPiProviderCommands(commands: readonly CommandCandidate[]): void {
+		this.piProviderCommands = [...commands];
+		this.asyncArgCache.clear();
+		this.pendingAsyncArgFetches.clear();
+	}
+
+	/**
+	 * Probe Pi's AutocompleteProvider through its public `getSuggestions` contract so
+	 * all built-in and extension command sub-commands are discovered even when other
+	 * extensions wrap `addAutocompleteProvider` before LazyPi (hiding `.commands`).
+	 */
+	private async probeProviderSubcommands(
+		provider: AutocompleteProvider,
+		gen: number,
+	): Promise<void> {
+		const ac = new AbortController();
+		let changed = false;
+
+		// 1. Discover every command registered in Pi's provider chain via "/"
+		const discoveredNames = new Set<string>();
+		const extraCommands: CommandCandidate[] = [];
+		try {
+			const rootRes = await provider.getSuggestions(["/"], 0, 1, { signal: ac.signal });
+			if (gen !== this.providerGeneration) return;
+			if (rootRes?.items && Array.isArray(rootRes.items)) {
+				for (const item of rootRes.items) {
+					const rawName = (item.value || item.label || "").replace(/^\//, "").trim();
+					if (!rawName || rawName.includes(" ")) continue;
+					const lower = rawName.toLowerCase();
+					discoveredNames.add(lower);
+					extraCommands.push({
+						name: rawName,
+						description: typeof item.description === "string" ? item.description : undefined,
+					});
+				}
+			}
+		} catch {
+			// ignore provider probe failures
+		}
+
+		if (gen !== this.providerGeneration) return;
+		if (extraCommands.length > 0) {
+			const existingByLower = new Map(
+				this.piProviderCommands.map((c) => [c.name.replace(/^\//, "").toLowerCase(), c]),
+			);
+			for (const cmd of extraCommands) {
+				const key = cmd.name.toLowerCase();
+				if (!existingByLower.has(key)) {
+					this.piProviderCommands.push(cmd);
+					existingByLower.set(key, cmd);
+					changed = true;
+				}
+			}
+		}
+
+		// Also include commands from source.getCommands() and built-in base commands
+		for (const cmd of this.source.getCommands()) {
+			const clean = cmd.name.replace(/^\//, "").trim().toLowerCase();
+			if (clean && !clean.includes(" ")) discoveredNames.add(clean);
+		}
+		for (const cmd of BUILTIN_SLASH_COMMANDS) {
+			if (!cmd.name.includes(" ")) discoveredNames.add(cmd.name.toLowerCase());
+		}
+
+		// 2. Probe "/<cmd> " for every non-skill, non-model, non-thinking command in parallel
+		const namesToProbe = [...discoveredNames].filter(
+			(name) =>
+				!name.startsWith("skill:") &&
+				name !== "model" &&
+				name !== "thinking",
+		);
+
+		await Promise.allSettled(
+			namesToProbe.map(async (cmdName) => {
+				const line = `/${cmdName} `;
+				try {
+					const res = await provider.getSuggestions([line], 0, line.length, {
+						signal: ac.signal,
+					});
+					if (gen !== this.providerGeneration) return;
+					if (res?.items && Array.isArray(res.items) && res.items.length > 0) {
+						this.providerSubcommandCache.set(cmdName, res.items);
+						changed = true;
+					}
+				} catch {
+					// ignore individual command probe errors
+				}
+			}),
+		);
+
+		if (gen === this.providerGeneration && changed) {
+			this.source.onSuggestionsUpdated?.();
+		}
+	}
+
+	private triggerDynamicProviderProbe(cmdName: string, argRaw: string): void {
+		const provider = this.piProvider;
+		if (!provider) return;
+		const key = `${cmdName.toLowerCase()}\0${argRaw}`;
+		if (this.providerDynamicCache.has(key) || this.pendingDynamicProbes.has(key)) return;
+		this.pendingDynamicProbes.add(key);
+		const gen = this.providerGeneration;
+		const line = `/${cmdName} ${argRaw}`;
+		const ac = new AbortController();
+		void Promise.resolve(provider.getSuggestions([line], 0, line.length, { signal: ac.signal }))
+			.then((res) => {
+				this.pendingDynamicProbes.delete(key);
+				if (gen !== this.providerGeneration) return;
+				const items = Array.isArray(res?.items) ? res.items : [];
+				this.providerDynamicCache.set(key, items);
+				if (items.length > 0) {
+					this.source.onSuggestionsUpdated?.();
+				}
+			})
+			.catch(() => {
+				this.pendingDynamicProbes.delete(key);
+			});
+	}
+
+	private readArgumentCompletionsSync(
+		cmdName: string,
+		fn: ArgumentCompletionsFn,
+		argPrefix: string,
+	): AutocompleteItem[] {
+		const cacheKey = `${cmdName.toLowerCase()}\0${argPrefix}`;
+		try {
+			const res = fn(argPrefix);
+			if (!res) return [];
+			if (Array.isArray(res)) {
+				return res;
+			}
+			if (typeof (res as Promise<AutocompleteItem[] | null>).then === "function") {
+				if (!this.pendingAsyncArgFetches.has(cacheKey)) {
+					this.pendingAsyncArgFetches.add(cacheKey);
+					void Promise.resolve(res)
+						.then((items) => {
+							this.pendingAsyncArgFetches.delete(cacheKey);
+							if (Array.isArray(items)) {
+								this.asyncArgCache.set(cacheKey, items);
+								if (items.length > 0) {
+									this.source.onSuggestionsUpdated?.();
+								}
+							}
+						})
+						.catch(() => {
+							this.pendingAsyncArgFetches.delete(cacheKey);
+						});
+				}
+				return this.asyncArgCache.get(cacheKey) ?? [];
+			}
+		} catch {
+			// Ignore misbehaving extension completion providers
+		}
+		return [];
+	}
+
+	private buildIndex(): {
+		entries: IndexedEntry[];
+		baseCommandNames: Set<string>;
+		commandLookup: Map<string, CommandCandidate>;
+	} {
 		const entries: IndexedEntry[] = [];
 		const seenValues = new Set<string>();
+		const baseCommandNames = new Set<string>();
+		const commandsWithSubcommands = new Set<string>();
 
 		const push = (
 			value: string,
@@ -162,9 +654,19 @@ export class FuzzyCommandEngine {
 			kind: FuzzyCommandSuggestion["kind"],
 			primaryKey: string,
 			searchText: string,
+			trailingSpace?: boolean,
 		) => {
 			if (seenValues.has(value)) return;
 			seenValues.add(value);
+			const body = value.startsWith("/") ? value.slice(1) : value;
+			const spaceIdx = body.indexOf(" ");
+			if (spaceIdx === -1) {
+				baseCommandNames.add(body.toLowerCase());
+			} else {
+				const parent = body.slice(0, spaceIdx).toLowerCase();
+				baseCommandNames.add(parent);
+				commandsWithSubcommands.add(parent);
+			}
 			entries.push({
 				value,
 				label,
@@ -173,10 +675,11 @@ export class FuzzyCommandEngine {
 				primaryLower: primaryKey.toLowerCase(),
 				labelLower: label.toLowerCase(),
 				searchLower: searchText.toLowerCase(),
+				...(trailingSpace ? { trailingSpace: true } : {}),
 			});
 		};
 
-		// 1. Built-in commands
+		// 1. Built-in commands (including LazyPi sub-commands with rich descriptions)
 		for (const cmd of BUILTIN_SLASH_COMMANDS) {
 			push(
 				`/${cmd.name}`,
@@ -188,9 +691,46 @@ export class FuzzyCommandEngine {
 			);
 		}
 
-		// 2. Dynamic Pi commands (extensions, prompts, skills)
+		// 2. Merge Pi commands from both source.getCommands() and Pi's CombinedAutocompleteProvider
+		//    so every built-in and extension command's getArgumentCompletions hook is available.
+		const mergedCommands: CommandCandidate[] = [];
+		const commandLookup = new Map<string, CommandCandidate>();
+		const upsertCommand = (raw: CommandCandidate) => {
+			const cleanName = raw.name.replace(/^\//, "").trim();
+			if (!cleanName) return;
+			const key = cleanName.toLowerCase();
+			const existing = commandLookup.get(key);
+			if (existing) {
+				if (!existing.description && raw.description) existing.description = raw.description;
+				if (!existing.source && raw.source) existing.source = raw.source;
+				if (!existing.argumentHint && raw.argumentHint) existing.argumentHint = raw.argumentHint;
+				if (!existing.getArgumentCompletions && raw.getArgumentCompletions) {
+					existing.getArgumentCompletions = raw.getArgumentCompletions;
+				}
+				return;
+			}
+			const copy: CommandCandidate = {
+				name: cleanName,
+				description: raw.description,
+				source: raw.source,
+				argumentHint: raw.argumentHint,
+				getArgumentCompletions: raw.getArgumentCompletions,
+			};
+			commandLookup.set(key, copy);
+			mergedCommands.push(copy);
+		};
+
 		for (const cmd of this.source.getCommands()) {
-			const cleanName = cmd.name.replace(/^\//, "");
+			upsertCommand(cmd);
+		}
+		for (const cmd of this.piProviderCommands) {
+			upsertCommand(cmd);
+		}
+
+		// 2b. Index dynamic commands + all of their sub-commands
+		for (const cmd of mergedCommands) {
+			const cleanName = cmd.name;
+			const lowerName = cleanName.toLowerCase();
 			const isSkill = cleanName.startsWith("skill:");
 			const kind: FuzzyCommandSuggestion["kind"] = isSkill
 				? "skill"
@@ -209,6 +749,62 @@ export class FuzzyCommandEngine {
 				shortKey,
 				`${cleanName} ${shortKey} ${cleanDesc}`,
 			);
+
+			// Skip specialized/non-subcommand categories (model & thinking are richly expanded below)
+			if (isSkill || kind === "prompt" || lowerName === "model" || lowerName === "thinking") {
+				continue;
+			}
+
+			// Source A (authoritative): command's getArgumentCompletions("") or probed provider completions
+			let addedFromHook = false;
+			const hookItems =
+				typeof cmd.getArgumentCompletions === "function"
+					? this.readArgumentCompletionsSync(cleanName, cmd.getArgumentCompletions, "")
+					: (this.providerSubcommandCache.get(lowerName) ?? []);
+			for (const item of hookItems) {
+				const rawVal = item.value ?? "";
+				const trimmedVal = rawVal.trim();
+				if (!trimmedVal) continue;
+				const fullValue = trimmedVal.startsWith(`/${cleanName} `)
+					? trimmedVal
+					: `/${cleanName} ${trimmedVal}`;
+				const subDesc = (item.description ?? "").replace(/\s+/g, " ").trim() || cleanDesc;
+				const labelText = (item.label ?? "").trim();
+				push(
+					fullValue,
+					fullValue,
+					subDesc,
+					"command",
+					`${cleanName} ${trimmedVal}`,
+					`${cleanName} ${trimmedVal} ${labelText} ${subDesc}`,
+					rawVal.endsWith(" "),
+				);
+				addedFromHook = true;
+			}
+
+			// Source B (fallback): documented sub-commands in argumentHint or description
+			if (!addedFromHook && !commandsWithSubcommands.has(lowerName)) {
+				const fallbackText = [
+					cmd.argumentHint ? `/${cleanName} ${cmd.argumentHint}` : "",
+					cleanDesc,
+				]
+					.filter(Boolean)
+					.join(" ");
+				if (fallbackText) {
+					for (const sub of extractSubcommandsFromDescription(cleanName, fallbackText)) {
+						const fullValue = `/${cleanName} ${sub.value}`;
+						push(
+							fullValue,
+							fullValue,
+							cleanDesc,
+							"command",
+							`${cleanName} ${sub.value}`,
+							`${cleanName} ${sub.value} ${cleanDesc}`,
+							sub.trailingSpace,
+						);
+					}
+				}
+			}
 		}
 
 		// 3. Direct fuzzy /model <id> entries — so typing "/neo" surfaces "/model gemini-4-neon"
@@ -244,17 +840,19 @@ export class FuzzyCommandEngine {
 			);
 		}
 
-		return entries;
+		return { entries, baseCommandNames, commandLookup };
 	}
 
 	/**
-	 * Fuzzy-search slash commands & parameterized shortcuts (models, skills, thinking).
-	 * Input `rawInput` starts with `/`, e.g. `/neo` -> `/model gemini-4-neon`.
+	 * Fuzzy-search slash commands, sub-commands, & parameterized shortcuts (models, skills, thinking).
+	 * Input `rawInput` starts with `/`, e.g. `/neo` -> `/model gemini-4-neon`,
+	 * `/hunk` -> `/hunk` + `/hunk config`, `/hunk ` -> `/hunk config`.
 	 */
 	searchSlash(rawInput: string, limit = 10): FuzzyCommandSuggestion[] {
 		if (!rawInput.startsWith("/")) return [];
-		const cleanQuery = rawInput.slice(1).trim().toLowerCase();
-		const entries = this.buildEntries();
+		const { entries, baseCommandNames, commandLookup } = this.buildIndex();
+		const body = rawInput.slice(1);
+		const cleanQuery = body.trim().toLowerCase();
 
 		if (!cleanQuery) {
 			return entries.slice(0, limit).map((e, i) => ({
@@ -263,7 +861,111 @@ export class FuzzyCommandEngine {
 				description: e.description,
 				kind: e.kind,
 				score: i,
+				...(e.trailingSpace ? { trailingSpace: true } : {}),
 			}));
+		}
+
+		// When the user has already typed a complete known base command followed by whitespace
+		// (e.g. "/hunk ", "/hunk config", "/mcp login ", "/name my title"), scope completions
+		// exclusively to that command's sub-commands/arguments — NEVER suggest the bare parent
+		// command, which would strip the user's typed arguments on Enter!
+		const firstSpaceIdx = body.search(/\s/);
+		const firstToken = (firstSpaceIdx >= 0 ? body.slice(0, firstSpaceIdx) : body).toLowerCase();
+		if (firstSpaceIdx >= 0 && firstToken.length > 0 && baseCommandNames.has(firstToken)) {
+			const argRaw = body.slice(firstSpaceIdx + 1);
+			const argTrimmed = argRaw.trim().toLowerCase();
+			const parentPrefix = `/${firstToken} `;
+
+			// Gather pre-indexed sub-commands for this command
+			const candidates: IndexedEntry[] = entries.filter((e) =>
+				e.value.toLowerCase().startsWith(parentPrefix),
+			);
+			const seenSubValues = new Set(candidates.map((c) => c.value.toLowerCase()));
+
+			// Merge live dynamic completions for nested arguments (e.g. "/mcp login <server>")
+			const cmdMeta = commandLookup.get(firstToken);
+			if (firstToken !== "model" && firstToken !== "thinking") {
+				const canonicalName = cmdMeta?.name ?? firstToken;
+				const parentDesc = (cmdMeta?.description ?? "command").replace(/\s+/g, " ").trim();
+				let liveItems: AutocompleteItem[] = [];
+				if (cmdMeta && typeof cmdMeta.getArgumentCompletions === "function") {
+					liveItems = this.readArgumentCompletionsSync(
+						canonicalName,
+						cmdMeta.getArgumentCompletions,
+						argRaw,
+					);
+				} else if (this.piProvider) {
+					const dynKey = `${firstToken}\0${argRaw}`;
+					liveItems = this.providerDynamicCache.get(dynKey) ?? [];
+					this.triggerDynamicProviderProbe(canonicalName, argRaw);
+				}
+				for (const item of liveItems) {
+					const rawVal = item.value ?? "";
+					const trimmedVal = rawVal.trim();
+					if (!trimmedVal) continue;
+					const fullValue = trimmedVal.toLowerCase().startsWith(parentPrefix)
+						? trimmedVal
+						: `/${canonicalName} ${trimmedVal}`;
+					const key = fullValue.toLowerCase();
+					if (seenSubValues.has(key)) continue;
+					seenSubValues.add(key);
+					const subDesc = (item.description ?? "").replace(/\s+/g, " ").trim() || parentDesc;
+					const labelText = (item.label ?? "").trim();
+					candidates.push({
+						value: fullValue,
+						label: fullValue,
+						description: subDesc,
+						kind: "command",
+						primaryLower: `${canonicalName} ${trimmedVal}`.toLowerCase(),
+						labelLower: fullValue.toLowerCase(),
+						searchLower: `${canonicalName} ${trimmedVal} ${labelText} ${subDesc}`.toLowerCase(),
+						...(rawVal.endsWith(" ") ? { trailingSpace: true } : {}),
+					});
+				}
+			}
+
+			if (!argTrimmed) {
+				return candidates.slice(0, limit).map((e, i) => ({
+					value: e.value,
+					label: e.label,
+					description: e.description,
+					kind: e.kind,
+					score: i,
+					...(e.trailingSpace ? { trailingSpace: true } : {}),
+				}));
+			}
+
+			const argTokens = argTrimmed.split(/[\s/:]+/).filter(Boolean);
+			const exactFull = `/${firstToken} ${argTrimmed}`;
+			const scored: FuzzyCommandSuggestion[] = [];
+			for (const entry of candidates) {
+				const argPart = entry.value.slice(parentPrefix.length).toLowerCase();
+				const argScopedEntry: IndexedEntry = {
+					...entry,
+					primaryLower: argPart,
+					labelLower: argPart,
+				};
+				const score = scoreTokens(argTokens, argScopedEntry);
+				if (score !== null) {
+					const exactBonus = entry.value.toLowerCase() === exactFull ? -500 : 0;
+					// When user typed a trailing space after a subcommand (e.g. "/mcp login "),
+					// prioritize deeper sub-completions over the subcommand itself
+					const deeperBonus =
+						argRaw.endsWith(" ") && entry.value.toLowerCase().startsWith(`${exactFull} `)
+							? -600
+							: 0;
+					scored.push({
+						value: entry.value,
+						label: entry.label,
+						description: entry.description,
+						kind: entry.kind,
+						score: score + exactBonus + deeperBonus,
+						...(entry.trailingSpace ? { trailingSpace: true } : {}),
+					});
+				}
+			}
+			scored.sort((a, b) => a.score - b.score || a.label.localeCompare(b.label));
+			return scored.slice(0, limit);
 		}
 
 		const tokens = cleanQuery.split(/[\s/:]+/).filter(Boolean);
@@ -274,19 +976,27 @@ export class FuzzyCommandEngine {
 				description: e.description,
 				kind: e.kind,
 				score: i,
+				...(e.trailingSpace ? { trailingSpace: true } : {}),
 			}));
 		}
 
+		const exactSlash = `/${cleanQuery}`;
+		const subcommandPrefix = `/${cleanQuery} `;
 		const scored: FuzzyCommandSuggestion[] = [];
 		for (const entry of entries) {
 			const score = scoreTokens(tokens, entry);
 			if (score !== null) {
+				const valueLower = entry.value.toLowerCase();
+				const exactBonus = valueLower === exactSlash ? -500 : 0;
+				// Keep a command's sub-commands grouped right beneath the command itself
+				const subGroupBonus = valueLower.startsWith(subcommandPrefix) ? -30 : 0;
 				scored.push({
 					value: entry.value,
 					label: entry.label,
 					description: entry.description,
 					kind: entry.kind,
-					score,
+					score: score + exactBonus + subGroupBonus,
+					...(entry.trailingSpace ? { trailingSpace: true } : {}),
 				});
 			}
 		}
@@ -614,6 +1324,45 @@ export class FuzzyCommandEngine {
 	 * and `@c05` checkpoint refs also work inside Pi's native / pi-open-tui editor (Zen mode!).
 	 */
 	wrapPiAutocompleteProvider(current: AutocompleteProvider): AutocompleteProvider {
+		// Store reference to Pi's provider chain and invalidate prior probe caches (e.g. after /reload)
+		this.piProvider = current;
+		const gen = ++this.providerGeneration;
+		this.providerSubcommandCache.clear();
+		this.providerDynamicCache.clear();
+		this.pendingDynamicProbes.clear();
+
+		// Fast sync path when Pi's CombinedAutocompleteProvider is unwrapped
+		const rawCommands = (current as unknown as { commands?: unknown }).commands;
+		if (Array.isArray(rawCommands)) {
+			const extracted: CommandCandidate[] = [];
+			for (const entry of rawCommands) {
+				if (!entry || typeof entry !== "object") continue;
+				const rec = entry as Record<string, unknown>;
+				const name =
+					typeof rec.name === "string"
+						? rec.name
+						: typeof rec.value === "string"
+							? rec.value
+							: undefined;
+				if (!name) continue;
+				extracted.push({
+					name,
+					description: typeof rec.description === "string" ? rec.description : undefined,
+					argumentHint: typeof rec.argumentHint === "string" ? rec.argumentHint : undefined,
+					getArgumentCompletions:
+						typeof rec.getArgumentCompletions === "function"
+							? (rec.getArgumentCompletions as ArgumentCompletionsFn)
+							: undefined,
+				});
+			}
+			this.setPiProviderCommands(extracted);
+		} else {
+			this.setPiProviderCommands([]);
+			// Wrapped provider path (e.g. when another extension like supi-skills wrapped
+			// addAutocompleteProvider before LazyPi): probe via public getSuggestions()!
+			void this.probeProviderSubcommands(current, gen);
+		}
+
 		return {
 			triggerCharacters: Array.from(
 				new Set([...(current.triggerCharacters ?? []), "/", "@"]),
@@ -629,17 +1378,29 @@ export class FuzzyCommandEngine {
 
 				// Fuzzy slash commands on line 0 when typing `/...`
 				if (cursorLine === 0 && beforeCursor.startsWith("/")) {
-					const hits = this.searchSlash(beforeCursor, 12);
+					const hits = this.searchSlash(beforeCursor, 32);
 					if (hits.length > 0) {
+						// In Pi's native editor, an open completion popup intercepts Enter;
+						// close the popup once an exact sub-command is already fully typed.
+						const trimmed = beforeCursor.trim().toLowerCase();
+						if (
+							beforeCursor.includes(" ") &&
+							hits.length === 1 &&
+							hits[0]!.value.toLowerCase() === trimmed &&
+							!hits[0]!.trailingSpace
+						) {
+							return null;
+						}
 						return {
 							prefix: beforeCursor,
 							items: hits.map<AutocompleteItem>((h) => ({
-								value: h.value,
+								value: h.trailingSpace ? `${h.value} ` : h.value,
 								label: h.label,
 								description: h.description,
 							})),
 						};
 					}
+					return null;
 				}
 
 				// On-the-fly skill tags `@skill:<query>` inside Pi's native editor

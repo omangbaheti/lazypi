@@ -233,9 +233,11 @@ export function compositeAutocompletePopup(options: {
 				i.kind === "preset" ||
 				(i.kind === "skill" && i.value.startsWith("@")),
 		);
+	const countLabel =
+		items.length > maxVisible ? `${clampedSel + 1}/${items.length}` : `${items.length}`;
 	const box = renderBoxPane({
 		title: isAtSkillOnly ? "@ Skill" : isAtRefPopup ? "@ Reference" : "Commands",
-		rightLabel: `${items.length} · Tab · Esc`,
+		rightLabel: `${countLabel} · Tab · Esc`,
 		width: popWidth,
 		height: popHeight,
 		focused: true,
