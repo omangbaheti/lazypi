@@ -332,9 +332,8 @@ export class HerdrBridge {
 	}
 
 	/**
-	 * Spawn a Pi session in its own 1-tab Herdr workspace so Herdr hides its tab bar
-	 * (with `hide_tab_bar_when_single_tab = true`), making workspace focus switches feel
-	 * like an instant, chrome-free in-place hotswap inside LazyPi.
+	 * Spawn a Pi session in its own 1-tab Herdr workspace so each thread stays isolated
+	 * and switching threads feels like an instant in-place hotswap inside LazyPi.
 	 * Falls back to `spawnSessionInNewTab` if `workspace.create` is unsupported or fails.
 	 */
 	async spawnSessionInNewWorkspace(
@@ -464,7 +463,7 @@ export function patchHerdrConfigToml(rawToml: string): { nextToml: string; chang
 
 	content = upsertInSection(content, "ui", "sidebar_start_collapsed", "true", false);
 	content = upsertInSection(content, "ui", "sidebar_collapsed_mode", '"hidden"', false);
-	content = upsertInSection(content, "ui", "hide_tab_bar_when_single_tab", "true", false);
+	content = upsertInSection(content, "ui", "hide_tab_bar_when_single_tab", "false", false);
 	content = upsertInSection(content, "ui", "pane_borders", '"off"', false);
 	content = upsertInSection(content, "ui", "pane_outer_borders", "false", false);
 	content = upsertInSection(content, "keys", "prefix", '"ctrl+space"', true);

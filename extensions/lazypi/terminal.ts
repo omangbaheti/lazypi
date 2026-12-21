@@ -59,7 +59,7 @@ export const WT_SAFE_GLYPHS: Readonly<LazyPiGlyphs> = {
 	waveOn: "■",
 	waveOff: "▫",
 	star: "*",
-	fork: "├",
+	fork: "○",
 	returnKey: "Enter",
 	promptChevron: "›",
 	modelOff: "▪",
