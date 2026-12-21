@@ -314,9 +314,10 @@ test("threads.ts builds hierarchical main/fork/subagent tree with Herdr states, 
 	assert.equal(bulk.some((n) => n.sessionPath === sub1Path), true);
 	assert.equal(bulk.some((n) => n.sessionPath === forkPath), false);
 
-	// Collapsing main hides children in Active view
+	// Collapsing main hides children in Project view (and keeps project header + main in Global view)
 	const collapsed = new Set([mainPath]);
-	assert.equal(getVisibleThreadNodes(tree, "active", collapsed).length, 1);
+	assert.equal(getVisibleThreadNodes(tree, "project", collapsed).length, 1);
+	assert.equal(getVisibleThreadNodes(tree, "global", collapsed).length, 2);
 	assert.equal(slugifyBranchName("Auth Flow / OAuth2 Fix!"), "fork/auth-flow-oauth2-fix");
 	assert.equal(slugifyBranchName("Fresh Cleanup", "thread"), "thread/fresh-cleanup");
 });
@@ -635,16 +636,25 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 		},
 	});
 
-	// 1. Initial render shows [1] Active(3) · Hist(1), tree children, and !1 blocked badge
+	// 1. Initial render (focused on [2] Checkpoints) auto-minimizes [1] Threads (still showing !1 badge) and [3] Extensions
+	const minFrame = stripAnsi(view.render(140).join("\n"));
+	assert.ok(minFrame.includes("[1]"));
+	assert.ok(minFrame.includes("!1"));
+	assert.equal(view.isThreadsMinimized(), true);
+	assert.equal(view.isExtensionsEffectivelyCollapsed(), true);
+
+	// Focusing [1] Threads auto-expands it to full [1] Global · Proj · Hist(1) tree
+	view.handleInput("1");
+	assert.equal(view.isThreadsMinimized(), false);
 	const frame1 = stripAnsi(view.render(140).join("\n"));
-	assert.ok(frame1.includes("[1] Active(3)"));
+	assert.ok(frame1.includes("[1] Global"));
+	assert.ok(frame1.includes("Proj"));
 	assert.ok(frame1.includes("Hist(1)"));
 	assert.ok(frame1.includes("Auth worktree"));
 	assert.ok(frame1.includes("herdr-research-1"));
 	assert.ok(frame1.includes("!1"));
 
-	// 2. Focus [1] Threads, move down to Auth worktree -> live-previews in BOTH [2] Checkpoints & [4] Output
-	view.handleInput("1");
+	// 2. Move down to Auth worktree -> live-previews in BOTH [2] Checkpoints & [4] Output
 	view.handleInput("j");
 	const previewFrame = stripAnsi(view.render(140).join("\n"));
 	assert.ok(previewFrame.includes("Worktree preview prompt"), "[2] should preview highlighted thread checkpoints");
@@ -710,7 +720,7 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	assert.equal(view.getThreadFilter(), "history");
 	view.handleInput("g");
 	view.handleInput("H");
-	assert.equal(view.getThreadFilter(), "active");
+	assert.equal(view.getThreadFilter(), "global");
 
 	// 6. Single-key g still scrolls [4] Output to top immediately
 	view.handleInput("4");
@@ -740,23 +750,25 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("\r");
 	assert.equal(activated.at(-1)?.sessionPath, "/s/sub-1.jsonl");
 
-	// 8. f/F open parallel fork & worktree fork modals, Tab toggles mode, Enter submits
+	// 8. n/N in [2] Checkpoints open parallel fork & worktree fork modals (f/F no longer split)
 	view.handleInput("2"); // focus Checkpoints
-	view.handleInput("F");
+	view.handleInput("f");
+	assert.equal(view.isForkModalOpen(), false, "f in Checkpoints must no longer open fork modal");
+	view.handleInput("N");
 	const wtModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(wtModal.includes("Worktree Fork c01 (F)"));
+	assert.ok(wtModal.includes("Worktree Fork c01 (N)"));
 	assert.ok(wtModal.includes("Worktree"));
 	for (const ch of "wt-exp") view.handleInput(ch);
 	view.handleInput("\r");
 	assert.deepEqual(forkSubmissions.at(-1), { id: "c01", name: "wt-exp", worktree: true });
 
-	// f opens regular parallel fork modal, Tab toggles it to worktree!
-	view.handleInput("f");
+	// n opens regular parallel fork modal, Tab toggles it to worktree!
+	view.handleInput("n");
 	const regModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(regModal.includes("Fork Checkpoint c01 (f)"));
+	assert.ok(regModal.includes("Fork Checkpoint c01 (n)"));
 	view.handleInput("\t");
 	const toggledModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(toggledModal.includes("Worktree Fork c01 (F)"));
+	assert.ok(toggledModal.includes("Worktree Fork c01 (N)"));
 	view.handleInput("\x1b"); // Esc
 
 	// 9. n/N create fresh parallel threads with selectable base DIR & worktree MODE
@@ -799,17 +811,16 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("\r");
 	assert.deepEqual(newThreads.at(-1), { name: "wt-clean", worktree: true, cwd: "/repo" });
 
+	// f in [1] Threads must NOT open fork modal (n creates new thread in Threads, fork in Checkpoints)
+	view.handleInput("1");
+	view.handleInput("f");
+	assert.equal(view.isForkModalOpen(), false, "f in Threads must not open fork modal");
+
 	// gn from [4] Output opens New Thread modal globally
 	view.handleInput("4");
 	view.handleInput("g");
 	view.handleInput("n");
 	assert.ok(stripAnsi(view.render(140).join("\n")).includes("New Thread (n)"));
-	view.handleInput("\x1b");
-
-	// gF from [4] Output opens Worktree Fork modal globally
-	view.handleInput("g");
-	view.handleInput("F");
-	assert.ok(stripAnsi(view.render(140).join("\n")).includes("Worktree Fork c01 (F)"));
 	view.handleInput("\x1b");
 
 	// Context-sensitive hotkey cheatsheet adapts to active pane with Title Case headings
@@ -936,9 +947,9 @@ test("buildThreadTree always sorts roots and children by recency (newest first),
 			currentPaneId: "pane-cur",
 		});
 
-		const activeVisible = getVisibleThreadNodes(tree, "active");
+		const projectVisible = getVisibleThreadNodes(tree, "project");
 		assert.deepEqual(
-			activeVisible.map((n) => n.name),
+			projectVisible.map((n) => n.name),
 			[
 				"Parent With Hot Child", // active subtree recency 5_000_000
 				"Hot Done Fork", // child modifiedMs 5_000_000 (ahead of blocked child at 3_000_000!)
@@ -949,8 +960,15 @@ test("buildThreadTree always sorts roots and children by recency (newest first),
 				"Parent With Resolved Child", // modifiedMs 1_200_000 (resolved child at 9_000_000 ignored!)
 			],
 		);
+		const globalVisible = getVisibleThreadNodes(tree, "global");
+		assert.equal(globalVisible[0]!.kind, "project");
+		assert.equal(globalVisible[0]!.name, "repo");
+		assert.deepEqual(
+			globalVisible.slice(1).map((n) => n.name),
+			projectVisible.map((n) => n.name),
+		);
 
-		// When >12 active roots are newer than current, current thread is still retained at its true recency position
+		// All active roots are retained without artificial 12-root truncation
 		const manySessions: SessionInfo[] = [
 			makeSession("old-cur", "/sessions/old-cur.jsonl", "Old Current", 100, 100),
 			...Array.from({ length: 14 }, (_, i) =>
@@ -969,10 +987,12 @@ test("buildThreadTree always sorts roots and children by recency (newest first),
 			currentSessionId: "old-cur",
 			currentCwd: "/repo",
 		});
-		const manyActive = getVisibleThreadNodes(manyTree, "active");
-		assert.equal(manyActive.length, 13, "should keep 12 newest active roots plus older current root");
-		assert.equal(manyActive[0]!.name, "Recent 13", "newest thread must be first");
-		assert.equal(manyActive[manyActive.length - 1]!.name, "Old Current", "older current stays at its true recency slot");
+		const manyProject = getVisibleThreadNodes(manyTree, "project");
+		assert.equal(manyProject.length, 15, "must keep ALL active roots without 12-root cap");
+		assert.equal(manyProject[0]!.name, "Recent 13", "newest thread must be first");
+		assert.equal(manyProject[manyProject.length - 1]!.name, "Old Current", "older current stays at its true recency slot");
+		const manyGlobal = getVisibleThreadNodes(manyTree, "global");
+		assert.equal(manyGlobal.length, 16, "global view includes project header + all 15 threads");
 
 		// Workspace view preserves user's selected thread cursor when background refreshes reorder [1] by recency
 		let liveThreads: ThreadNode[] = [
@@ -1177,13 +1197,13 @@ test("Recency sorting preserves multi-level tree connectors across resolved node
 		currentCwd: "/repo",
 	});
 
-	const visible = getVisibleThreadNodes(tree, "active");
+	const visibleProject = getVisibleThreadNodes(tree, "project");
 	// Branch A rises above Branch B because its grandchild was active at 5000;
 	// Orig Subagent stays under Root (NOT stolen by Branch B);
 	// Resolved Branch C is excluded so Orig Subagent becomes the final child with `└─` (no dangling `├─`);
 	// Active child of Resolved Parent promotes cleanly to depth 0 root (no orphaned `└─`).
 	assert.deepEqual(
-		visible.map((n) => `${n.prefix}${n.name}`),
+		visibleProject.map((n) => `${n.prefix}${n.name}`),
 		[
 			"Root",
 			"├─Branch A",
@@ -1193,9 +1213,308 @@ test("Recency sorting preserves multi-level tree connectors across resolved node
 			"Promoted Child",
 		],
 	);
-	assert.equal(visible[0]!.hasChildren, true);
-	assert.equal(visible[0]!.childCount, 3, "Root childCount should only count unresolved active children");
-	assert.equal(visible[3]!.hasChildren, false, "Branch B must not steal Root's subagent");
-	assert.equal(visible[5]!.depth, 0, "active child of a resolved parent promotes cleanly to root");
-	assert.equal(visible[5]!.prefix, "");
+	assert.equal(visibleProject[0]!.hasChildren, true);
+	assert.equal(visibleProject[0]!.childCount, 3, "Root childCount should only count unresolved active children");
+	assert.equal(visibleProject[3]!.hasChildren, false, "Branch B must not steal Root's subagent");
+	assert.equal(visibleProject[5]!.depth, 0, "active child of a resolved parent promotes cleanly to root");
+
+	const visibleGlobal = getVisibleThreadNodes(tree, "global");
+	assert.deepEqual(
+		visibleGlobal.map((n) => `${n.prefix}${n.name}`),
+		[
+			"repo",
+			"├─Root",
+			"│ ├─Branch A",
+			"│ │ └─Hot Grandchild",
+			"│ ├─Branch B",
+			"│ └─Orig Subagent",
+			"└─Promoted Child",
+		],
+	);
+	assert.equal(visibleProject[5]!.prefix, "");
 });
+
+test("Cross-project Global/Project/History tree, 3-column layout, full scrolling, and unified n keybinding", () => {
+	const makeSession = (
+		id: string,
+		path: string,
+		cwd: string,
+		name: string,
+		modifiedMs: number,
+		parentSessionPath?: string,
+	): SessionInfo => ({
+		id,
+		path,
+		cwd,
+		name,
+		parentSessionPath,
+		created: new Date(modifiedMs - 100),
+		modified: new Date(modifiedMs),
+		messageCount: 3,
+		firstMessage: name,
+		allMessagesText: name,
+	});
+
+	// Build 32 threads across 3 projects (including duplicate basenames + worktrees + nested child threads)
+	const sessions: SessionInfo[] = [
+		makeSession("cur-main", "/sessions/lazypi-main.jsonl", "/work/lazypi", "LazyPi main", 5000),
+		makeSession("cur-fork", "/sessions/lazypi-fork.jsonl", "/work/lazypi/.worktrees/feat-x", "LazyPi child fork", 4900, "/sessions/lazypi-main.jsonl"),
+		makeSession("cur-grand", "/sessions/lazypi-grand.jsonl", "/work/lazypi", "LazyPi grandchild", 4850, "/sessions/lazypi-fork.jsonl"),
+		makeSession("app-a-1", "/sessions/work-app-1.jsonl", "/work/app", "Work app root", 4800),
+		makeSession("app-a-child", "/sessions/work-app-child.jsonl", "/work/app", "Work app child", 4750, "/sessions/work-app-1.jsonl"),
+		makeSession("app-b-1", "/sessions/personal-app-1.jsonl", "/personal/app", "Personal app root", 4700),
+		...Array.from({ length: 26 }, (_, i) =>
+			makeSession(
+				`extra-${i}`,
+				`/sessions/extra-${i}.jsonl`,
+				i % 2 === 0 ? "/work/app" : "/work/lazypi",
+				`Thread #${String(i + 1).padStart(2, "0")}`,
+				4000 - i * 10,
+			),
+		),
+	];
+
+	const tree = buildThreadTree({
+		sessions,
+		currentSessionFile: "/sessions/lazypi-main.jsonl",
+		currentSessionId: "cur-main",
+		currentCwd: "/work/lazypi",
+	});
+
+	// No 12-root truncation: all 32 threads are preserved!
+	assert.equal(tree.length, 32);
+
+	// Global view groups by project -> thread -> child -> grandchild, current project first, disambiguates duplicate basenames
+	const globalVis = getVisibleThreadNodes(tree, "global", undefined, "/work/lazypi");
+	const projHeaders = globalVis.filter((n) => n.kind === "project");
+	assert.deepEqual(
+		projHeaders.map((p) => p.name),
+		["lazypi", "work/app", "personal/app"],
+	);
+	assert.equal(globalVis[0]!.kind, "project");
+	assert.equal(globalVis[0]!.name, "lazypi");
+	assert.equal(globalVis[1]!.depth, 1);
+	assert.equal(globalVis[1]!.name, "LazyPi main");
+	assert.equal(globalVis[2]!.depth, 2);
+	assert.equal(globalVis[2]!.name, "LazyPi child fork");
+	assert.equal(globalVis[3]!.depth, 3);
+	assert.equal(globalVis[3]!.name, "LazyPi grandchild");
+
+	// Project view shows ONLY current project (/work/lazypi) without project header wrapper
+	const projVis = getVisibleThreadNodes(tree, "project", undefined, "/work/lazypi");
+	assert.equal(projVis.some((n) => n.kind === "project"), false);
+	assert.equal(projVis.some((n) => n.name === "Work app root"), false);
+	assert.equal(projVis.some((n) => n.name === "Personal app root"), false);
+	assert.equal(projVis[0]!.name, "LazyPi main");
+	assert.equal(projVis[0]!.depth, 0);
+	assert.equal(projVis[1]!.name, "LazyPi child fork");
+	assert.equal(projVis[1]!.depth, 1);
+	assert.equal(projVis[2]!.name, "LazyPi grandchild");
+	assert.equal(projVis[2]!.depth, 2);
+
+	// Collapsing a project header hides all of its threads in Global view
+	const collapsedProj = new Set([projHeaders[0]!.sessionPath]);
+	const afterCollapse = getVisibleThreadNodes(tree, "global", collapsedProj, "/work/lazypi");
+	assert.equal(afterCollapse[0]!.name, "lazypi");
+	assert.equal(afterCollapse[1]!.name, "work/app");
+
+	// Verify 3-column layout, full scrolling (keyboard + wheel), subtabs, and unified n binding in LazyPiWorkspaceView
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Checkpoint 1");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Output body" }]);
+	checkpoints.onAgentEnd();
+	checkpoints.onUserPrompt("Checkpoint 2");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Second output" }]);
+	checkpoints.onAgentEnd();
+
+	const createdThreads: Array<{ name: string; worktree?: boolean; cwd?: string }> = [];
+	const createdForks: Array<{ id: string; name: string; worktree?: boolean }> = [];
+
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 150, rows: 24 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getMcpServers: () => [],
+			getMcpTotalToolCount: () => 0,
+			getPendingChangeCount: () => 0,
+			getEnabledSkillCount: () => 0,
+			areAllSkillsDisabled: () => false,
+			getSkillGroups: () => [],
+			getCounts: () => ({
+				enabledSkills: 0,
+				totalSkills: 0,
+				enabledPlugins: 0,
+				totalPlugins: 0,
+				enabledMcp: 0,
+				totalMcp: 0,
+			}),
+		} as any,
+		fuzzy: new FuzzyCommandEngine(),
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getThreadTree: () => tree,
+			onCreateThread: (name, opts) => createdThreads.push({ name, worktree: opts?.worktree, cwd: opts?.cwd }),
+			onForkCheckpoint: (id, name, opts) => createdForks.push({ id, name, worktree: opts?.worktree }),
+			getSessionMeta: () => ({
+				cwd: "/work/lazypi",
+				cwdLabel: "lazypi",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "10k/1m",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		// 1. Auto-minimize when focused on [2] Checkpoints: [1] is a minimal borderless left strip, [3] is 1-line collapsed bar
+		const minLines = view.render(150).map(stripAnsi);
+		const minTop = minLines[0]!;
+		assert.ok(minTop.startsWith(" [1] │ ╭─ [2]"), `expected borderless left strip [1] beside [2], got: ${minTop.slice(0, 24)}`);
+		assert.ok(minLines[1]!.startsWith("  ▸  │ "), `expected caret row in borderless strip, got: ${minLines[1]!.slice(0, 12)}`);
+		assert.ok(!minLines.join("\n").includes("╭─[1]╮"), "minimized [1] must be borderless (no cramped box frame)");
+		assert.ok(!minLines.join("\n").includes("│ T "), "minimized [1] must not render vertical Thrd text");
+		assert.equal(view.isThreadsMinimized(), true);
+		assert.equal(view.isExtensionsEffectivelyCollapsed(), true);
+		const minSkillsRow = minLines.find((l) => l.includes("[3]"));
+		assert.ok(minSkillsRow && minSkillsRow.includes("▸ [3]"), "expected [3] auto-minimized to ▸ [3] bar when unfocused");
+		assert.ok(minSkillsRow!.startsWith("     │ ╭─"), "borderless [1] divider should align cleanly beside collapsed [3] bar");
+		// Clicking minimized [3] bar expands [3] and keeps [1] minimized
+		const minSkillsY = minLines.findIndex((l) => l.includes("▸ [3]"));
+		const minSkillsX = minSkillsRow!.indexOf("▸ [3]") + 2;
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: minSkillsX,
+			y: minSkillsY,
+			screenX: minSkillsX,
+			screenY: minSkillsY,
+			width: 150,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(view.isExtensionsEffectivelyCollapsed(), false, "clicking minimized [3] should focus and expand [3]");
+		assert.equal(view.isThreadsMinimized(), true, "[1] must stay minimized while [3] is focused");
+
+		// Clicking minimized [1] borderless strip expands [1] to full width and auto-minimizes [3]!
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: 2,
+			y: 2,
+			screenX: 2,
+			screenY: 2,
+			width: 150,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(view.isThreadsMinimized(), false, "clicking minimized [1] should expand [1]");
+		assert.equal(view.isExtensionsEffectivelyCollapsed(), true, "[3] must auto-minimize when focus moves to [1]");
+
+		// 3-column expanded layout: Row 0 contains [1] Threads on the left, [2] Checkpoints in the middle, [4] Transcript on the right!
+		const frameLines = view.render(150).map(stripAnsi);
+		const topRow = frameLines[0]!;
+		const idx1 = topRow.indexOf("[1]");
+		const idx2 = topRow.indexOf("[2]");
+		const idx4 = topRow.indexOf("[4]");
+		assert.ok(idx1 >= 0 && idx2 > idx1 && idx4 > idx2, `expected 3-column header [1] < [2] < [4] on row 0, got: ${topRow}`);
+		// [3] collapsed bar aligns its left border ╭ with [2]'s left border ╭ in the middle column!
+		const col2BorderX = topRow.indexOf("╭", idx1 + 1);
+		const skillsRow = frameLines.find((l) => l.includes("[3]"));
+		assert.ok(skillsRow, "expected [3] pane rendered in middle column");
+		assert.equal(skillsRow!.indexOf("╭", col2BorderX - 1), col2BorderX, "[3] box must align horizontally with [2] in the middle column");
+		// Scroll indicator appears on bottom border of [1] Threads when > viewport threads exist
+		const threadsBottom = frameLines.find((l) => l.includes(`/${globalVis.length}`));
+		assert.ok(threadsBottom && threadsBottom.includes("↓"), "expected ↓ scroll indicator for scrollable threads list");
+
+		// 2. Keyboard & mouse wheel scrolling reaches the very bottom of all 35 rows!
+		view.handleInput("J"); // page down
+		const afterPageDown = stripAnsi(view.render(150).join("\n"));
+		assert.ok(afterPageDown.includes("↕"), "expected ↕ scroll indicator in middle of threads list");
+
+		view.handleInput("G"); // jump to very bottom (reaches Personal app root & last threads!)
+		const atBottom = stripAnsi(view.render(150).join("\n"));
+		assert.ok(atBottom.includes("personal/app") && atBottom.includes("Personal app root"), "scrolling must reach all projects & threads");
+		assert.ok(atBottom.includes(`↑ ${globalVis.length}/${globalVis.length}`), "expected ↑ at bottom of threads list");
+
+		// Mouse wheel up over left Threads column (x=5) scrolls back up!
+		const wheelUp = view.handleMouse({
+			type: "wheel",
+			button: "none",
+			wheelDelta: -1,
+			x: 5,
+			y: 5,
+			screenX: 5,
+			screenY: 5,
+			width: 150,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(wheelUp?.handled, true);
+		const afterWheelUp = stripAnsi(view.render(150).join("\n"));
+		assert.ok(!afterWheelUp.includes(`↑ ${globalVis.length}/${globalVis.length}`), "mouse wheel up over [1] Threads should scroll viewport up");
+
+		// Clicking middle column [2] Checkpoints at x = idx2 + 2 focuses checkpoints!
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: idx2 + 2,
+			y: 2,
+			screenX: idx2 + 2,
+			screenY: 2,
+			width: 150,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		// Now in [2] Checkpoints: pressing 'n' opens Fork modal, pressing 'f' does nothing!
+		view.handleInput("f");
+		assert.equal(view.isForkModalOpen(), false);
+		view.handleInput("n");
+		assert.equal(view.isForkModalOpen(), true);
+		assert.ok(stripAnsi(view.render(150).join("\n")).includes("Fork Checkpoint c02 (n)"));
+		view.handleInput("\r");
+		assert.equal(createdForks.length, 1);
+
+		// 3. Subtab cycling in [1] Threads: Global -> Project -> History -> Global
+		view.handleInput("1");
+		assert.equal(view.getThreadFilter(), "global");
+		view.handleInput("]");
+		assert.equal(view.getThreadFilter(), "project");
+		const projFrame = stripAnsi(view.render(150).join("\n"));
+		assert.ok(!projFrame.includes("Personal app root"), "Project subtab must only show current project threads");
+		view.handleInput("]");
+		assert.equal(view.getThreadFilter(), "history");
+		view.handleInput("]");
+		assert.equal(view.getThreadFilter(), "global");
+
+		// 4. In [1] Threads on another project header -> pressing 'n' opens New Thread modal prefilled with that project's dir!
+		view.handleInput("G"); // jump to Personal app root (under /personal/app)
+		view.handleInput("n");
+		const crossProjModal = stripAnsi(view.render(150).join("\n"));
+		assert.ok(crossProjModal.includes("New Thread (n)"));
+		assert.ok(crossProjModal.includes("/personal/app"), "n on another project thread should prefill that project's directory");
+		view.handleInput("\x1b");
+	} finally {
+		view.dispose();
+	}
+});
+

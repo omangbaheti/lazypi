@@ -411,6 +411,7 @@ export function compositeThreadPickerModal(options: {
 		const t = matches[realIdx]!;
 		const isSel = realIdx === clampedIdx;
 		const kindIcon = t.kind === "main" ? "●" : t.kind === "fork" ? g.fork : g.diamond;
+		const projTag = t.projectName ? `[${t.projectName}] ` : "";
 		const wtTag = t.worktreeBranch ? ` · ${t.worktreeBranch}` : "";
 		const statusRaw = t.resolved ? "history" : t.status === "blocked" ? "!blocked" : t.status;
 		const statusColor =
@@ -428,13 +429,13 @@ export function compositeThreadPickerModal(options: {
 			: highlightQueryChars(t.name, query, isSel);
 		if (isSel) {
 			const rowText = fillRow(
-				`  ${kindIcon} ${nameHl}${wtTag}`,
+				`  ${kindIcon} ${projTag}${nameHl}${wtTag}`,
 				`${t.isCurrent ? "current · " : ""}${statusRaw} `,
 				innerW,
 			);
 			rows.push(`${PALETTE.inverse}${PALETTE.bold}${rowText}${PALETTE.reset}`);
 		} else {
-			const left = `  ${paint(kindIcon, t.isCurrent ? PALETTE.accent : PALETTE.info)} ${nameHl}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
+			const left = `  ${paint(kindIcon, t.isCurrent ? PALETTE.accent : PALETTE.info)} ${projTag ? paint(projTag, PALETTE.inkMuted) : ""}${nameHl}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
 			const right = `${t.isCurrent ? paint("current · ", PALETTE.accent) : ""}${paint(statusRaw, statusColor)} `;
 			rows.push(fillRow(left, right, innerW));
 		}
@@ -640,11 +641,11 @@ export function compositeForkModal(options: {
 					: "New Thread (n)"
 				: worktree
 					? checkpoint
-						? `Worktree Fork ${checkpoint.id} (F)`
-						: "Worktree Fork (F)"
+						? `Worktree Fork ${checkpoint.id} (N)`
+						: "Worktree Fork (N)"
 					: checkpoint
-						? `Fork Checkpoint ${checkpoint.id} (f)`
-						: "Fork Session (f)",
+						? `Fork Checkpoint ${checkpoint.id} (n)`
+						: "Fork Session (n)",
 		rightLabel: isRename
 			? "Enter · Esc"
 			: isNewThread
@@ -730,11 +731,11 @@ export function compositeHelpModal(
 			title: "Current Pane · [1] Threads",
 			rows: [
 				["j / k · g / G", "Browse threads (live-previews [2] and [4])"],
-				["Enter", "Focus live thread or reopen parked / subagent thread"],
+				["Shift+J/K · PgUp/Dn", "Scroll page down / up (Ctrl+D / Ctrl+U half-page)"],
+				["Enter", "Focus live thread, reopen parked thread, or fold project"],
 				["i", "Send a prompt directly to the highlighted thread"],
-				["Space · h / l", "Collapse or expand children · switch Active / History"],
+				["Space · h / l", "Collapse/expand project or children · switch Global / Project / History"],
 				["n / N", "New fresh thread (same dir / Git worktree)"],
-				["f / F", "Parallel fork (same dir / Git worktree)"],
 				["x / X", "Resolve & park thread · bulk-resolve completed children"],
 				["H / u", "Toggle History view · unresolve & reopen thread"],
 				["r", "Rename selected thread"],
@@ -750,8 +751,7 @@ export function compositeHelpModal(
 						["j / k · g / G", "Browse fork tree (previews in [4])"],
 						["Enter", "Switch to selected fork"],
 						["r", "Rename selected fork"],
-						["f / F", "Parallel fork / Git worktree fork"],
-						["n / N", "New fresh thread / Git worktree thread"],
+						["n / N", "Parallel fork / Git worktree fork"],
 						["h / l · [ / ]", "Switch tab (Checkpoints / Code / Pin / Forks)"],
 					],
 				}
@@ -762,8 +762,7 @@ export function compositeHelpModal(
 						["Enter", "Focus [4] Output for selected checkpoint"],
 						["h / l · [ / ]", "Switch filter (Checkpoints / Code / Pin / Forks)"],
 						["m", `Pin or unpin checkpoint (${g.star})`],
-						["f / F", "Parallel fork / Git worktree fork from checkpoint"],
-						["n / N", "New fresh thread / Git worktree thread"],
+						["n / N", "Parallel fork / Git worktree fork from checkpoint"],
 						["Ctrl+P", "Fuzzy jump to checkpoint"],
 					],
 				};
@@ -874,10 +873,9 @@ export function compositeHelpModal(
 				["gt / gT", "Next / previous active thread"],
 				["gp / gl", "Jump to parent / last-visited thread"],
 				["ga / Ctrl+G", "Jump to next !blocked or done thread"],
-				["gH", "Toggle Active / History in [1] Threads"],
+				["gH", "Toggle History view in [1] Threads"],
 				["gn / gN", "New fresh thread / Git worktree thread"],
-				["gf / gF", "Parallel fork / Git worktree fork"],
-				["Ctrl+T", "Fuzzy Thread Switcher (Active & History)"],
+				["Ctrl+T", "Fuzzy Thread Switcher (Global & History)"],
 			],
 		});
 	}

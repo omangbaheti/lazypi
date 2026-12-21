@@ -150,6 +150,7 @@ export interface RenderExtensionsPaneResult {
 }
 
 export function renderExtensionsPane(options: {
+	startX?: number;
 	width: number;
 	height: number;
 	startY: number;
@@ -169,6 +170,7 @@ export function renderExtensionsPane(options: {
 	mcpScopeMode?: SkillConfigScope;
 	hitRegions: HitRegion[];
 }): RenderExtensionsPaneResult {
+	const ox = options.startX ?? 0;
 	const {
 		width,
 		height,
@@ -194,7 +196,7 @@ export function renderExtensionsPane(options: {
 
 	if (collapsible && extensionsCollapsed) {
 		hitRegions.push({
-			x: 0,
+			x: ox,
 			y: startY,
 			width,
 			height: 1,
@@ -216,7 +218,7 @@ export function renderExtensionsPane(options: {
 	}
 
 	hitRegions.push({
-		x: 0,
+		x: ox,
 		y: startY,
 		width,
 		height,
@@ -236,7 +238,7 @@ export function renderExtensionsPane(options: {
 		`${mkExtTab(pLabel, extensionsTab === "plugins")}${sep}` +
 		`${mkExtTab(mLabel, extensionsTab === "mcp")}`;
 
-	let tx = 3 + prefix.length + 1;
+	let tx = ox + 3 + prefix.length + 1;
 	hitRegions.push({
 		x: tx,
 		y: startY,
@@ -262,7 +264,7 @@ export function renderExtensionsPane(options: {
 	});
 	if (collapsible) {
 		hitRegions.push({
-			x: Math.max(0, width - 8),
+			x: ox + Math.max(0, width - 8),
 			y: startY,
 			width: 8,
 			height: 1,
@@ -303,9 +305,9 @@ export function renderExtensionsPane(options: {
 			const sortW = compactSort.length + 4;
 			const toggleW = Math.max(7, extInnerW - scopeW - sortW);
 			hitRegions.push(
-				{ x: 1, y: barY, width: scopeW, height: 1, action: { type: "toggle_skill_scope" } },
-				{ x: 1 + scopeW, y: barY, width: sortW, height: 1, action: { type: "toggle_skill_sort" } },
-				{ x: 1 + scopeW + sortW, y: barY, width: toggleW, height: 1, action: { type: "toggle_all_skills" } },
+				{ x: ox + 1, y: barY, width: scopeW, height: 1, action: { type: "toggle_skill_scope" } },
+				{ x: ox + 1 + scopeW, y: barY, width: sortW, height: 1, action: { type: "toggle_skill_sort" } },
+				{ x: ox + 1 + scopeW + sortW, y: barY, width: toggleW, height: 1, action: { type: "toggle_all_skills" } },
 			);
 			rowOffsetY++;
 		} else {
@@ -314,14 +316,14 @@ export function renderExtensionsPane(options: {
 			extBody.push(fillRow(leftBar, rightBar, extInnerW));
 			const barY = startY + rowOffsetY;
 			hitRegions.push({
-				x: 1,
+				x: ox + 1,
 				y: barY,
 				width: Math.max(10, Math.floor(extInnerW / 2)),
 				height: 1,
 				action: { type: "toggle_skill_scope" },
 			});
 			hitRegions.push({
-				x: 1 + Math.max(10, Math.floor(extInnerW / 2)),
+				x: ox + 1 + Math.max(10, Math.floor(extInnerW / 2)),
 				y: barY,
 				width: Math.max(8, extInnerW - Math.max(10, Math.floor(extInnerW / 2))),
 				height: 1,
@@ -339,7 +341,7 @@ export function renderExtensionsPane(options: {
 					: `${paint("On", PALETTE.success, PALETTE.bold)}${paint(" (A) ", PALETTE.inkMuted)}`;
 				extBody.push(fillRow(leftToggle, actionBadge, extInnerW));
 				hitRegions.push({
-					x: 1,
+					x: ox + 1,
 					y: startY + rowOffsetY,
 					width: extInnerW,
 					height: 1,
@@ -358,7 +360,7 @@ export function renderExtensionsPane(options: {
 		const rightBar = `${paint(`${enabledCount}/${extItems.length} on`, PALETTE.info)} `;
 		extBody.push(fillRow(leftBar, rightBar, extInnerW));
 		hitRegions.push({
-			x: 1,
+			x: ox + 1,
 			y: startY + rowOffsetY,
 			width: Math.max(10, Math.floor(extInnerW / 2)),
 			height: 1,
@@ -503,14 +505,14 @@ export function renderExtensionsPane(options: {
 
 			const rowY = startY + rowOffsetY + i;
 			hitRegions.push({
-				x: 1,
+				x: ox + 1,
 				y: rowY,
 				width: extInnerW,
 				height: 1,
 				action: { type: "select_ext_row", index: itemIdx, toggle: false },
 			});
 			hitRegions.push({
-				x: 1,
+				x: ox + 1,
 				y: rowY,
 				width: 4,
 				height: 1,
@@ -572,14 +574,14 @@ export function renderExtensionsPane(options: {
 
 			const rowY = startY + rowOffsetY + i;
 			hitRegions.push({
-				x: 1,
+				x: ox + 1,
 				y: rowY,
 				width: extInnerW,
 				height: 1,
 				action: { type: "select_ext_row", index: realIdx, toggle: false },
 			});
 			hitRegions.push({
-				x: 1,
+				x: ox + 1,
 				y: rowY,
 				width: 4,
 				height: 1,
@@ -618,14 +620,14 @@ export function renderExtensionsPane(options: {
 
 			const rowY = startY + rowOffsetY + i;
 			hitRegions.push({
-				x: 1,
+				x: ox + 1,
 				y: rowY,
 				width: extInnerW,
 				height: 1,
 				action: { type: "select_ext_row", index: realIdx, toggle: false },
 			});
 			hitRegions.push({
-				x: 1,
+				x: ox + 1,
 				y: rowY,
 				width: 4,
 				height: 1,

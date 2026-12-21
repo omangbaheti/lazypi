@@ -1,9 +1,9 @@
 export type PaneId = "session" | "checkpoints" | "extensions" | "output";
 export type InputFocus = PaneId | "prompt";
 export type CheckpointFilter = "all" | "code" | "pinned" | "forks";
-export type ThreadKind = "main" | "fork" | "subagent";
+export type ThreadKind = "project" | "main" | "fork" | "subagent";
 export type ThreadStatus = "working" | "blocked" | "idle" | "done" | "error" | "cancelled" | "parked";
-export type ThreadFilter = "active" | "history";
+export type ThreadFilter = "global" | "project" | "history";
 export type ExtensionsTab = "skills" | "plugins" | "mcp";
 export type McpExposureMode = "codemode" | "deferred" | "direct" | "hidden";
 export type SkillInvocationState = "enabled" | "model-disabled" | "disabled";
@@ -178,6 +178,10 @@ export interface ThreadNode {
 	resolved: boolean;
 	resolvedAt?: number;
 	cwd: string;
+	/** Canonical project root directory (resolves worktrees to their main repo). */
+	projectRoot?: string;
+	/** Concise display name for the project (disambiguated when basenames collide). */
+	projectName?: string;
 	worktreeBranch?: string;
 	worktreePath?: string;
 	paneId?: string;
@@ -215,6 +219,7 @@ export interface PersistedLazyPiConfig {
 	skillSort?: SkillSortMode;
 	skillGroups?: Record<string, string>;
 	sidebarWidthRatio?: number;
+	threadsWidthRatio?: number;
 	diffFilesWidthRatio?: number;
 	mcpScope?: SkillConfigScope;
 	disabledSkills: string[];
@@ -243,6 +248,7 @@ export interface SessionUiStateEntry {
 	selectedCheckpointId?: string;
 	outputTab?: OutputTab;
 	sidebarWidthRatio?: number;
+	threadsWidthRatio?: number;
 	diffFilesWidthRatio?: number;
 }
 

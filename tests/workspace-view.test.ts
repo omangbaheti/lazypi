@@ -1368,7 +1368,7 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 });
 
 
-test("pressing f in [2] Checkpoints opens fork name modal and submits onForkCheckpoint", () => {
+test("pressing n in [2] Checkpoints opens fork name modal and submits onForkCheckpoint (f unbound)", () => {
 	const checkpoints = new CheckpointStore();
 	checkpoints.onUserPrompt("First checkpoint");
 	checkpoints.onAssistantEnd([{ type: "text", text: "Done 1" }]);
@@ -1422,11 +1422,15 @@ test("pressing f in [2] Checkpoints opens fork name modal and submits onForkChec
 		view.handleInput("k"); // select c01
 		assert.equal(view.getSelectedCheckpointId(), "c01");
 
-		// Press f -> opens Fork modal
+		// Press f -> does NOT open Fork modal (unified under n)
 		view.handleInput("f");
+		assert.equal(view.isForkModalOpen(), false);
+
+		// Press n -> opens Fork modal
+		view.handleInput("n");
 		assert.equal(view.isForkModalOpen(), true);
 		const modalPlain = stripAnsi(view.render(120).join("\n"));
-		assert.ok(modalPlain.includes("Fork Checkpoint c01 (f)"));
+		assert.ok(modalPlain.includes("Fork Checkpoint c01 (n)"));
 		assert.ok(modalPlain.includes("From") && modalPlain.includes("Name"));
 
 		// Esc cancels without forking
@@ -1434,8 +1438,8 @@ test("pressing f in [2] Checkpoints opens fork name modal and submits onForkChec
 		assert.equal(view.isForkModalOpen(), false);
 		assert.equal(forks.length, 0);
 
-		// Press f again, type custom conversation name, press Enter
-		view.handleInput("f");
+		// Press n again, type custom conversation name, press Enter
+		view.handleInput("n");
 		for (const ch of "try-oauth") view.handleInput(ch);
 		const typedPlain = stripAnsi(view.render(120).join("\n"));
 		assert.ok(typedPlain.includes("try-oauth"));
@@ -1889,20 +1893,26 @@ test("UI audit regressions: arrowRight badge, border clipping, Context focus/100
 	assert.equal(unfocusedRaw.includes("\x1b[7m"), false, "unfocused Context viewport must not emit inverse highlight");
 	assert.ok(unfocusedPlain.includes("▌"), "unfocused Context selected row should show ▌ marker");
 
-	// 4. Skills column stability (zero horizontal jump between focused & unfocused), Help modal key spacing, Fork modal click-inside, and 'a' enable-all in [3]
+	// 4. [3] auto-minimizes when unfocused, expands when focused with column stability between list & inspector focus, Help modal key spacing, Fork modal click-inside, and 'a' enable-all in [3]
 	const { view, skills } = makeHarness(140, 36);
 	try {
 		view.focusPane("checkpoints");
-		const unfocusedLines = view.render(140).map(stripAnsi);
+		assert.equal(view.isExtensionsEffectivelyCollapsed(), true, "[3] should auto-minimize when unfocused");
 		const skillName = skills[0]!.name;
-		const unfocusedRow = unfocusedLines.find((l) => l.slice(0, 44).includes(skillName))!;
-		const unfocusedCol = unfocusedRow.indexOf(skillName);
 
 		view.focusPane("extensions");
+		assert.equal(view.isExtensionsEffectivelyCollapsed(), false, "[3] should expand when focused");
 		const focusedLines = view.render(140).map(stripAnsi);
 		const focusedRow = focusedLines.find((l) => l.slice(0, 44).includes(skillName))!;
 		const focusedCol = focusedRow.indexOf(skillName);
+
+		// Press Enter to move focus to right-side SKILL.md inspector (list stays expanded, unfocused)
+		view.handleInput("\r");
+		const inspectorFocusedLines = view.render(140).map(stripAnsi);
+		const unfocusedRow = inspectorFocusedLines.find((l) => l.slice(0, 44).includes(skillName))!;
+		const unfocusedCol = unfocusedRow.indexOf(skillName);
 		assert.equal(focusedCol, unfocusedCol, "skill name column must not shift horizontally on focus change");
+		view.handleInput("\x1b"); // Esc back to [3] list
 
 		// Pressing 'n' disables all skills, then 'a' enables all skills without stealing focus to prompt
 		view.handleInput("n");
@@ -1919,7 +1929,7 @@ test("UI audit regressions: arrowRight badge, border clipping, Context focus/100
 
 		// Fork modal: clicking Worktree pill toggles mode without closing modal; clicking outside closes it
 		view.focusPane("checkpoints");
-		view.handleInput("f");
+		view.handleInput("n");
 		assert.equal(view.isForkModalOpen(), true);
 		assert.equal(view.isForkModalWorktree(), false);
 		const forkLines = view.render(140).map(stripAnsi);

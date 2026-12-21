@@ -1654,6 +1654,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 						outputTab: restoredUi?.outputTab,
 						sidebarWidthRatio:
 							restoredUi?.sidebarWidthRatio ?? config.sidebarWidthRatio,
+						threadsWidthRatio:
+							restoredUi?.threadsWidthRatio ?? config.threadsWidthRatio,
 						diffFilesWidthRatio:
 							restoredUi?.diffFilesWidthRatio ?? config.diffFilesWidthRatio,
 						callbacks: {
@@ -1767,6 +1769,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 								if (ok) {
 									view?.showToast(`Renamed fork → "${newName}"`);
 									void refreshForks();
+									void refreshThreads();
 								} else {
 									view?.showToast("Could not rename fork");
 								}

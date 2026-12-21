@@ -94,7 +94,10 @@ import {
 	formatDisplayDir,
 	fuzzyFindDirectories,
 	getVisibleThreadNodes,
+	normalizeCollapseKey,
+	normalizeThreadFilter,
 	normalizeThreadPath,
+	resolveCurrentProjectRoot,
 	type ThreadUiSyncState,
 } from "./threads.ts";
 import {
@@ -132,7 +135,11 @@ export interface WorkspaceCallbacks {
 	onToggleExtCollapse(collapsed: boolean): void;
 	onExtensionsTabChange(tab: ExtensionsTab): void;
 	onOutputTabChange?(tab: OutputTab): void;
-	onLayoutResize?(ratios: { sidebarWidthRatio: number; diffFilesWidthRatio: number }): void;
+	onLayoutResize?(ratios: {
+		sidebarWidthRatio: number;
+		threadsWidthRatio?: number;
+		diffFilesWidthRatio: number;
+	}): void;
 	onPinCheckpoint(id: string, pinned: boolean): void;
 	onForkCheckpoint?(checkpointId: string, name: string, options?: { worktree?: boolean }): void;
 	onCreateThread?(name: string, options?: { worktree?: boolean; cwd?: string }): void;
@@ -178,6 +185,8 @@ export interface WorkspaceCallbacks {
 }
 
 type SessionMeta = ReturnType<WorkspaceCallbacks["getSessionMeta"]>;
+
+const THREAD_FILTERS: readonly ThreadFilter[] = ["global", "project", "history"];
 
 export class LazyPiWorkspaceView implements Component, Focusable {
 	focused = true;
@@ -230,6 +239,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		| { startX: number; endX: number; startY: number; endY: number }
 		| undefined;
 	private sidebarWidthRatio: number;
+	private threadsWidthRatio: number;
 	private diffFilesWidthRatio: number;
 	private ckptScroll = 0;
 	private forkCursor = 0;
@@ -250,9 +260,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private forkModalField: "name" | "dir" | "mode" = "name";
 	private forkDirMatches: string[] = [];
 	private forkDirMatchIdx = 0;
-	private threadFilter: ThreadFilter = "active";
+	private threadFilter: ThreadFilter = "global";
+	private lastActiveThreadFilter: "global" | "project" = "global";
 	private threadCursor = 0;
 	private threadScroll = 0;
+	private lastThreadsViewportHeight = 10;
 	private selectedThreadPath: string | undefined;
 	private collapsedThreadPaths = new Set<string>();
 	private lastVisitedThreadPath: string | undefined;
@@ -309,6 +321,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		height: 36,
 		narrow: false,
 		leftWidth: 38,
+		threadsWidth: 0,
+		midStartX: 0,
+		midWidth: 38,
 		mainStartY: 0,
 		mainHeight: 31,
 		ckptStartY: 3,
@@ -332,6 +347,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		selectedCheckpointId?: string;
 		outputTab?: OutputTab;
 		sidebarWidthRatio?: number;
+		threadsWidthRatio?: number;
 		diffFilesWidthRatio?: number;
 	}) {
 		this.tui = options.tui;
@@ -385,6 +401,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			typeof options.sidebarWidthRatio === "number" && Number.isFinite(options.sidebarWidthRatio)
 				? Math.max(0.18, Math.min(0.62, options.sidebarWidthRatio))
 				: 0.3;
+		this.threadsWidthRatio =
+			typeof options.threadsWidthRatio === "number" && Number.isFinite(options.threadsWidthRatio)
+				? Math.max(0.14, Math.min(0.38, options.threadsWidthRatio))
+				: 0.23;
 		this.diffFilesWidthRatio =
 			typeof options.diffFilesWidthRatio === "number" &&
 			Number.isFinite(options.diffFilesWidthRatio)
@@ -632,8 +652,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.forkDirMatchIdx = 0;
 	}
 
-	openNewThreadModal(worktree = false): void {
-		const rawCwd = this.callbacks.getSessionMeta().cwd || process.cwd();
+	openNewThreadModal(worktree = false, explicitCwd?: string): void {
+		const rawCwd = explicitCwd || this.callbacks.getSessionMeta().cwd || process.cwd();
 		this.forkModalMode = "new-thread";
 		this.forkModalWorktree = worktree;
 		this.forkModalField = "name";
@@ -664,6 +684,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			threadFilter: this.threadFilter,
 			collapsedPaths: Array.from(this.collapsedThreadPaths),
 			sidebarWidthRatio: this.sidebarWidthRatio,
+			threadsWidthRatio: this.threadsWidthRatio,
 			zenMode: this.zenMode,
 			handedOffAt: Date.now(),
 		};
@@ -675,13 +696,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.lastVisitedThreadPath = sync.lastVisitedPath;
 		}
 		if (Array.isArray(sync.collapsedPaths)) {
-			this.collapsedThreadPaths = new Set(sync.collapsedPaths);
+			this.collapsedThreadPaths = new Set(
+				sync.collapsedPaths.map((p) => normalizeCollapseKey(p)).filter(Boolean),
+			);
 		}
-		if (sync.threadFilter === "active" || sync.threadFilter === "history") {
-			this.threadFilter = sync.threadFilter;
+		if (sync.threadFilter) {
+			this.threadFilter = normalizeThreadFilter(sync.threadFilter);
+			if (this.threadFilter !== "history") this.lastActiveThreadFilter = this.threadFilter;
 		}
 		if (typeof sync.sidebarWidthRatio === "number" && Number.isFinite(sync.sidebarWidthRatio)) {
-			this.sidebarWidthRatio = Math.max(0.16, Math.min(0.48, sync.sidebarWidthRatio));
+			this.sidebarWidthRatio = Math.max(0.16, Math.min(0.62, sync.sidebarWidthRatio));
+		}
+		if (typeof sync.threadsWidthRatio === "number" && Number.isFinite(sync.threadsWidthRatio)) {
+			this.threadsWidthRatio = Math.max(0.14, Math.min(0.38, sync.threadsWidthRatio));
 		}
 		const isTargetedHere =
 			Boolean(curNorm) &&
@@ -775,6 +802,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	isExtensionsCollapsed(): boolean {
 		return this.extensionsCollapsed;
+	}
+
+	private isThreadsFocused(): boolean {
+		return (
+			this.activeFocus === "session" ||
+			(this.activeFocus === "prompt" && this.lastWorkspacePane === "session")
+		);
+	}
+
+	isThreadsMinimized(): boolean {
+		return !this.zenMode && !this.layoutMeta.narrow && this.hasThreadTree() && !this.isThreadsFocused();
+	}
+
+	isExtensionsEffectivelyCollapsed(): boolean {
+		return this.extensionsCollapsed || this.activeFocus !== "extensions";
 	}
 
 	isZenMode(): boolean {
@@ -941,7 +983,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.getAllThreads(),
 			this.threadFilter,
 			this.collapsedThreadPaths,
+			this.callbacks.getSessionMeta().cwd,
 		);
+	}
+
+	private setThreadFilter(next: ThreadFilter): void {
+		this.threadFilter = next;
+		if (next !== "history") this.lastActiveThreadFilter = next;
+		this.threadCursor = 0;
+		this.selectedThreadPath = undefined;
+		this.threadScroll = 0;
 	}
 
 	private syncThreadCursor(visible: readonly ThreadNode[]): number {
@@ -955,10 +1006,43 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.threadCursor = pinnedIdx;
 				return pinnedIdx;
 			}
+		} else {
+			const currentIdx = visible.findIndex((t) => t.isCurrent);
+			if (currentIdx >= 0) {
+				this.threadCursor = currentIdx;
+				this.selectedThreadPath = visible[currentIdx]!.sessionPath;
+				return currentIdx;
+			}
 		}
 		this.threadCursor = Math.max(0, Math.min(visible.length - 1, this.threadCursor));
 		this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
 		return this.threadCursor;
+	}
+
+	private moveThreadCursorTo(visible: readonly ThreadNode[], nextIdx: number): void {
+		if (visible.length === 0) return;
+		this.threadCursor = Math.max(0, Math.min(visible.length - 1, nextIdx));
+		this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
+		this.outputScroll = 0;
+		this.transcriptCursor = 0;
+	}
+
+	private scrollThreadsViewport(deltaRows: number): void {
+		const visible = this.getVisibleThreads();
+		if (visible.length === 0) return;
+		this.syncThreadCursor(visible);
+		const bodyH = Math.max(1, this.lastThreadsViewportHeight);
+		const maxScroll = Math.max(0, visible.length - bodyH);
+		if (maxScroll === 0) {
+			this.moveThreadCursorTo(visible, this.threadCursor + (deltaRows > 0 ? 1 : -1));
+			return;
+		}
+		this.threadScroll = Math.max(0, Math.min(maxScroll, this.threadScroll + deltaRows));
+		if (this.threadCursor < this.threadScroll) {
+			this.moveThreadCursorTo(visible, this.threadScroll);
+		} else if (this.threadCursor >= this.threadScroll + bodyH) {
+			this.moveThreadCursorTo(visible, this.threadScroll + bodyH - 1);
+		}
 	}
 
 	private getCurrentThreadNode(): ThreadNode | undefined {
@@ -991,7 +1075,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (visible.length === 0) return undefined;
 		const clamped = this.syncThreadCursor(visible);
 		const t = visible[clamped];
-		if (t && !t.isCurrent && !t.isSynthetic && t.sessionPath) return t;
+		if (t && t.kind !== "project" && !t.isCurrent && !t.isSynthetic && t.sessionPath) return t;
 		return undefined;
 	}
 
@@ -1239,12 +1323,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.showToast(`Diff files width ${Math.round(next * 100)}%`, 1500);
 			return;
 		}
+		if (!this.zenMode && this.hasThreadTree() && this.activeFocus === "session") {
+			const next =
+				Math.round(Math.max(0.14, Math.min(0.38, this.threadsWidthRatio + step)) * 100) / 100;
+			this.threadsWidthRatio = next;
+			this.callbacks.onLayoutResize?.({
+				sidebarWidthRatio: this.sidebarWidthRatio,
+				threadsWidthRatio: this.threadsWidthRatio,
+				diffFilesWidthRatio: this.diffFilesWidthRatio,
+			});
+			this.showToast(`Threads width ${Math.round(next * 100)}%`, 1500);
+			return;
+		}
 		if (!this.zenMode) {
 			const next =
 				Math.round(Math.max(0.18, Math.min(0.62, this.sidebarWidthRatio + step)) * 100) / 100;
 			this.sidebarWidthRatio = next;
 			this.callbacks.onLayoutResize?.({
 				sidebarWidthRatio: this.sidebarWidthRatio,
+				threadsWidthRatio: this.threadsWidthRatio,
 				diffFilesWidthRatio: this.diffFilesWidthRatio,
 			});
 			this.showToast(`Sidebar width ${Math.round(next * 100)}%`, 1500);
@@ -1539,7 +1636,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		// ── NAV Mode (Lazygit + Vim) ──────────────────────────────────────────
-		// Style B Pure Vim thread-hop & thread-create chords (gt / gT / gp / gl / ga / gH / gn / gN / gf / gF)
+		// Style B Pure Vim thread-hop & thread-create chords (gt / gT / gp / gl / ga / gH / gn / gN)
 		if (this.preGState) {
 			const snap = this.preGState;
 			this.preGState = undefined;
@@ -1552,9 +1649,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					ch === "a" ||
 					ch === "H" ||
 					ch === "n" ||
-					ch === "N" ||
-					ch === "f" ||
-					ch === "F") &&
+					ch === "N") &&
 				this.hasThreadTree()
 			) {
 				this.restorePreGState(snap);
@@ -1774,34 +1869,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	private handleStyleBThreadChord(
-		key: "t" | "T" | "p" | "l" | "a" | "H" | "n" | "N" | "f" | "F",
+		key: "t" | "T" | "p" | "l" | "a" | "H" | "n" | "N",
 	): void {
 		if (key === "n" || key === "N") {
 			this.openNewThreadModal(key === "N");
 			return;
 		}
-		if (key === "f" || key === "F") {
-			const cur = this.syncSelectedCheckpoint();
-			if (!cur) {
-				this.showToast("No checkpoint selected to fork");
-				return;
-			}
-			this.openForkModal(cur.id, key === "F");
-			return;
-		}
 		const all = this.getAllThreads();
 		const current = this.getCurrentThreadNode();
 		if (key === "H") {
-			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
-			this.threadCursor = 0;
-			this.selectedThreadPath = undefined;
-			this.threadScroll = 0;
+			this.setThreadFilter(this.threadFilter === "history" ? this.lastActiveThreadFilter : "history");
 			this.focusPane("session");
 			this.tui.requestRender();
 			return;
 		}
 		if (key === "t" || key === "T") {
-			const visibleActive = getVisibleThreadNodes(all, "active", this.collapsedThreadPaths);
+			const visibleActive = getVisibleThreadNodes(
+				all,
+				this.lastActiveThreadFilter,
+				this.collapsedThreadPaths,
+				this.callbacks.getSessionMeta().cwd,
+			);
 			const target = findNextThread(visibleActive, current?.sessionPath, key === "t" ? 1 : -1);
 			if (!target || target.isCurrent) {
 				this.showToast("No other active thread");
@@ -1842,25 +1930,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	private handleThreadsKey(data: string, ch: string | undefined): void {
 		const visible = this.getVisibleThreads();
+		if (visible.length > 0) this.syncThreadCursor(visible);
+		const selected = visible[this.threadCursor];
+
 		if (ch === "H") {
-			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
-			this.threadCursor = 0;
-			this.selectedThreadPath = undefined;
-			this.threadScroll = 0;
+			this.setThreadFilter(this.threadFilter === "history" ? this.lastActiveThreadFilter : "history");
 			this.tui.requestRender();
 			return;
 		}
 		if (ch === "n" || ch === "N") {
-			this.openNewThreadModal(ch === "N");
-			return;
-		}
-		if (ch === "f" || ch === "F") {
-			const cur = this.syncSelectedCheckpoint();
-			if (!cur) {
-				this.showToast("No checkpoint selected to fork");
-				return;
-			}
-			this.openForkModal(cur.id, ch === "F");
+			const preferredCwd =
+				selected?.kind === "project"
+					? selected.projectRoot || selected.cwd
+					: selected?.projectRoot || undefined;
+			this.openNewThreadModal(ch === "N", preferredCwd);
 			return;
 		}
 		if (ch === "X") {
@@ -1870,45 +1953,85 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			return;
 		}
+		if (ch === "h" || matchesKey(data, "left")) {
+			if (
+				selected &&
+				this.threadFilter !== "history" &&
+				selected.hasChildren &&
+				!this.collapsedThreadPaths.has(selected.sessionPath)
+			) {
+				this.collapsedThreadPaths.add(selected.sessionPath);
+				this.tui.requestRender();
+				return;
+			}
+			this.setThreadFilter(cycleItem(THREAD_FILTERS, this.threadFilter, -1));
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "l" || matchesKey(data, "right")) {
+			if (
+				selected &&
+				this.threadFilter !== "history" &&
+				selected.hasChildren &&
+				this.collapsedThreadPaths.has(selected.sessionPath)
+			) {
+				this.collapsedThreadPaths.delete(selected.sessionPath);
+				this.tui.requestRender();
+				return;
+			}
+			this.setThreadFilter(cycleItem(THREAD_FILTERS, this.threadFilter, 1));
+			this.tui.requestRender();
+			return;
+		}
 		if (visible.length === 0) return;
-		this.syncThreadCursor(visible);
-		const selected = visible[this.threadCursor];
+
+		const pageStep = Math.max(4, this.lastThreadsViewportHeight);
+		const halfPage = Math.max(2, Math.floor(this.lastThreadsViewportHeight / 2));
 
 		if (ch === "j" || matchesKey(data, "down")) {
-			this.threadCursor = Math.min(visible.length - 1, this.threadCursor + 1);
-			this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
-			this.outputScroll = 0;
-			this.transcriptCursor = 0;
+			this.moveThreadCursorTo(visible, this.threadCursor + 1);
 			this.tui.requestRender();
 			return;
 		}
 		if (ch === "k" || matchesKey(data, "up")) {
-			this.threadCursor = Math.max(0, this.threadCursor - 1);
-			this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
-			this.outputScroll = 0;
-			this.transcriptCursor = 0;
+			this.moveThreadCursorTo(visible, this.threadCursor - 1);
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "J" || matchesKey(data, "pageDown")) {
+			this.moveThreadCursorTo(visible, this.threadCursor + pageStep);
+			this.tui.requestRender();
+			return;
+		}
+		if (ch === "K" || matchesKey(data, "pageUp")) {
+			this.moveThreadCursorTo(visible, this.threadCursor - pageStep);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+d")) {
+			this.moveThreadCursorTo(visible, this.threadCursor + halfPage);
+			this.tui.requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+u")) {
+			this.moveThreadCursorTo(visible, this.threadCursor - halfPage);
 			this.tui.requestRender();
 			return;
 		}
 		if (ch === "g") {
-			this.threadCursor = 0;
-			this.selectedThreadPath = visible[0]?.sessionPath;
-			this.outputScroll = 0;
-			this.transcriptCursor = 0;
+			this.moveThreadCursorTo(visible, 0);
+			this.threadScroll = 0;
 			this.tui.requestRender();
 			return;
 		}
 		if (ch === "G") {
-			this.threadCursor = Math.max(0, visible.length - 1);
-			this.selectedThreadPath = visible[this.threadCursor]?.sessionPath;
-			this.outputScroll = 0;
-			this.transcriptCursor = 0;
+			this.moveThreadCursorTo(visible, visible.length - 1);
 			this.tui.requestRender();
 			return;
 		}
 		if (!selected) return;
 		if (ch === " " || matchesKey(data, "space")) {
-			if (selected.hasChildren && this.threadFilter === "active") {
+			if (selected.hasChildren && this.threadFilter !== "history") {
 				if (this.collapsedThreadPaths.has(selected.sessionPath)) {
 					this.collapsedThreadPaths.delete(selected.sessionPath);
 				} else {
@@ -1918,33 +2041,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			return;
 		}
-		if (ch === "h" || matchesKey(data, "left")) {
-			if (this.threadFilter === "active" && selected.hasChildren && !this.collapsedThreadPaths.has(selected.sessionPath)) {
-				this.collapsedThreadPaths.add(selected.sessionPath);
-				this.tui.requestRender();
-				return;
-			}
-			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
-			this.threadCursor = 0;
-			this.selectedThreadPath = undefined;
-			this.threadScroll = 0;
-			this.tui.requestRender();
-			return;
-		}
-		if (ch === "l" || matchesKey(data, "right")) {
-			if (this.threadFilter === "active" && selected.hasChildren && this.collapsedThreadPaths.has(selected.sessionPath)) {
-				this.collapsedThreadPaths.delete(selected.sessionPath);
-				this.tui.requestRender();
-				return;
-			}
-			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
-			this.threadCursor = 0;
-			this.selectedThreadPath = undefined;
-			this.threadScroll = 0;
-			this.tui.requestRender();
-			return;
-		}
 		if (matchesKey(data, "enter")) {
+			if (selected.kind === "project") {
+				if (this.collapsedThreadPaths.has(selected.sessionPath)) {
+					this.collapsedThreadPaths.delete(selected.sessionPath);
+				} else {
+					this.collapsedThreadPaths.add(selected.sessionPath);
+				}
+				this.tui.requestRender();
+				return;
+			}
 			if (selected.resolved) {
 				this.callbacks.onUnresolveThread?.(selected);
 			} else {
@@ -1952,7 +2058,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			return;
 		}
-		if (ch === "x" && this.threadFilter === "active") {
+		if (ch === "x" && this.threadFilter !== "history") {
+			if (selected.kind === "project") {
+				this.showToast("Select a thread to resolve");
+				return;
+			}
 			if (selected.isCurrent) {
 				this.showToast("Switch to another thread before resolving the active one");
 				return;
@@ -1964,7 +2074,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.callbacks.onUnresolveThread?.(selected);
 			return;
 		}
-		if (ch === "r" && !selected.isSynthetic && selected.sessionPath) {
+		if (ch === "r" && selected.kind !== "project" && !selected.isSynthetic && selected.sessionPath) {
 			this.openRenameForkModal({
 				path: selected.sessionPath,
 				id: selected.id,
@@ -1997,10 +2107,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private cycleActivePaneTab(delta: -1 | 1): void {
 		const pane = this.zenMode ? "output" : this.activeFocus;
 		if (pane === "session" && this.hasThreadTree()) {
-			this.threadFilter = this.threadFilter === "active" ? "history" : "active";
-			this.threadCursor = 0;
-			this.selectedThreadPath = undefined;
-			this.threadScroll = 0;
+			this.setThreadFilter(cycleItem(THREAD_FILTERS, this.threadFilter, delta));
 			this.tui.requestRender();
 			return;
 		}
@@ -2034,16 +2141,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (ch === "n" || ch === "N") {
-			this.openNewThreadModal(ch === "N");
-			return;
-		}
-		if (ch === "f" || ch === "F") {
 			const cur = this.syncSelectedCheckpoint();
 			if (!cur) {
 				this.showToast("No checkpoint selected to fork");
 				return;
 			}
-			this.openForkModal(cur.id, ch === "F");
+			this.openForkModal(cur.id, ch === "N");
 			return;
 		}
 
@@ -2878,7 +2981,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	private getThreadPickerMatches(): ThreadNode[] {
-		const all = this.getAllThreads();
+		const all = this.getAllThreads().filter((n) => n.kind !== "project");
 		const q = this.threadPickerQuery.trim();
 		if (!q) {
 			return [...all].sort((a, b) => {
@@ -2888,7 +2991,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		const scored: Array<{ node: ThreadNode; score: number }> = [];
 		for (const node of all) {
-			const hay = `${node.name} ${node.kind} ${node.worktreeBranch ?? ""} ${node.model ?? ""} ${node.status} ${node.resolved ? "history resolved" : "active"}`;
+			const hay = `${node.projectName ?? ""} ${node.name} ${node.kind} ${node.worktreeBranch ?? ""} ${node.model ?? ""} ${node.cwd} ${node.status} ${node.resolved ? "history resolved" : "active global"}`;
 			const hit = fuzzyMatch(q, hay);
 			if (hit.matches) scored.push({ node, score: hit.score + (node.resolved ? 50 : 0) });
 		}
@@ -3094,6 +3197,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			if (this.layoutMeta.narrow) {
 				const pane = this.activeFocus === "prompt" ? this.lastWorkspacePane : this.activeFocus;
+				if (pane === "session" && this.hasThreadTree()) {
+					this.scrollThreadsViewport(delta * 3);
+					return { handled: true, render: true };
+				}
 				if (pane === "checkpoints") {
 					if (this.ckptFilter === "forks") this.moveForkCursor(delta > 0 ? 1 : -1);
 					else this.jumpCheckpointDelta(delta > 0 ? 1 : -1);
@@ -3110,7 +3217,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return { handled: true, render: true };
 			}
 			if (event.x >= this.layoutMeta.rightStartX) {
-				if (this.activeFocus === "extensions" && !this.extensionsCollapsed) {
+				if (this.activeFocus === "extensions" && !this.isExtensionsEffectivelyCollapsed()) {
 					this.extInspectorScroll = Math.max(
 						0,
 						Math.min(this.lastExtInspectorMaxScroll, this.extInspectorScroll + delta * 3),
@@ -3120,21 +3227,31 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				wheelOverOutput();
 				return { handled: true, render: true };
 			}
-			if (event.y >= this.layoutMeta.ckptStartY && event.y < this.layoutMeta.ckptEndY) {
-				if (this.ckptFilter === "forks") this.moveForkCursor(delta > 0 ? 1 : -1);
-				else this.jumpCheckpointDelta(delta > 0 ? 1 : -1);
+			if (
+				this.layoutMeta.threadsWidth > 6 &&
+				event.x < this.layoutMeta.threadsWidth &&
+				this.hasThreadTree()
+			) {
+				this.scrollThreadsViewport(delta * 3);
 				return { handled: true, render: true };
 			}
-			if (
-				!this.extensionsCollapsed &&
-				event.y >= this.layoutMeta.extStartY &&
-				event.y < this.layoutMeta.extEndY
-			) {
-				const items = this.getFilteredExtensions();
-				if (items.length > 0) {
-					this.extCursor = Math.max(0, Math.min(items.length - 1, this.extCursor + delta));
+			if (event.x >= this.layoutMeta.midStartX && event.x < this.layoutMeta.rightStartX) {
+				if (event.y >= this.layoutMeta.ckptStartY && event.y < this.layoutMeta.ckptEndY) {
+					if (this.ckptFilter === "forks") this.moveForkCursor(delta > 0 ? 1 : -1);
+					else this.jumpCheckpointDelta(delta > 0 ? 1 : -1);
+					return { handled: true, render: true };
 				}
-				return { handled: true, render: true };
+				if (
+					!this.isExtensionsEffectivelyCollapsed() &&
+					event.y >= this.layoutMeta.extStartY &&
+					event.y < this.layoutMeta.extEndY
+				) {
+					const items = this.getFilteredExtensions();
+					if (items.length > 0) {
+						this.extCursor = Math.max(0, Math.min(items.length - 1, this.extCursor + delta));
+					}
+					return { handled: true, render: true };
+				}
 			}
 			return { handled: true, render: false };
 		}
@@ -3226,7 +3343,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.callbacks.onDisableLazyPi?.();
 				return;
 			case "toggle_ext_collapse":
-				this.setExtensionsCollapsed(!this.extensionsCollapsed);
+				if (this.isExtensionsEffectivelyCollapsed()) {
+					if (this.extensionsCollapsed) this.setExtensionsCollapsed(false);
+					this.focusPane("extensions");
+				} else {
+					this.setExtensionsCollapsed(true);
+					if (this.activeFocus === "extensions") this.focusPane("checkpoints");
+				}
 				return;
 			case "select_ckpt_filter": {
 				this.focusPane("checkpoints");
@@ -3239,10 +3362,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return;
 			case "select_thread_filter":
 				this.focusPane("session");
-				this.threadFilter = action.filter;
-				this.threadCursor = 0;
-				this.selectedThreadPath = undefined;
-				this.threadScroll = 0;
+				this.setThreadFilter(action.filter);
 				return;
 			case "toggle_thread_collapse":
 				this.focusPane("session");
@@ -3262,6 +3382,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				if (action.activate || this.threadCursor === idx) {
 					this.threadCursor = idx;
 					this.selectedThreadPath = target.sessionPath;
+					if (target.kind === "project") {
+						if (this.collapsedThreadPaths.has(target.sessionPath)) {
+							this.collapsedThreadPaths.delete(target.sessionPath);
+						} else {
+							this.collapsedThreadPaths.add(target.sessionPath);
+						}
+						return;
+					}
 					if (target.resolved) this.callbacks.onUnresolveThread?.(target);
 					else this.activateThreadNode(target);
 					return;
@@ -3516,6 +3644,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				height: termHeight,
 				narrow: false,
 				leftWidth: 0,
+				threadsWidth: 0,
+				midStartX: 0,
+				midWidth: 0,
 				mainStartY: 0,
 				mainHeight,
 				ckptStartY: 0,
@@ -3531,6 +3662,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				height: termHeight,
 				narrow: true,
 				leftWidth: safeWidth,
+				threadsWidth: safeWidth,
+				midStartX: 0,
+				midWidth: safeWidth,
 				mainStartY: 0,
 				mainHeight,
 				ckptStartY: 1,
@@ -3546,6 +3680,70 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				selectedCkpt,
 				counts,
 			);
+		} else if (this.hasThreadTree()) {
+			// 3-column layout: [1] Threads (auto-minimizes to borderless left strip when unfocused) | [2] Checkpoints + [3] Skills | [4] Output
+			const threadsExpanded = this.isThreadsFocused();
+			const maxThreadsW = Math.max(18, Math.floor(safeWidth * 0.38));
+			const threadsWidth = threadsExpanded
+				? Math.max(18, Math.min(maxThreadsW, Math.round(safeWidth * this.threadsWidthRatio)))
+				: 6;
+			const maxMidW = Math.max(20, safeWidth - threadsWidth - 26);
+			const midWidth = Math.max(
+				20,
+				Math.min(
+					maxMidW,
+					Math.round(safeWidth * this.sidebarWidthRatio * (threadsExpanded ? 0.8 : 0.9)),
+				),
+			);
+			const midStartX = threadsWidth + 1;
+			const rightStartX = midStartX + midWidth + 1;
+			const rightWidth = Math.max(20, safeWidth - rightStartX);
+
+			this.layoutMeta = {
+				width: safeWidth,
+				height: termHeight,
+				narrow: false,
+				leftWidth: threadsWidth + 1 + midWidth,
+				threadsWidth,
+				midStartX,
+				midWidth,
+				mainStartY: 0,
+				mainHeight,
+				ckptStartY: 0,
+				ckptEndY: 0,
+				extStartY: 0,
+				extEndY: 0,
+				rightStartX,
+			};
+
+			// Compute filtered extensions at most once per frame (shared by [3] list & [4] inspector)
+			const filteredExt = !this.isExtensionsEffectivelyCollapsed()
+				? this.getFilteredExtensions()
+				: undefined;
+
+			const threadsLines = threadsExpanded
+				? this.renderStatusPane(threadsWidth, mainHeight, 0, meta, selectedCkpt, counts)
+				: this.renderMinimizedThreadsRail(threadsWidth, mainHeight, 0);
+			const midLines = this.renderMiddleRail(
+				midStartX,
+				midWidth,
+				mainHeight,
+				selectedCkpt,
+				counts,
+				filteredExt,
+			);
+			const rightLines = this.renderRightRail(
+				rightStartX,
+				0,
+				rightWidth,
+				mainHeight,
+				meta,
+				selectedCkpt,
+				false,
+				filteredExt,
+			);
+			const leftCombined = joinColumns(threadsLines, midLines, threadsWidth, midWidth, 1);
+			workspaceLines = joinColumns(leftCombined, rightLines, threadsWidth + 1 + midWidth, rightWidth, 1);
 		} else {
 			const leftWidth = Math.max(
 				20,
@@ -3558,6 +3756,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				height: termHeight,
 				narrow: false,
 				leftWidth,
+				threadsWidth: 0,
+				midStartX: 0,
+				midWidth: leftWidth,
 				mainStartY: 0,
 				mainHeight,
 				ckptStartY: 0,
@@ -3568,7 +3769,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			};
 
 			// Compute filtered extensions at most once per frame (shared by [3] list & [4] inspector)
-			const filteredExt = !this.extensionsCollapsed ? this.getFilteredExtensions() : undefined;
+			const filteredExt = !this.isExtensionsEffectivelyCollapsed()
+				? this.getFilteredExtensions()
+				: undefined;
 
 			const leftLines = this.renderLeftRail(
 				leftWidth,
@@ -4011,23 +4214,135 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		});
 	}
 
+	private renderMinimizedThreadsRail(width: number, height: number, startY: number): string[] {
+		this.hitRegions.push({
+			x: 0,
+			y: startY,
+			width,
+			height,
+			action: { type: "focus_pane", pane: "session" },
+		});
+		const g = getGlyphs();
+		const all = this.getAllThreads();
+		const attn = countThreadAttention(all, this.callbacks.getSessionMeta().cwd);
+		const contentW = Math.max(1, width - 1);
+		const divider = paint("│", PALETTE.border);
+		const blankCell = " ".repeat(contentW);
+
+		const centerCell = (styled: string): string => {
+			const w = visibleWidth(styled);
+			if (w >= contentW) return padRight(truncateToWidth(styled, contentW, ""), contentW);
+			const leftPad = Math.ceil((contentW - w) / 2);
+			return `${" ".repeat(leftPad)}${styled}${" ".repeat(Math.max(0, contentW - leftPad - w))}`;
+		};
+
+		const caretColor =
+			attn.blocked > 0 ? PALETTE.danger : attn.working > 0 ? PALETTE.accent : PALETTE.inkMuted;
+		const cells: string[] = [
+			centerCell(paint("[1]", PALETTE.ink, PALETTE.bold)),
+			centerCell(paint(g.caretRight, caretColor)),
+		];
+		if (attn.blocked > 0) {
+			cells.push(centerCell(paint(`!${attn.blocked}`, PALETTE.danger, PALETTE.bold)));
+		} else if (attn.working > 0) {
+			cells.push(centerCell(paint(`${attn.working}w`, PALETTE.accent, PALETTE.bold)));
+		} else if (attn.done > 0) {
+			cells.push(centerCell(paint(`${attn.done}${g.check}`, PALETTE.success)));
+		}
+		const cnt = attn.active > 999 ? "999+" : String(attn.active);
+		cells.push(centerCell(paint(cnt, PALETTE.inkMuted)));
+
+		const lines: string[] = [];
+		for (let i = 0; i < height; i++) {
+			const cell = cells[i] ?? blankCell;
+			lines.push(`${cell}${divider}`);
+		}
+		return lines;
+	}
+
 	private renderThreadsPane(width: number, height: number, startY: number): string[] {
 		const g = getGlyphs();
 		const all = this.getAllThreads();
-		const attn = countThreadAttention(all);
+		const currentCwd = this.callbacks.getSessionMeta().cwd;
+		const currentProjectRoot = resolveCurrentProjectRoot(all, currentCwd);
+		const attn = countThreadAttention(all, currentCwd);
 		const visible = this.getVisibleThreads();
 		const isFocused =
 			this.activeFocus === "session" ||
 			(this.activeFocus === "prompt" && this.lastWorkspacePane === "session");
 		const innerW = Math.max(8, width - 2);
 		const bodyH = Math.max(1, height - 2);
+		this.lastThreadsViewportHeight = bodyH;
 
-		const activeLbl = `Active(${attn.active})`;
-		const historyLbl = attn.resolved > 0 ? `Hist(${attn.resolved})` : "Hist";
-		const tabItems: Array<[string, ThreadFilter]> = [
-			[activeLbl, "active"],
-			[historyLbl, "history"],
+		const rightRich =
+			attn.blocked > 0
+				? paint(`!${attn.blocked}`, PALETTE.danger, PALETTE.bold)
+				: attn.working > 0
+					? paint(`${attn.working}w`, PALETTE.accent)
+					: undefined;
+
+		const fullGlobal = `Global(${attn.active})`;
+		const fullProject = `Project(${attn.projectActive})`;
+		const fullHist = attn.resolved > 0 ? `Hist(${attn.resolved})` : "Hist";
+		const rightBudget = rightRich ? visibleWidth(rightRich) + 5 : 3;
+		const availTitleW = Math.max(9, innerW - rightBudget - 4);
+		const candidates: Array<{ sep: string; items: Array<[string, ThreadFilter]> }> = [
+			{
+				sep: " · ",
+				items: [
+					[fullGlobal, "global"],
+					[fullProject, "project"],
+					[fullHist, "history"],
+				],
+			},
+			{
+				sep: " · ",
+				items: [
+					["Global", "global"],
+					["Project", "project"],
+					[fullHist, "history"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Global", "global"],
+					["Project", "project"],
+					[fullHist, "history"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Global", "global"],
+					["Proj", "project"],
+					[fullHist, "history"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Glb", "global"],
+					["Prj", "project"],
+					[fullHist, "history"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Glb", "global"],
+					["Prj", "project"],
+					["H", "history"],
+				],
+			},
 		];
+		const chosen =
+			candidates.find((c) => {
+				const w = c.items.reduce((sum, [lbl]) => sum + lbl.length, 0) + c.sep.length * (c.items.length - 1);
+				return w <= availTitleW;
+			}) ?? candidates[candidates.length - 1]!;
+		const sepRaw = chosen.sep;
+		const tabItems = chosen.items;
 		const titleRich =
 			`${paint("[1]", isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ` +
 			tabItems
@@ -4036,9 +4351,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						? paint(lbl, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
 						: paint(lbl, PALETTE.inkMuted),
 				)
-				.join(paint(" · ", PALETTE.border));
+				.join(paint(sepRaw, PALETTE.border));
 
-		// Clickable Active / History sub-tabs in top border
+		// Clickable Global / Project / Hist sub-tabs in top border
 		let tx = 7;
 		for (const [lbl, f] of tabItems) {
 			this.hitRegions.push({
@@ -4048,21 +4363,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				height: 1,
 				action: { type: "select_thread_filter", filter: f },
 			});
-			tx += lbl.length + 3;
+			tx += lbl.length + sepRaw.length;
 		}
-
-		const rightRich =
-			attn.blocked > 0
-				? paint(`!${attn.blocked}`, PALETTE.danger, PALETTE.bold)
-				: attn.working > 0
-					? paint(`${attn.working}w`, PALETTE.accent)
-					: undefined;
 
 		if (visible.length === 0) {
 			const emptyMsg =
 				this.threadFilter === "history"
 					? " No resolved threads (press x to resolve)"
-					: " No active threads";
+					: this.threadFilter === "project"
+						? " No threads in this project (press n)"
+						: " No active threads";
 			return renderBoxPane({
 				title: "[1] Threads",
 				titleRich,
@@ -4089,10 +4399,70 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const t = visible[realIdx]!;
 			const isSel = realIdx === this.threadCursor;
 			const isCollapsed = this.collapsedThreadPaths.has(t.sessionPath);
+			const rowY = startY + 1 + i;
+
+			if (t.kind === "project") {
+				const isCurrentProj = Boolean(currentProjectRoot && t.projectRoot === currentProjectRoot);
+				const caret = isCollapsed ? g.caretRight : g.caretDown;
+				const rightTag =
+					t.status === "blocked"
+						? "!wait"
+						: t.status === "working"
+							? "run"
+							: isCollapsed
+								? `+${t.childCount}`
+								: `(${t.childCount})`;
+				const rightColor =
+					t.status === "blocked"
+						? PALETTE.danger
+						: t.status === "working"
+							? PALETTE.accent
+							: PALETTE.inkMuted;
+				if (isSel && isFocused) {
+					const left = ` ${caret} ${t.name}`;
+					const right = `${rightTag} `;
+					rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
+				} else {
+					const lead = isCurrentProj ? paint("▌", PALETTE.info) : " ";
+					const caretPainted = paint(caret, isCurrentProj ? PALETTE.accent : PALETTE.inkMuted);
+					const namePainted = paint(
+						t.name,
+						isCurrentProj ? PALETTE.accent : PALETTE.info,
+						PALETTE.bold,
+					);
+					const left = `${lead}${caretPainted} ${namePainted}`;
+					const right = `${paint(rightTag, rightColor, t.status === "blocked" ? PALETTE.bold : "")} `;
+					rows.push(fillRow(left, right, innerW));
+				}
+
+				this.hitRegions.push({
+					x: 1,
+					y: rowY,
+					width: innerW,
+					height: 1,
+					action: { type: "select_thread", sessionPath: t.sessionPath, activate: false },
+				});
+				this.hitRegions.push({
+					x: 1,
+					y: rowY,
+					width: 3,
+					height: 1,
+					action: { type: "toggle_thread_collapse", sessionPath: t.sessionPath },
+				});
+				continue;
+			}
+
 			const kindGlyph =
 				t.kind === "main" ? "●" : t.kind === "fork" ? g.fork : g.diamond;
 			const collapseTag = t.hasChildren && isCollapsed ? `+${t.childCount} ` : "";
 			const wtTag = t.worktreeBranch ? ` · ${t.worktreeBranch}` : "";
+			const histProjTag =
+				this.threadFilter === "history" &&
+				t.projectName &&
+				t.projectRoot &&
+				t.projectRoot !== currentProjectRoot
+					? `[${t.projectName}] `
+					: "";
 			const statusRaw =
 				t.resolved
 					? "hist"
@@ -4113,10 +4483,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						: t.status === "done"
 							? PALETTE.success
 							: PALETTE.inkMuted;
-			const treePre = this.threadFilter === "active" ? t.prefix : "";
+			const treePre =
+				this.threadFilter !== "history" && t.prefix
+					? `${t.prefix.replace(/└/g, "╰")} `
+					: "";
 
 			if (isSel && isFocused) {
-				const left = ` ${treePre}${kindGlyph} ${collapseTag}${t.name}${wtTag}`;
+				const left = ` ${treePre}${kindGlyph} ${collapseTag}${histProjTag}${t.name}${wtTag}`;
 				const right = `${t.isCurrent ? "● " : ""}${statusRaw} `;
 				rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
 			} else {
@@ -4131,21 +4504,24 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					t.isCurrent ? PALETTE.accent : t.resolved ? PALETTE.inkMuted : PALETTE.ink,
 					t.isCurrent ? PALETTE.bold : "",
 				);
-				const left = `${lead}${paint(treePre, PALETTE.border)}${kindPainted} ${collapseTag ? paint(collapseTag, PALETTE.accent) : ""}${namePainted}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
+				const left = `${lead}${paint(treePre, PALETTE.border)}${kindPainted} ${collapseTag ? paint(collapseTag, PALETTE.accent) : ""}${histProjTag ? paint(histProjTag, PALETTE.info) : ""}${namePainted}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
 				const right = `${paint(statusRaw, statusColor, t.status === "blocked" ? PALETTE.bold : "")} `;
 				rows.push(fillRow(left, right, innerW));
 			}
 
 			this.hitRegions.push({
 				x: 1,
-				y: startY + 1 + i,
+				y: rowY,
 				width: innerW,
 				height: 1,
 				action: { type: "select_thread", sessionPath: t.sessionPath, activate: false },
 			});
 		}
 
-		const bottomMeta = `${this.threadCursor + 1}/${visible.length}`;
+		const hasAbove = this.threadScroll > 0;
+		const hasBelow = this.threadScroll + visibleCount < visible.length;
+		const scrollArrows = hasAbove && hasBelow ? "↕ " : hasAbove ? "↑ " : hasBelow ? "↓ " : "";
+		const bottomMeta = `${scrollArrows}${this.threadCursor + 1}/${visible.length}`;
 		return renderBoxPane({
 			title: "[1] Threads",
 			titleRich,
@@ -4164,9 +4540,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		height: number,
 		startY: number,
 		selectedCkpt: Checkpoint | undefined,
+		startX = 0,
 	): string[] {
 		this.hitRegions.push({
-			x: 0,
+			x: startX,
 			y: startY,
 			width,
 			height,
@@ -4175,7 +4552,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (height > 2) {
 			this.panelRects.push({
 				id: "checkpoints",
-				x: 1,
+				x: startX + 1,
 				y: startY + 1,
 				width: Math.max(1, width - 2),
 				height: height - 2,
@@ -4219,7 +4596,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			`${mkTab(tPin, this.ckptFilter === "pinned")}${sep}` +
 			`${mkTab(tForks, this.ckptFilter === "forks")}`;
 
-		let tx = 3 + prefix.length + 1;
+		let tx = startX + 3 + prefix.length + 1;
 		const filterPairs: Array<[string, CheckpointFilter]> = [
 			[tAll, "all"],
 			[tCode, "code"],
@@ -4257,7 +4634,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 		if (isForksTab) {
 			if (forks.length === 0) {
-				ckptBody.push(paint(" No forks yet · press f on a checkpoint", PALETTE.inkMuted));
+				ckptBody.push(paint(" No forks yet · press n on a checkpoint", PALETTE.inkMuted));
 			} else {
 				for (let i = 0; i < visibleItems; i++) {
 					const realIdx = this.forkScroll + i;
@@ -4267,21 +4644,22 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					const activeDot = node.isCurrent ? "●" : " ";
 					const age = formatRelativeAge(node.modifiedMs);
 					const metaRight = ckptInnerW >= 28 ? `${node.messageCount}m · ${age}` : "";
+					const forkPrefix = node.prefix.replace(/└/g, "╰");
 					if (isSel && isFocused) {
-						const left = ` ${activeDot} ${node.prefix}${node.name}`;
+						const left = ` ${activeDot} ${forkPrefix}${node.name}`;
 						const row = metaRight ? fillRow(left, `${metaRight} `, ckptInnerW) : padRight(truncateToWidth(left, ckptInnerW, "…"), ckptInnerW);
 						ckptBody.push(`${PALETTE.inverse}${PALETTE.bold}${row}${PALETTE.reset}`);
 					} else if (isSel) {
 						const dotColored = node.isCurrent ? paint("●", PALETTE.success, PALETTE.bold) : " ";
-						const left = `${paint("▌", PALETTE.accent)}${dotColored} ${paint(node.prefix, PALETTE.border)}${paint(node.name, PALETTE.accent, PALETTE.bold)}`;
+						const left = `${paint("▌", PALETTE.accent)}${dotColored} ${paint(forkPrefix, PALETTE.border)}${paint(node.name, PALETTE.accent, PALETTE.bold)}`;
 						ckptBody.push(metaRight ? fillRow(left, paint(`${metaRight} `, PALETTE.inkMuted), ckptInnerW) : padRight(truncateToWidth(left, ckptInnerW, "…"), ckptInnerW));
 					} else {
 						const dotColored = node.isCurrent ? paint("●", PALETTE.success, PALETTE.bold) : " ";
-						const left = ` ${dotColored} ${paint(node.prefix, PALETTE.border)}${paint(node.name, node.isCurrent ? PALETTE.ink : PALETTE.inkMuted)}`;
+						const left = ` ${dotColored} ${paint(forkPrefix, PALETTE.border)}${paint(node.name, node.isCurrent ? PALETTE.ink : PALETTE.inkMuted)}`;
 						ckptBody.push(metaRight ? fillRow(left, paint(`${metaRight} `, PALETTE.inkMuted), ckptInnerW) : padRight(truncateToWidth(left, ckptInnerW, "…"), ckptInnerW));
 					}
 					this.hitRegions.push({
-						x: 1,
+						x: startX + 1,
 						y: startY + 1 + i,
 						width: ckptInnerW,
 						height: 1,
@@ -4289,7 +4667,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					});
 				}
 				if (forks.length === 1 && ckptBody.length < visibleItems) {
-					ckptBody.push(paint(" Press f on a checkpoint to fork", PALETTE.inkMuted));
+					ckptBody.push(paint(" Press n on a checkpoint to fork", PALETTE.inkMuted));
 				}
 			}
 		} else if (filtered.length === 0) {
@@ -4338,7 +4716,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				}
 
 				this.hitRegions.push({
-					x: 1,
+					x: startX + 1,
 					y: startY + 1 + i,
 					width: ckptInnerW,
 					height: 1,
@@ -4370,23 +4748,26 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		counts: ReturnType<ExtensionsManager["getCounts"]>,
 		collapsible: boolean,
 		extItems: readonly FilteredExtensionItem[],
+		startX = 0,
 	): string[] {
-		if (!(collapsible && this.extensionsCollapsed) && height > 2) {
+		const effectiveCollapsed = collapsible && this.isExtensionsEffectivelyCollapsed();
+		if (!effectiveCollapsed && height > 2) {
 			this.panelRects.push({
 				id: "extensions",
-				x: 1,
+				x: startX + 1,
 				y: startY + 1,
 				width: Math.max(1, width - 2),
 				height: height - 2,
 			});
 		}
 		const res = renderExtensionsPane({
+			startX,
 			width,
 			height,
 			startY,
 			counts,
 			collapsible,
-			extensionsCollapsed: this.extensionsCollapsed,
+			extensionsCollapsed: effectiveCollapsed,
 			extensionsTab: this.extensionsTab,
 			isFocused: this.activeFocus === "extensions" && !this.extInspectorFocused,
 			extInspectorFocused: this.extInspectorFocused,
@@ -4405,6 +4786,41 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return res.lines;
 	}
 
+	private renderMiddleRail(
+		startX: number,
+		width: number,
+		height: number,
+		selectedCkpt: Checkpoint | undefined,
+		counts: ReturnType<ExtensionsManager["getCounts"]>,
+		filteredExt?: readonly FilteredExtensionItem[],
+	): string[] {
+		const extHeight = this.isExtensionsEffectivelyCollapsed()
+			? 1
+			: Math.max(6, Math.floor(height * 0.58));
+		const ckptHeight = Math.max(4, height - extHeight);
+
+		const yCkpt = 0;
+		const yExt = yCkpt + ckptHeight;
+
+		this.layoutMeta.ckptStartY = yCkpt;
+		this.layoutMeta.ckptEndY = yExt;
+		this.layoutMeta.extStartY = yExt;
+		this.layoutMeta.extEndY = yExt + extHeight;
+
+		const ckptLines = this.renderCheckpointsPane(width, ckptHeight, yCkpt, selectedCkpt, startX);
+		const extLines = this.renderExtensionsPaneBox(
+			width,
+			extHeight,
+			yExt,
+			counts,
+			true,
+			filteredExt ?? [],
+			startX,
+		);
+
+		return [...ckptLines, ...extLines];
+	}
+
 	private renderLeftRail(
 		width: number,
 		height: number,
@@ -4413,23 +4829,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		counts: ReturnType<ExtensionsManager["getCounts"]>,
 		filteredExt?: readonly FilteredExtensionItem[],
 	): string[] {
-		const visibleThreadsCount = this.hasThreadTree() ? this.getVisibleThreads().length : 0;
+		const hasThreads = this.hasThreadTree();
 		const statusHeight =
 			height < 12
 				? 1
-				: !this.hasThreadTree()
-					? 3
-					: this.activeFocus === "session"
-						? Math.min(Math.max(5, visibleThreadsCount + 2), Math.max(5, Math.floor(height * 0.42)))
-						: visibleThreadsCount <= 1 && this.threadFilter === "active"
-							? 3
-							: Math.min(Math.max(4, visibleThreadsCount + 2), Math.max(4, Math.floor(height * 0.3)));
+				: !hasThreads
+					? this.activeFocus === "session"
+						? 3
+						: 1
+					: 1;
 		const remaining = Math.max(5, height - statusHeight);
-		const extHeight = this.extensionsCollapsed
+		const extHeight = this.isExtensionsEffectivelyCollapsed()
 			? 1
-			: this.activeFocus === "extensions"
-				? Math.max(6, Math.floor(remaining * 0.58))
-				: Math.max(5, Math.floor(remaining * 0.34));
+			: Math.max(6, Math.floor(remaining * 0.58));
 		const ckptHeight = Math.max(4, remaining - extHeight);
 
 		const yStatus = 0;
@@ -4472,7 +4884,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		forceOutput = false,
 		filteredExt?: readonly FilteredExtensionItem[],
 	): string[] {
-		if (!forceOutput && this.activeFocus === "extensions" && !this.extensionsCollapsed) {
+		if (!forceOutput && this.activeFocus === "extensions" && !this.isExtensionsEffectivelyCollapsed()) {
 			this.hitRegions.push({
 				x: startX,
 				y: startY,
@@ -4978,43 +5390,44 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			items =
 				this.threadFilter === "history"
 					? width < 76
-						? [k("j/k", "preview"), k("u/Enter", "reopen", true), k("H", "active")]
+						? [k("j/k", "scroll"), k("u/Enter", "reopen", true), k("H", "global")]
 						: [
-								k("j/k", "preview"),
+								k("j/k", "scroll"),
+								k("J/K", "page"),
 								k("u/Enter", "reopen", true),
-								k("H", "active"),
+								k("[/]", "tab"),
+								k("H", "back"),
 								k("Ctrl+T", "picker"),
 							]
 					: width < 76
-						? [k("Enter", "focus", true), k("n/N", "new"), k("f/F", "fork"), k("x/X", "resolve")]
+						? [k("Enter", "focus", true), k("n/N", "new"), k("Space", "fold"), k("x", "resolve")]
 						: [
-								k("Enter", "focus", true),
+								k("Enter", "focus/fold", true),
 								k("n/N", "new/wt"),
-								k("f/F", "fork/wt"),
+								k("J/K", "page"),
+								k("Space", "fold"),
 								k("x/X", "resolve"),
-								k("H", "history"),
+								k("[/]", "tab"),
 								k("Ctrl+T", "picker"),
 							];
 		} else if (this.activeFocus === "checkpoints") {
 			items =
 				this.ckptFilter === "forks"
 					? width < 76
-						? [k("j/k", "preview"), k("Enter", "switch", true), k("r", "rename"), k("f/F", "fork")]
+						? [k("j/k", "preview"), k("Enter", "switch", true), k("r", "rename"), k("n/N", "fork")]
 						: [
 								k("j/k", "preview"),
 								k("Enter", "switch", true),
 								k("r", "rename"),
-								k("n/N", "new/wt"),
-								k("f/F", "fork/wt"),
+								k("n/N", "fork/wt"),
 								k("[/]", "tab"),
 							]
 					: width < 76
-						? [k("j/k", "move"), k("f/F", "fork/wt", true), k("n/N", "new"), k("m", "pin")]
+						? [k("j/k", "move"), k("n/N", "fork/wt", true), k("m", "pin")]
 						: [
 								k("i", "prompt", true),
 								k("j/k", "select"),
-								k("f/F", "fork/wt", true),
-								k("n/N", "new/wt"),
+								k("n/N", "fork/wt", true),
 								k("m", "pin"),
 								k("[/]", "filter"),
 								k("z", "zen"),

@@ -66,6 +66,10 @@ export function loadLazyPiConfig(configPath = resolveConfigPath()): PersistedLaz
 				typeof raw.sidebarWidthRatio === "number" && Number.isFinite(raw.sidebarWidthRatio)
 					? Math.max(0.18, Math.min(0.62, raw.sidebarWidthRatio))
 					: undefined,
+			threadsWidthRatio:
+				typeof raw.threadsWidthRatio === "number" && Number.isFinite(raw.threadsWidthRatio)
+					? Math.max(0.14, Math.min(0.38, raw.threadsWidthRatio))
+					: undefined,
 			diffFilesWidthRatio:
 				typeof raw.diffFilesWidthRatio === "number" && Number.isFinite(raw.diffFilesWidthRatio)
 					? Math.max(0.18, Math.min(0.65, raw.diffFilesWidthRatio))
