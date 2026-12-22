@@ -45,7 +45,7 @@ import { emptyGitSummary, readGitSummary } from "./git.ts";
 import {
 	configureHerdrForLazyPi,
 	HerdrBridge,
-	shellQuotePosix,
+	shellQuoteSessionPath,
 	type HerdrSnapshot,
 } from "./herdr-bridge.ts";
 import {
@@ -1212,7 +1212,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			if (wt.paneId) {
 				launched = await herdrBridge.sendTextToPane(
 					wt.paneId,
-					`pi --session ${shellQuotePosix(created.sessionPath)}`,
+					`pi --session ${shellQuoteSessionPath(created.sessionPath)}`,
 					true,
 				);
 			} else {
@@ -1318,7 +1318,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 				if (wt.paneId) {
 					launched = await herdrBridge.sendTextToPane(
 						wt.paneId,
-						`pi --session ${shellQuotePosix(created.sessionPath)}`,
+						`pi --session ${shellQuoteSessionPath(created.sessionPath)}`,
 						true,
 					);
 				} else {
@@ -2113,19 +2113,19 @@ export default function lazypi(pi: ExtensionAPI): void {
 			await refreshThreads(ctx);
 			return;
 		}
-		if (arg === "herdr-setup") {
+		if (arg === "herdr-setup" || arg === "herdr") {
 			const res = await configureHerdrForLazyPi();
 			if (!res.ok) {
-				const msg = `Herdr setup failed: ${res.error ?? "unknown error"}`;
+				const msg = `Herdr setup failed: ${res.message || "unknown error"}`;
 				view?.showToast(msg);
 				ctx.ui?.notify?.(msg, "error");
 				return;
 			}
 			const reloadNote = res.reloaded
-				? "reloaded Herdr config"
+				? "reloaded Herdr config (sidebar_start_collapsed applies on next Herdr launch)"
 				: "restart or run `herdr server reload-config`";
 			const msg = res.changed
-				? `Configured ${res.configPath} (hidden sidebar & tab bar, borderless panes, prefix=ctrl+space) · ${reloadNote}`
+				? `Configured ${res.configPath} (hidden collapsed sidebar, borderless panes, prefix=ctrl+space) · ${reloadNote}`
 				: `Herdr already configured for LazyPi (${res.configPath}) · ${reloadNote}`;
 			view?.showToast(msg);
 			ctx.ui?.notify?.(msg, "info");

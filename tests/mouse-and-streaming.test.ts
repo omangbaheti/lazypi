@@ -416,6 +416,10 @@ test("lazypi enables SGR mouse tracking and routes wheel scrolling in Pi regular
 	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-		rmSync(tempAgentDir, { recursive: true, force: true });
+		try {
+			rmSync(tempAgentDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		} catch {
+			// Best-effort temp cleanup on Windows if async background refresh briefly recreates sessions/
+		}
 	}
 });

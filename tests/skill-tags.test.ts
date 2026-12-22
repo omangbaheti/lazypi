@@ -621,7 +621,15 @@ test("lazypi end-to-end prompt submission & input hook inject multiple hidden/di
 	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-		rmSync(root, { recursive: true, force: true });
-		rmSync(tempAgentDir, { recursive: true, force: true });
+		try {
+			rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		} catch {
+			// Best-effort temp cleanup on Windows
+		}
+		try {
+			rmSync(tempAgentDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		} catch {
+			// Best-effort temp cleanup on Windows if async background refresh briefly recreates sessions/
+		}
 	}
 });

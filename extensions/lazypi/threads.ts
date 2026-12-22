@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import { fuzzyMatch } from "@earendil-works/pi-tui";
 import type { HerdrPaneSnapshot, HerdrSnapshot } from "./herdr-bridge.ts";
@@ -86,7 +86,11 @@ export function normalizeThreadPath(p: string | undefined): string {
 	if (!p) return "";
 	const wsl = normalizeWslPath(p);
 	try {
-		return resolve(wsl);
+		const resolved = resolve(wsl);
+		if (process.platform === "win32" && /^[a-z]:[\\/]/.test(resolved)) {
+			return resolved[0]!.toUpperCase() + resolved.slice(1);
+		}
+		return resolved;
 	} catch {
 		return wsl;
 	}
@@ -111,6 +115,7 @@ export function normalizeCollapseKey(p: string | undefined): string {
 }
 
 const projectRootCache = new Map<string, string>();
+const HERDR_WORKTREES_RE = /[\\/]\.herdr-worktrees[\\/]/;
 
 /**
  * Resolves a thread's working directory to its canonical project root.
@@ -126,10 +131,9 @@ export function resolveProjectRoot(
 	if (!norm) return "";
 
 	// Fast pattern: <repo>/.worktrees/<name>
-	const wtMarker = "/.worktrees/";
-	const wtIdx = norm.indexOf(wtMarker);
-	if (wtIdx > 0) {
-		return norm.slice(0, wtIdx);
+	const wtMatch = /[\\/]\.worktrees[\\/]/.exec(norm);
+	if (wtMatch && wtMatch.index > 0) {
+		return norm.slice(0, wtMatch.index);
 	}
 
 	// Check cached .git worktree resolution
@@ -145,10 +149,9 @@ export function resolveProjectRoot(
 				const match = /^gitdir:\s*(.+)$/m.exec(rawGit);
 				if (match?.[1]) {
 					const gitDir = resolve(norm, match[1].trim());
-					const wtGitMarker = "/.git/worktrees/";
-					const idx = gitDir.indexOf(wtGitMarker);
-					if (idx > 0) {
-						resolvedRoot = normalizeThreadPath(gitDir.slice(0, idx));
+					const wtGitMatch = /[\\/]\.git[\\/]worktrees[\\/]/.exec(gitDir);
+					if (wtGitMatch && wtGitMatch.index > 0) {
+						resolvedRoot = normalizeThreadPath(gitDir.slice(0, wtGitMatch.index));
 					}
 				}
 			}
@@ -160,12 +163,12 @@ export function resolveProjectRoot(
 	}
 
 	// Fallback for deleted Herdr worktrees: .../.herdr-worktrees/<repoName>/<branch>
-	const herdrWtMatch = /^(.*\/\.herdr-worktrees\/([^/]+))(?:\/.*)?$/.exec(norm);
+	const herdrWtMatch = /^(.*[\\/]\.herdr-worktrees[\\/]([^\\/]+))(?:[\\/].*)?$/.exec(norm);
 	if (herdrWtMatch) {
 		const repoName = herdrWtMatch[2]!;
 		if (knownRoots) {
 			for (const candidate of knownRoots) {
-				if (candidate.includes("/.herdr-worktrees/")) continue;
+				if (HERDR_WORKTREES_RE.test(candidate)) continue;
 				if (basename(candidate) === repoName) return candidate;
 			}
 		}
@@ -184,7 +187,7 @@ export function buildProjectDisplayNames(
 	const byBase = new Map<string, string[]>();
 	const baseLabelFor = (root: string): string => {
 		if (normHome && root === normHome) return "~";
-		const herdrMatch = /\/\.herdr-worktrees\/([^/]+)$/.exec(root);
+		const herdrMatch = /[\\/]\.herdr-worktrees[\\/]([^\\/]+)$/.exec(root);
 		if (herdrMatch?.[1]) return herdrMatch[1];
 		return basename(root) || root;
 	};
@@ -724,13 +727,25 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 		}
 	}
 
+	// 2b. Index persisted metadata & resolved maps by normalized path so POSIX/Windows/case variants always match
+	const metadataByPath = new Map<string, ThreadMetadataRecord>();
+	for (const [rawKey, rec] of Object.entries(persisted.metadata ?? {})) {
+		const normKey = normalizeThreadPath(rawKey);
+		if (normKey) metadataByPath.set(normKey, rec);
+	}
+	const resolvedByPath = new Map<string, ResolvedThreadRecord>();
+	for (const [rawKey, rec] of Object.entries(persisted.resolved ?? {})) {
+		const normKey = normalizeThreadPath(rawKey);
+		if (normKey) resolvedByPath.set(normKey, rec);
+	}
+
 	// 3. Build records from Pi SessionInfo list
 	const byPath = new Map<string, RawThreadRecord>();
 	for (const s of options.sessions) {
 		const norm = normalizeThreadPath(s.path);
 		if (!norm) continue;
-		const meta = persisted.metadata[norm];
-		const resRec = persisted.resolved[norm];
+		const meta = metadataByPath.get(norm);
+		const resRec = resolvedByPath.get(norm);
 		const sub = subagentByPath.get(norm);
 		const livePane = paneBySession.get(norm);
 		const isCurrent =
@@ -1014,7 +1029,7 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 	if (currentCwd) knownRoots.add(resolveProjectRoot(currentCwd));
 	for (const r of orderedRoots) {
 		const raw = resolveProjectRoot(r.cwd);
-		if (raw && !raw.includes("/.herdr-worktrees/")) knownRoots.add(raw);
+		if (raw && !HERDR_WORKTREES_RE.test(raw)) knownRoots.add(raw);
 	}
 	const rootProjectByPath = new Map<string, string>();
 	for (const r of orderedRoots) {
@@ -1344,10 +1359,16 @@ export async function listWorkspaceThreadTree(options: {
 }): Promise<ThreadNode[]> {
 	const sessionsRoot = normalizeThreadPath(join(options.agentDir ?? resolveAgentDir(), "sessions"));
 	const normSessionDir = options.sessionDir ? normalizeThreadPath(options.sessionDir) : "";
+	const sessionsRootWithSep = sessionsRoot
+		? sessionsRoot.endsWith(sep)
+			? sessionsRoot
+			: `${sessionsRoot}${sep}`
+		: "";
 	const isCustomSessionDir = Boolean(
 		normSessionDir &&
 			sessionsRoot &&
 			normSessionDir !== sessionsRoot &&
+			!normSessionDir.startsWith(sessionsRootWithSep) &&
 			!normSessionDir.startsWith(`${sessionsRoot}/`),
 	);
 	const includeAllProjects = options.includeAllProjects ?? !isCustomSessionDir;
@@ -1684,7 +1705,7 @@ export function getVisibleThreadNodes(
 		if (currentCwd) knownRoots.add(resolveProjectRoot(currentCwd));
 		for (const n of realNodes) {
 			const pr = n.projectRoot || resolveProjectRoot(n.cwd);
-			if (pr && !pr.includes("/.herdr-worktrees/")) knownRoots.add(pr);
+			if (pr && !HERDR_WORKTREES_RE.test(pr)) knownRoots.add(pr);
 		}
 		const rootProjectFor = (r: ThreadNode): string =>
 			r.projectRoot || resolveProjectRoot(r.cwd, knownRoots) || normalizeThreadPath(r.cwd) || "default";
@@ -1846,7 +1867,7 @@ export function getVisibleThreadNodes(
 	const knownRoots = new Set<string>();
 	for (const r of roots) {
 		const pr = r.projectRoot || resolveProjectRoot(r.cwd);
-		if (pr && !pr.includes("/.herdr-worktrees/")) knownRoots.add(pr);
+		if (pr && !HERDR_WORKTREES_RE.test(pr)) knownRoots.add(pr);
 	}
 	const rootProjectFor = (r: ThreadNode): string =>
 		r.projectRoot || resolveProjectRoot(r.cwd, knownRoots) || normalizeThreadPath(r.cwd) || "default";
@@ -2279,10 +2300,25 @@ export function slugifyBranchName(raw: string, prefix = "fork"): string {
 
 /** Format an absolute path concisely with `~` when inside the user's home directory. */
 export function formatDisplayDir(absPath: string, home = homedir()): string {
-	const norm = normalizeWslPath(absPath).replace(/\/+$/, "") || "/";
-	const normHome = normalizeWslPath(home).replace(/\/+$/, "");
-	if (normHome && norm === normHome) return "~";
-	if (normHome && norm.startsWith(`${normHome}/`)) return `~/${norm.slice(normHome.length + 1)}`;
+	const toSlash = (p: string): string => {
+		const normalized = normalizeWslPath(p).replace(/\\/g, "/").replace(/\/+$/, "");
+		return normalized || "/";
+	};
+	const norm = toSlash(absPath);
+	const normHome = toSlash(home);
+	if (normHome) {
+		const same =
+			process.platform === "win32"
+				? norm.toLowerCase() === normHome.toLowerCase()
+				: norm === normHome;
+		if (same) return "~";
+		const prefix = `${normHome}/`;
+		const within =
+			process.platform === "win32"
+				? norm.toLowerCase().startsWith(prefix.toLowerCase())
+				: norm.startsWith(prefix);
+		if (within) return `~/${norm.slice(prefix.length)}`;
+	}
 	return norm;
 }
 

@@ -8,8 +8,14 @@ import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
 import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
 import {
 	HerdrBridge,
+	isHerdrEnvironment,
 	patchHerdrConfigToml,
+	resolveHerdrConfigDir,
+	resolveHerdrConfigPath,
+	resolveHerdrSocketEndpoint,
+	resolveHerdrSocketPath,
 	shellQuotePosix,
+	shellQuoteSessionPath,
 	type HerdrRequestFn,
 	type HerdrSnapshot,
 } from "../extensions/lazypi/herdr-bridge.ts";
@@ -33,8 +39,10 @@ import {
 	markThreadResolved,
 	markThreadUnresolved,
 	normalizeCollapseKey,
+	normalizeThreadPath,
 	readThreadUiSync,
 	resolveBaseDirectory,
+	resolveProjectRoot,
 	resolveSharedThreadsLeader,
 	slugifyBranchName,
 	writePendingThreadPrompt,
@@ -127,7 +135,11 @@ test("HerdrBridge gates availability on Herdr env and speaks protocol RPCs clean
 		return { ok: true, result: {} };
 	};
 
-	const bridge = new HerdrBridge({ socketPath: "/nonexistent/herdr.sock", requestFn: mockRequest });
+	const bridge = new HerdrBridge({
+		socketPath: "/nonexistent/herdr.sock",
+		requestFn: mockRequest,
+		platform: "linux",
+	});
 	assert.equal(bridge.isAvailable({}), false);
 	assert.equal(bridge.isAvailable({ TERM_PROGRAM: "herdr" }), true);
 
@@ -177,10 +189,10 @@ test("HerdrBridge gates availability on Herdr env and speaks protocol RPCs clean
 });
 
 test("threads.ts builds hierarchical main/fork/subagent tree with Herdr states, resolve/park, and Style B nav", () => {
-	const mainPath = "/sessions/main.jsonl";
-	const forkPath = "/sessions/fork-auth.jsonl";
-	const sub1Path = "/sessions/sub-research.jsonl";
-	const sub2Path = "/sessions/sub-audit.jsonl";
+	const mainPath = normalizeThreadPath("/sessions/main.jsonl");
+	const forkPath = normalizeThreadPath("/sessions/fork-auth.jsonl");
+	const sub1Path = normalizeThreadPath("/sessions/sub-research.jsonl");
+	const sub2Path = normalizeThreadPath("/sessions/sub-audit.jsonl");
 
 	const now = Date.now();
 	const sessions: SessionInfo[] = [
@@ -1609,12 +1621,13 @@ test("History auto-categorizes resolved threads by project with independent coll
 			["main", "Work API cleanup", 1, "└─"],
 		],
 	);
-	assert.equal(histVis[0]!.sessionPath, "history:project:/work/lazypi");
+	const histLazypiKey = normalizeCollapseKey("history:project:/work/lazypi");
+	assert.equal(histVis[0]!.sessionPath, histLazypiKey);
 	assert.equal(histVis[0]!.childCount, 2);
-	assert.equal(normalizeCollapseKey("history:project:/work/lazypi/"), "history:project:/work/lazypi");
+	assert.equal(normalizeCollapseKey("history:project:/work/lazypi/"), histLazypiKey);
 
 	// 2. Collapsing a history project does NOT collapse the same project in Global view
-	const histCollapsed = new Set(["history:project:/work/lazypi"]);
+	const histCollapsed = new Set([histLazypiKey]);
 	const histAfterCollapse = getVisibleThreadNodes(tree, "history", histCollapsed, "/work/lazypi");
 	assert.equal(histAfterCollapse.some((n) => n.name === "Old spike"), false);
 	assert.equal(histAfterCollapse.some((n) => n.name === "Personal deploy"), true);
@@ -1693,7 +1706,7 @@ test("History auto-categorizes resolved threads by project with independent coll
 
 		// Immediate 'u' restores the auto-selected first resolved thread (Old spike)
 		view.handleInput("u");
-		assert.equal(unresolved.at(-1)?.sessionPath, "/s/lazy-old.jsonl");
+		assert.equal(unresolved.at(-1)?.sessionPath, normalizeThreadPath("/s/lazy-old.jsonl"));
 
 		// Move up ('k') to lazypi project header, collapse with 'h', verify children hide, expand with 'l'
 		view.handleInput("k");
@@ -1821,7 +1834,7 @@ test("Subagent Stream Mode and Tab-Leader Shared [1] declutter split panes and d
 	assert.equal(sub1Leader.isLeader, false);
 	assert.equal(sub1Leader.siblingPaneCount, 3);
 	assert.equal(sub1Leader.leaderPaneId, "pane-main");
-	assert.equal(sub1Leader.leaderSessionPath, "/s/main.jsonl");
+	assert.equal(sub1Leader.leaderSessionPath, normalizeThreadPath("/s/main.jsonl"));
 
 	// Solo pane in its own tab is its own leader
 	const soloLeader = resolveSharedThreadsLeader(splitSnapshot, "pane-solo", nodes);
@@ -2157,3 +2170,134 @@ test("UX audit fixes: single-Enter thread activation focuses Transcript, Rename 
 		view.dispose();
 	}
 });
+
+test("Herdr bridge resolves config paths, named-pipe endpoints, CRLF TOML, and session quoting across Linux and Windows", async () => {
+	// 1. Config & socket paths on Linux (default + XDG + explicit override)
+	assert.equal(
+		resolveHerdrConfigDir({}, "linux", "/home/alice"),
+		"/home/alice/.config/herdr",
+	);
+	assert.equal(
+		resolveHerdrConfigPath({}, "linux", "/home/alice"),
+		"/home/alice/.config/herdr/config.toml",
+	);
+	assert.equal(
+		resolveHerdrConfigPath({ XDG_CONFIG_HOME: "/xdg/cfg" }, "linux", "/home/alice"),
+		"/xdg/cfg/herdr/config.toml",
+	);
+	assert.equal(
+		resolveHerdrConfigPath({ HERDR_CONFIG_PATH: "/custom/herdr.toml" }, "linux", "/home/alice"),
+		"/custom/herdr.toml",
+	);
+	assert.equal(
+		resolveHerdrSocketPath({}, "linux", "/home/alice"),
+		"/home/alice/.config/herdr/herdr.sock",
+	);
+	assert.equal(
+		resolveHerdrSocketEndpoint("/home/alice/.config/herdr/herdr.sock", "linux"),
+		"/home/alice/.config/herdr/herdr.sock",
+	);
+
+	// 2. Config & socket paths + named pipe endpoint on Windows
+	assert.equal(
+		resolveHerdrConfigDir(
+			{ APPDATA: "C:\\Users\\Alice\\AppData\\Roaming" },
+			"win32",
+			"C:\\Users\\Alice",
+		),
+		"C:\\Users\\Alice\\AppData\\Roaming\\herdr",
+	);
+	assert.equal(
+		resolveHerdrConfigPath(
+			{ APPDATA: "C:\\Users\\Alice\\AppData\\Roaming" },
+			"win32",
+			"C:\\Users\\Alice",
+		),
+		"C:\\Users\\Alice\\AppData\\Roaming\\herdr\\config.toml",
+	);
+	assert.equal(
+		resolveHerdrConfigPath({}, "win32", "C:\\Users\\Alice"),
+		"C:\\Users\\Alice\\AppData\\Roaming\\herdr\\config.toml",
+	);
+	assert.equal(
+		resolveHerdrSocketPath(
+			{ APPDATA: "C:\\Users\\Alice\\AppData\\Roaming" },
+			"win32",
+			"C:\\Users\\Alice",
+		),
+		"C:\\Users\\Alice\\AppData\\Roaming\\herdr\\herdr.sock",
+	);
+	assert.equal(
+		resolveHerdrSocketEndpoint("C:\\Users\\Alice\\AppData\\Roaming\\herdr\\herdr.sock", "win32"),
+		"\\\\.\\pipe\\C:\\Users\\Alice\\AppData\\Roaming\\herdr\\herdr.sock",
+	);
+	assert.equal(
+		resolveHerdrSocketEndpoint(
+			"\\\\.\\pipe\\C:\\Users\\Alice\\AppData\\Roaming\\herdr\\herdr.sock",
+			"win32",
+		),
+		"\\\\.\\pipe\\C:\\Users\\Alice\\AppData\\Roaming\\herdr\\herdr.sock",
+	);
+	assert.equal(isHerdrEnvironment({ HERDR_ENV: "1" }), true);
+
+	// 3. Cross-platform session path quoting (Linux POSIX single quotes vs Windows PowerShell/cmd-safe quoting)
+	assert.equal(
+		shellQuoteSessionPath("/home/alice/my sessions/a'b.jsonl", "linux"),
+		"'/home/alice/my sessions/a'\\''b.jsonl'",
+	);
+	assert.equal(
+		shellQuoteSessionPath("C:\\Users\\Alice\\.pi\\agent\\sessions\\abc.jsonl", "win32"),
+		"C:\\Users\\Alice\\.pi\\agent\\sessions\\abc.jsonl",
+	);
+	assert.equal(
+		shellQuoteSessionPath("C:\\Users\\Alice Smith\\.pi\\sessions\\abc.jsonl", "win32"),
+		'"C:\\Users\\Alice Smith\\.pi\\sessions\\abc.jsonl"',
+	);
+
+	// 4. HerdrBridge with platform="win32" emits Windows-safe session spawn command
+	const sentCommands: string[] = [];
+	const winBridge = new HerdrBridge({
+		socketPath: "\\\\.\\pipe\\C:\\Users\\Alice\\AppData\\Roaming\\herdr\\herdr.sock",
+		platform: "win32",
+		requestFn: async (method, params) => {
+			if (method === "tab.create") {
+				return { ok: true, result: { tab: { tab_id: "t1" }, root_pane: { pane_id: "p1" } } };
+			}
+			if (method === "pane.send_text") {
+				sentCommands.push(String(params?.text ?? ""));
+			}
+			return { ok: true, result: {} };
+		},
+	});
+	assert.equal(winBridge.isAvailable({ HERDR_ENV: "1" }), true);
+	const spawned = await winBridge.spawnSessionInNewTab({
+		cwd: "C:\\Users\\Alice\\repo",
+		label: "Win Fork",
+		sessionPath: "C:\\Users\\Alice\\.pi\\agent\\sessions\\s1.jsonl",
+	});
+	assert.equal(spawned.ok, true);
+	assert.equal(sentCommands[0], "pi --session C:\\Users\\Alice\\.pi\\agent\\sessions\\s1.jsonl");
+
+	// 5. patchHerdrConfigToml handles Windows UTF-8 BOM + CRLF without creating duplicate [ui] sections
+	const winToml = "\uFEFFonboarding = false\r\n\r\n[ui]\r\nsidebar_width = 26\r\n";
+	const patched = patchHerdrConfigToml(winToml);
+	assert.equal(patched.changed, true);
+	assert.equal((patched.nextToml.match(/^\[ui\]$/gm) ?? []).length, 1);
+	assert.ok(patched.nextToml.includes("onboarding = false"));
+	assert.ok(patched.nextToml.includes("sidebar_start_collapsed = true"));
+	assert.ok(patched.nextToml.includes('sidebar_collapsed_mode = "hidden"'));
+	assert.equal(patchHerdrConfigToml(patched.nextToml).changed, false);
+
+	// 6. Windows worktree & home path helpers work alongside POSIX paths
+	assert.equal(
+		formatDisplayDir("C:\\Users\\Alice\\Repositories\\lazypi", "C:\\Users\\Alice"),
+		"~/Repositories/lazypi",
+	);
+	assert.equal(formatDisplayDir("/home/alice/repo", "/home/alice"), "~/repo");
+	const wtRoot = resolveProjectRoot("C:\\Users\\Alice\\repo\\.worktrees\\feat-x");
+	assert.ok(
+		wtRoot.endsWith("repo") && !wtRoot.includes(".worktrees"),
+		`expected worktree root to strip .worktrees, got ${wtRoot}`,
+	);
+});
+

@@ -720,9 +720,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		currentSessionPath?: string,
 		currentPaneId?: string,
 	): boolean {
-		const curNorm = normalizeThreadPath(currentSessionPath) || this.getCurrentThreadNode()?.sessionPath;
+		const curRaw = currentSessionPath || this.getCurrentThreadNode()?.sessionPath;
+		const curNorm = normalizeThreadPath(curRaw) || curRaw;
+		const targetNorm = normalizeThreadPath(sync.targetSessionPath) || sync.targetSessionPath;
+		const lastVisitedNorm = normalizeThreadPath(sync.lastVisitedPath) || sync.lastVisitedPath;
 		const curPane = currentPaneId?.trim();
-		if (sync.lastVisitedPath && sync.lastVisitedPath !== curNorm) {
+		if (sync.lastVisitedPath && lastVisitedNorm !== curNorm) {
 			this.lastVisitedThreadPath = sync.lastVisitedPath;
 		}
 		if (Array.isArray(sync.collapsedPaths)) {
@@ -741,16 +744,22 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.threadsWidthRatio = Math.max(0.14, Math.min(0.38, sync.threadsWidthRatio));
 		}
 		const fresh = Date.now() - sync.handedOffAt < 15_000;
-		const matchesSession = Boolean(curNorm) && Boolean(sync.targetSessionPath) && sync.targetSessionPath === curNorm;
+		const matchesSession = Boolean(curNorm) && Boolean(targetNorm) && targetNorm === curNorm;
 		const matchesPane = Boolean(curPane) && Boolean(sync.targetPaneId) && sync.targetPaneId === curPane;
 		const isTargetedHere = fresh && (matchesSession || matchesPane);
 		if (isTargetedHere) {
 			let effectiveFocus = sync.activeFocus;
 			if (effectiveFocus === "session" && sync.sourceAction !== "focus-threads") {
 				const all = this.getAllThreads();
-				const curNode = all.find((n) => n.sessionPath === curNorm || n.isCurrent);
-				const senderNode = sync.lastVisitedPath
-					? all.find((n) => n.sessionPath === sync.lastVisitedPath)
+				const curNode = all.find(
+					(n) => normalizeThreadPath(n.sessionPath) === curNorm || n.isCurrent,
+				);
+				const senderNode = lastVisitedNorm
+					? all.find(
+							(n) =>
+								n.sessionPath === sync.lastVisitedPath ||
+								normalizeThreadPath(n.sessionPath) === lastVisitedNorm,
+						)
 					: undefined;
 				const fromSiblingInSameTab =
 					Boolean(curNode?.tabId) &&
@@ -769,7 +778,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				if (effectiveFocus !== "extensions") this.extInspectorFocused = false;
 			}
 			const visible = this.getVisibleThreads();
-			const selfIdx = visible.findIndex((n) => n.sessionPath === curNorm || n.isCurrent);
+			const selfIdx = visible.findIndex(
+				(n) => normalizeThreadPath(n.sessionPath) === curNorm || n.isCurrent,
+			);
 			if (selfIdx >= 0) {
 				this.threadCursor = selfIdx;
 				this.selectedThreadPath = visible[selfIdx]?.sessionPath;

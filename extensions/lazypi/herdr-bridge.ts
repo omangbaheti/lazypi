@@ -2,9 +2,9 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, posix, win32 } from "node:path";
 import { promisify } from "node:util";
-import { normalizeWslPath, stripUtf8Bom } from "./terminal.ts";
+import { normalizeLineEndings, normalizeWslPath, stripUtf8Bom } from "./terminal.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -76,16 +76,71 @@ export type HerdrRequestFn = (
 const DEFAULT_TIMEOUT_MS = 2500;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-export function resolveHerdrSocketPath(env: NodeJS.ProcessEnv = process.env): string {
+const WINDOWS_NAMED_PIPE_RE = /^\\\\[.?]\\pipe\\/i;
+
+export function isWindowsNamedPipe(socketPath: string): boolean {
+	return WINDOWS_NAMED_PIPE_RE.test(socketPath);
+}
+
+export function resolveHerdrConfigDir(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+	home: string = homedir(),
+): string {
+	if (platform === "win32") {
+		const appData = env.APPDATA?.trim() || win32.join(home, "AppData", "Roaming");
+		return win32.join(appData, "herdr");
+	}
+	const configBase = env.XDG_CONFIG_HOME?.trim() || posix.join(home, ".config");
+	return posix.join(configBase, "herdr");
+}
+
+export function resolveHerdrConfigPath(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+	home: string = homedir(),
+): string {
+	if (env.HERDR_CONFIG_PATH?.trim()) {
+		return env.HERDR_CONFIG_PATH.trim();
+	}
+	const dir = resolveHerdrConfigDir(env, platform, home);
+	return platform === "win32" ? win32.join(dir, "config.toml") : posix.join(dir, "config.toml");
+}
+
+export function resolveHerdrSocketPath(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+	home: string = homedir(),
+): string {
 	if (env.HERDR_SOCKET_PATH?.trim()) {
 		return env.HERDR_SOCKET_PATH.trim();
 	}
-	return join(homedir(), ".config", "herdr", "herdr.sock");
+	const dir = resolveHerdrConfigDir(env, platform, home);
+	return platform === "win32" ? win32.join(dir, "herdr.sock") : posix.join(dir, "herdr.sock");
+}
+
+/**
+ * Converts a Herdr socket path into the connect endpoint Node's `net.connect` expects:
+ * - On Linux/macOS/WSL: the Unix domain socket path as-is.
+ * - On Windows: Herdr creates a marker file at `HERDR_SOCKET_PATH` and serves the RPC
+ *   endpoint on the named pipe `\\.\pipe\<socketPath>`.
+ */
+export function resolveHerdrSocketEndpoint(
+	socketPath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	const trimmed = socketPath.trim();
+	if (!trimmed) return "";
+	if (platform === "win32") {
+		return isWindowsNamedPipe(trimmed) ? trimmed : `\\\\.\\pipe\\${trimmed}`;
+	}
+	return trimmed;
 }
 
 export function isHerdrEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
 	return Boolean(
 		env.TERM_PROGRAM === "herdr" ||
+			env.HERDR_ENV === "1" ||
 			env.HERDR_PANE_ID ||
 			env.HERDR_WORKSPACE_ID ||
 			env.HERDR_SOCKET_PATH,
@@ -97,6 +152,17 @@ export function shellQuotePosix(arg: string): string {
 	return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
+export function shellQuoteSessionPath(
+	arg: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (platform !== "win32") {
+		return shellQuotePosix(arg);
+	}
+	if (/^[a-zA-Z0-9_./:\\@%+=,-]+$/.test(arg)) return arg;
+	return `"${arg.replace(/"/g, '\\"')}"`;
+}
+
 export function requestHerdrSocket(
 	socketPath: string,
 	method: string,
@@ -104,14 +170,16 @@ export function requestHerdrSocket(
 	timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<HerdrRpcReply> {
 	return new Promise((resolve) => {
-		if (!socketPath || !existsSync(socketPath)) {
+		const trimmed = socketPath?.trim() ?? "";
+		if (!trimmed || (!isWindowsNamedPipe(trimmed) && !existsSync(trimmed))) {
 			resolve({ ok: false, error: { code: "no_socket", message: "Herdr socket not found" } });
 			return;
 		}
+		const endpoint = resolveHerdrSocketEndpoint(trimmed);
 		let settled = false;
 		let received = Buffer.alloc(0);
 		const id = `lazypi:${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
-		const socket = net.connect(socketPath);
+		const socket = net.connect(endpoint);
 
 		const finish = (reply: HerdrRpcReply) => {
 			if (settled) return;
@@ -194,9 +262,15 @@ export class HerdrBridge {
 	private readonly socketPath: string;
 	private readonly requestFn: HerdrRequestFn;
 	private readonly hasCustomRequestFn: boolean;
+	private readonly platform: NodeJS.Platform;
 
-	constructor(options?: { socketPath?: string; requestFn?: HerdrRequestFn }) {
-		this.socketPath = options?.socketPath ?? resolveHerdrSocketPath();
+	constructor(options?: {
+		socketPath?: string;
+		requestFn?: HerdrRequestFn;
+		platform?: NodeJS.Platform;
+	}) {
+		this.platform = options?.platform ?? process.platform;
+		this.socketPath = options?.socketPath ?? resolveHerdrSocketPath(process.env, this.platform);
 		this.hasCustomRequestFn = Boolean(options?.requestFn);
 		this.requestFn =
 			options?.requestFn ??
@@ -206,7 +280,11 @@ export class HerdrBridge {
 
 	isAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
 		if (!isHerdrEnvironment(env)) return false;
-		return this.hasCustomRequestFn || existsSync(this.socketPath);
+		return (
+			this.hasCustomRequestFn ||
+			isWindowsNamedPipe(this.socketPath) ||
+			existsSync(this.socketPath)
+		);
 	}
 
 	resolveCurrentWorkspaceId(
@@ -323,7 +401,7 @@ export class HerdrBridge {
 			return { ok: false, tabId, error: "Herdr tab.create did not return a pane_id" };
 		}
 
-		const cmd = `pi --session ${shellQuotePosix(options.sessionPath)}`;
+		const cmd = `pi --session ${shellQuoteSessionPath(options.sessionPath, this.platform)}`;
 		const sent = await this.sendTextToPane(paneId, cmd, true);
 		if (!sent) {
 			return { ok: false, tabId, paneId, error: "Created Herdr tab but failed to start Pi" };
@@ -366,7 +444,7 @@ export class HerdrBridge {
 			return this.spawnSessionInNewTab(options);
 		}
 
-		const cmd = `pi --session ${shellQuotePosix(options.sessionPath)}`;
+		const cmd = `pi --session ${shellQuoteSessionPath(options.sessionPath, this.platform)}`;
 		const sent = await this.sendTextToPane(paneId, cmd, true);
 		if (!sent) {
 			return { ok: false, workspaceId, tabId, paneId, error: "Created Herdr workspace but failed to start Pi" };
@@ -421,14 +499,15 @@ export class HerdrBridge {
 }
 
 /**
- * Idempotently configures `~/.config/herdr/config.toml` for LazyPi's unified chrome:
+ * Idempotently configures Herdr's `config.toml` (`~/.config/herdr/config.toml` on Linux/macOS,
+ * `%APPDATA%\herdr\config.toml` on Windows) for LazyPi's unified chrome:
  * - Hides Herdr's outer sidebar when collapsed (`sidebar_collapsed_mode = "hidden"`)
  *   and starts collapsed (`sidebar_start_collapsed = true`) so LazyPi owns the sidebar.
  * - Moves Herdr's prefix off `ctrl+b` to `ctrl+space` (only if no custom prefix is set)
  *   so `Ctrl+B` never collides with LazyPi's collapse-skills binding.
  */
 export function patchHerdrConfigToml(rawToml: string): { nextToml: string; changed: boolean } {
-	let content = stripUtf8Bom(rawToml);
+	let content = normalizeLineEndings(stripUtf8Bom(rawToml));
 	const original = content;
 
 	const upsertInSection = (
@@ -472,7 +551,7 @@ export function patchHerdrConfigToml(rawToml: string): { nextToml: string; chang
 }
 
 export async function configureHerdrForLazyPi(
-	configPath = process.env.HERDR_CONFIG_PATH || join(homedir(), ".config", "herdr", "config.toml"),
+	configPath = resolveHerdrConfigPath(),
 ): Promise<{ ok: boolean; configPath: string; changed: boolean; reloaded: boolean; message: string }> {
 	try {
 		const existing = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
@@ -482,8 +561,12 @@ export async function configureHerdrForLazyPi(
 			writeFileSync(configPath, nextToml, "utf8");
 		}
 		let reloaded = false;
+		const herdrBin = process.env.HERDR_BIN_PATH?.trim() || "herdr";
 		try {
-			await execFileAsync("herdr", ["server", "reload-config"], { timeout: 3000 });
+			await execFileAsync(herdrBin, ["server", "reload-config"], {
+				timeout: 3000,
+				windowsHide: true,
+			});
 			reloaded = true;
 		} catch {
 			// Herdr server may not be running in headless/test environments
