@@ -15,6 +15,62 @@ export type SkillSortMode = "alpha" | "group";
 export type OutputTab = "transcript" | "diff" | "tools" | "thinking" | "context" | "raw";
 export type DiffFileStatus = "M" | "A" | "D" | "R" | "?";
 export type DiffScope = "all" | "checkpoint";
+export type CacheBreakReason =
+	| "ttl_expired"
+	| "model_switch"
+	| "thinking_switch"
+	| "compaction"
+	| "prefix_mutated"
+	| "provider_eviction"
+	| "cold_start";
+
+export interface PromptCacheUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens?: number;
+	cost?: {
+		input?: number;
+		output?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+		total?: number;
+	};
+}
+
+export interface PromptCacheBreakEvent {
+	checkpointId?: string;
+	turnIndex: number;
+	timestamp: number;
+	hitRate: number;
+	prevHitRate?: number;
+	cacheRead: number;
+	cacheWrite: number;
+	uncachedInput: number;
+	reason: CacheBreakReason;
+	detail: string;
+}
+
+export interface PromptCacheSummary {
+	turnCount: number;
+	totalInput: number;
+	totalOutput: number;
+	totalCacheRead: number;
+	totalCacheWrite: number;
+	hitRate: number;
+	lastHitRate: number;
+	lastCacheRead: number;
+	lastCacheWrite: number;
+	lastInput: number;
+	lastTimestamp?: number;
+	estimatedSavingsUsd: number;
+	lastTurnMissed: boolean;
+	lastBreak?: PromptCacheBreakEvent;
+	breakCount: number;
+	isWarm: boolean;
+	pendingPrefixBustReason?: string;
+}
 
 export interface DiffHunkLine {
 	kind: "ctx" | "add" | "del" | "hunk";
@@ -87,6 +143,14 @@ export interface Checkpoint {
 	timeline?: RawTimelineEntry[];
 	tokensUsed?: number;
 	costUsd?: number;
+	inputTokens?: number;
+	outputTokens?: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	cacheSavingsUsd?: number;
+	cacheMiss?: boolean;
+	cacheBreakReason?: CacheBreakReason;
+	cacheBreakDetail?: string;
 }
 
 export interface ManagedSkill {

@@ -4,6 +4,10 @@ import {
 	formatAskUserResult,
 	isAskUserQuestionTool,
 } from "./ask-user-question.ts";
+import {
+	PromptCacheTracker,
+	type CacheTurnResult,
+} from "./cache-telemetry.ts";
 import { normalizeDiffPath } from "./git.ts";
 import { formatPromptForDisplay } from "./skill-tags.ts";
 import { normalizeLineEndings, normalizeWslPath } from "./terminal.ts";
@@ -12,6 +16,8 @@ import type {
 	CheckpointFilter,
 	DiffHunkLine,
 	FileDiffRecord,
+	PromptCacheSummary,
+	PromptCacheUsage,
 	RawTimelineEntry,
 	SessionCheckpointEntry,
 	SessionPinEntry,
@@ -586,6 +592,8 @@ export class CheckpointStore {
 	private streamingThinkingText = "";
 	private liveThinkingEntry: Extract<RawTimelineEntry, { kind: "thinking" }> | null = null;
 	private liveAssistantEntry: Extract<RawTimelineEntry, { kind: "assistant" }> | null = null;
+	private readonly cacheTracker = new PromptCacheTracker();
+	private lastCacheTurnResult: CacheTurnResult | undefined;
 	private toolArgsById = new Map<string, { name: string; args: Record<string, unknown> }>();
 
 	private ensureTimeline(ckpt: Checkpoint): RawTimelineEntry[] {
@@ -700,6 +708,22 @@ export class CheckpointStore {
 		return ckpt.pinned;
 	}
 
+	getCacheSummary(): PromptCacheSummary {
+		return this.cacheTracker.getSummary();
+	}
+
+	getLastCacheTurnResult(): CacheTurnResult | undefined {
+		return this.lastCacheTurnResult;
+	}
+
+	recordPrefixMutation(reason: string): void {
+		this.cacheTracker.recordPrefixMutation(reason);
+	}
+
+	recordCompaction(): void {
+		this.cacheTracker.recordCompaction();
+	}
+
 	toggleToolExpanded(checkpointId: string, toolIndex: number): boolean {
 		const ckpt = this.getById(checkpointId);
 		const tool = ckpt?.tools[toolIndex];
@@ -724,6 +748,8 @@ export class CheckpointStore {
 		this.liveThinkingEntry = null;
 		this.liveAssistantEntry = null;
 		this.toolArgsById.clear();
+		this.cacheTracker.reset();
+		this.lastCacheTurnResult = undefined;
 
 		const pendingPins = new Map<string, boolean>();
 		const explicitByIndex: SessionCheckpointEntry[] = [];
@@ -758,7 +784,26 @@ export class CheckpointStore {
 			return current;
 		};
 
+		let activeModel: string | undefined;
+		let activeThinking: string | undefined;
+
 		for (const raw of entries) {
+			if (raw && typeof raw === "object") {
+				if (raw.type === "compaction") {
+					this.cacheTracker.recordCompaction();
+					continue;
+				}
+				if (raw.type === "model_change") {
+					if (typeof raw.modelId === "string" && raw.modelId) activeModel = raw.modelId;
+					continue;
+				}
+				if (raw.type === "thinking_level_change") {
+					if (typeof raw.thinkingLevel === "string" && raw.thinkingLevel) {
+						activeThinking = raw.thinkingLevel;
+					}
+					continue;
+				}
+			}
 			const type = raw.type;
 			const entryId = typeof raw.id === "string" ? raw.id : undefined;
 			const ts =
@@ -848,15 +893,42 @@ export class CheckpointStore {
 						tl.push({ kind: "error", text: msg.errorMessage, aborted });
 					}
 					if (msg.usage && typeof msg.usage === "object") {
-						const u = msg.usage as {
-							totalTokens?: number;
-							cost?: { total?: number };
-						};
+						const u = msg.usage as Partial<PromptCacheUsage>;
 						if (typeof u.totalTokens === "number") {
 							ckpt.tokensUsed = (ckpt.tokensUsed ?? 0) + u.totalTokens;
 						}
 						if (typeof u.cost?.total === "number") {
 							ckpt.costUsd = (ckpt.costUsd ?? 0) + u.cost.total;
+						}
+						const msgModel = typeof msg.model === "string" && msg.model ? msg.model : activeModel;
+						if (msgModel) activeModel = msgModel;
+						const msgTs =
+							typeof msg.timestamp === "number"
+								? msg.timestamp
+								: typeof raw.timestamp === "string"
+									? Date.parse(raw.timestamp)
+									: undefined;
+						const cacheRes = this.cacheTracker.recordTurn({
+							usage: u,
+							timestamp: Number.isFinite(msgTs) ? msgTs : undefined,
+							model: msgModel,
+							thinkingLevel: activeThinking,
+							checkpointId: ckpt.id,
+						});
+						if (cacheRes.recorded) {
+							ckpt.inputTokens = (ckpt.inputTokens ?? 0) + cacheRes.input;
+							ckpt.outputTokens = (ckpt.outputTokens ?? 0) + cacheRes.output;
+							ckpt.cacheReadTokens = (ckpt.cacheReadTokens ?? 0) + cacheRes.cacheRead;
+							ckpt.cacheWriteTokens = (ckpt.cacheWriteTokens ?? 0) + cacheRes.cacheWrite;
+							if (cacheRes.savingsUsd > 0) {
+								ckpt.cacheSavingsUsd = (ckpt.cacheSavingsUsd ?? 0) + cacheRes.savingsUsd;
+							}
+							if (cacheRes.isMiss && cacheRes.breakEvent) {
+								ckpt.cacheMiss = true;
+								ckpt.cacheBreakReason = cacheRes.breakEvent.reason;
+								ckpt.cacheBreakDetail = cacheRes.breakEvent.detail;
+							}
+							this.lastCacheTurnResult = cacheRes;
 						}
 					}
 
@@ -1130,8 +1202,8 @@ export class CheckpointStore {
 
 	onAssistantEnd(
 		content: unknown,
-		usage?: { totalTokens?: number; cost?: { total?: number } },
-		meta?: { stopReason?: string; errorMessage?: string },
+		usage?: Partial<PromptCacheUsage> & { totalTokens?: number; cost?: { total?: number } },
+		meta?: { stopReason?: string; errorMessage?: string; model?: string; thinkingLevel?: string; timestamp?: number },
 	): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		const parsed = extractTextFromContent(content);
@@ -1183,6 +1255,30 @@ export class CheckpointStore {
 		}
 		if (typeof usage?.cost?.total === "number") {
 			ckpt.costUsd = (ckpt.costUsd ?? 0) + usage.cost.total;
+		}
+		if (usage) {
+			const cacheRes = this.cacheTracker.recordTurn({
+				usage,
+				timestamp: meta?.timestamp,
+				model: meta?.model,
+				thinkingLevel: meta?.thinkingLevel,
+				checkpointId: ckpt.id,
+			});
+			if (cacheRes.recorded) {
+				ckpt.inputTokens = (ckpt.inputTokens ?? 0) + cacheRes.input;
+				ckpt.outputTokens = (ckpt.outputTokens ?? 0) + cacheRes.output;
+				ckpt.cacheReadTokens = (ckpt.cacheReadTokens ?? 0) + cacheRes.cacheRead;
+				ckpt.cacheWriteTokens = (ckpt.cacheWriteTokens ?? 0) + cacheRes.cacheWrite;
+				if (cacheRes.savingsUsd > 0) {
+					ckpt.cacheSavingsUsd = (ckpt.cacheSavingsUsd ?? 0) + cacheRes.savingsUsd;
+				}
+				if (cacheRes.isMiss && cacheRes.breakEvent) {
+					ckpt.cacheMiss = true;
+					ckpt.cacheBreakReason = cacheRes.breakEvent.reason;
+					ckpt.cacheBreakDetail = cacheRes.breakEvent.detail;
+				}
+				this.lastCacheTurnResult = cacheRes;
+			}
 		}
 		return ckpt;
 	}

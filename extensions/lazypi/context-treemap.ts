@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { PALETTE, fillRow, padRight, paint } from "./ansi.ts";
+import { PALETTE, fillRow, padRight, paint, paintSelectedRow } from "./ansi.ts";
+import { analyzeBranchCacheTelemetry, formatSavingsUsd } from "./cache-telemetry.ts";
 import { GROUP_COLOR_PALETTE } from "./skill-groups.ts";
 import { getGlyphs, normalizeLineEndings } from "./terminal.ts";
 import type {
@@ -8,6 +9,7 @@ import type {
 	HitRegion,
 	ManagedMcpServer,
 	ManagedSkill,
+	PromptCacheSummary,
 } from "./types.ts";
 
 export interface ContextTreemapItem {
@@ -31,6 +33,7 @@ export interface ContextTreemapSnapshot {
 	totalCheckpoints?: number;
 	isLatestCheckpoint?: boolean;
 	categories: ContextTreemapItem[];
+	cacheSummary?: PromptCacheSummary;
 }
 
 export interface ContextTreemapInput {
@@ -60,6 +63,7 @@ export interface ContextTreemapInput {
 	checkpoints: readonly Checkpoint[];
 	managedSkills?: readonly ManagedSkill[];
 	managedMcpServers?: readonly ManagedMcpServer[];
+	liveCacheSummary?: PromptCacheSummary;
 }
 
 export interface TreemapRect {
@@ -781,6 +785,18 @@ export function buildContextTreemapSnapshot(
 	const usedTokens = reportedTokens ?? estimatedUsedTokens;
 	const freeTokens = Math.max(0, contextWindow - usedTokens);
 	const activeCkpt = targetCkpt ?? latestCkpt;
+	const branchCache = analyzeBranchCacheTelemetry(
+		entries,
+		isLatestCheckpoint ? { pendingPrefixBustReason: input.liveCacheSummary?.pendingPrefixBustReason } : undefined,
+	);
+	let cacheSummary: PromptCacheSummary | undefined;
+	if (isLatestCheckpoint && input.liveCacheSummary && (input.liveCacheSummary.turnCount > 0 || input.liveCacheSummary.pendingPrefixBustReason)) {
+		cacheSummary = input.liveCacheSummary;
+	} else if (branchCache) {
+		cacheSummary = branchCache;
+	} else if (input.liveCacheSummary && (input.liveCacheSummary.turnCount > 0 || input.liveCacheSummary.pendingPrefixBustReason)) {
+		cacheSummary = input.liveCacheSummary;
+	}
 
 	return {
 		reportedTokens,
@@ -793,6 +809,7 @@ export function buildContextTreemapSnapshot(
 		totalCheckpoints: input.checkpoints.length,
 		isLatestCheckpoint,
 		categories: sorted,
+		...(cacheSummary ? { cacheSummary } : {}),
 	};
 }
 
@@ -903,7 +920,7 @@ function renderNcduRow(options: {
 	const rightRaw = fittedDetail ? `  ${fittedDetail} ` : " ";
 
 	if (selected && focused) {
-		return `${PALETTE.inverse}${PALETTE.bold}${fillRow(leftPlain, rightRaw, width)}${PALETTE.reset}`;
+		return paintSelectedRow(fillRow(leftPlain, rightRaw, width));
 	}
 
 	const barPainted = isFree
@@ -1061,6 +1078,53 @@ export function renderContextTreemapViewport(
 		if (item.tokens > 0) activeItems.push(item);
 	}
 
+	// Prompt-cache telemetry & break diagnostics strip (when cache data or pending bust exists)
+	const cs = snapshot.cacheSummary;
+	if (isRoot && cs && height >= 8 && (cs.totalCacheRead > 0 || cs.totalCacheWrite > 0 || cs.lastTurnMissed || (cs.pendingPrefixBustReason && cs.isWarm))) {
+		const hitPctNum = Math.round((cs.lastTurnMissed ? cs.lastHitRate : cs.hitRate) * 100);
+		const hitColor =
+			cs.lastTurnMissed || hitPctNum < 40
+				? PALETTE.danger
+				: hitPctNum < 75
+					? PALETTE.accent
+					: PALETTE.success;
+		const readStr = formatTokenCount(cs.totalCacheRead);
+		const writeStr = formatTokenCount(cs.totalCacheWrite);
+		const savingsPart =
+			cs.estimatedSavingsUsd > 0
+				? ` · saved ${formatSavingsUsd(cs.estimatedSavingsUsd)}`
+				: "";
+		const breaksPart =
+			cs.breakCount > 0
+				? ` · ${cs.breakCount} ${cs.breakCount === 1 ? "break" : "breaks"}`
+				: "";
+		if (cs.lastTurnMissed && cs.lastBreak) {
+			const head =
+				` ${paint("! Cache miss", PALETTE.danger, PALETTE.bold)} ` +
+				`${paint(`(${hitPctNum}% hit${breaksPart})`, PALETTE.danger)}` +
+				`${paint(` · read ${readStr} · write ${writeStr}${savingsPart}`, PALETTE.inkMuted)}`;
+			out.push(padRight(truncateToWidth(head, width, "…"), width));
+			if (height >= 12) {
+				const causeLine = `   ${paint("Cause:", PALETTE.accent, PALETTE.bold)} ${paint(cs.lastBreak.detail, PALETTE.ink)}`;
+				out.push(padRight(truncateToWidth(causeLine, width, "…"), width));
+			}
+		} else if (cs.pendingPrefixBustReason && cs.isWarm) {
+			const warnLine =
+				` ${paint("! Prefix cache will re-warm next turn", PALETTE.accent, PALETTE.bold)} ` +
+				`${paint(`· ${cs.pendingPrefixBustReason}`, PALETTE.inkMuted)}`;
+			out.push(padRight(truncateToWidth(warnLine, width, "…"), width));
+		} else {
+			const cacheLine =
+				` ${paint(`Cache ${hitPctNum}% hit`, hitColor, PALETTE.bold)}` +
+				`${paint(` · read ${readStr} · write ${writeStr}${savingsPart}${breaksPart}`, PALETTE.inkMuted)}`;
+			out.push(padRight(truncateToWidth(cacheLine, width, "…"), width));
+			if (cs.lastBreak && height >= 13) {
+				const lastBreakLine = `   ${paint("Last break:", PALETTE.inkMuted)} ${paint(`${cs.lastBreak.checkpointId ? `@${cs.lastBreak.checkpointId} · ` : ""}${cs.lastBreak.detail}`, PALETTE.inkMuted)}`;
+				out.push(padRight(truncateToWidth(lastBreakLine, width, "…"), width));
+			}
+		}
+	}
+
 	if (activeItems.length === 0) {
 		out.push(padRight("", width));
 		out.push(
@@ -1108,7 +1172,7 @@ export function renderContextTreemapViewport(
 			const padPrefix = " ".repeat(6 + 1 + 5 + 1 + barWidth + 2 + 2);
 			const row =
 				isSel && isFocused
-					? `${PALETTE.inverse}${PALETTE.bold}${fillRow(`  ${padPrefix}/..`, " Esc back ", width)}${PALETTE.reset}`
+					? paintSelectedRow(fillRow(`  ${padPrefix}/..`, " Esc back ", width))
 					: isSel
 						? fillRow(
 								`${paint("▌", PALETTE.accent)} ${padPrefix}${paint("/..", PALETTE.accent, PALETTE.bold)}`,

@@ -1,4 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { formatCacheBreakLabel, formatCacheReadWriteCompact, formatSavingsUsd } from "./cache-telemetry.ts";
 import { PALETTE, fillRow, formatRelativeAge, padRight, paint, wrapPlain } from "./ansi.ts";
 import { isAskUserQuestionTool } from "./ask-user-question.ts";
 import { formatDurationCompact, formatUserBashSummary } from "./checkpoints.ts";
@@ -174,6 +175,9 @@ interface CachedRawBody {
 	thinkingText: string;
 	tokensUsed: number | undefined;
 	costUsd: number | undefined;
+	cacheReadTokens: number | undefined;
+	cacheWriteTokens: number | undefined;
+	cacheMiss: boolean | undefined;
 	tools: RawToolSnapshot[];
 	timeline: RawTimelineEntry[];
 	lines: TranscriptLine[];
@@ -227,6 +231,9 @@ function matchesCachedRawBody(
 		cached.thinkingText !== ckpt.thinkingText ||
 		cached.tokensUsed !== ckpt.tokensUsed ||
 		cached.costUsd !== ckpt.costUsd ||
+		cached.cacheReadTokens !== ckpt.cacheReadTokens ||
+		cached.cacheWriteTokens !== ckpt.cacheWriteTokens ||
+		cached.cacheMiss !== ckpt.cacheMiss ||
 		cached.tools.length !== toolSnaps.length ||
 		cached.timeline.length !== timelineSnaps.length
 	) {
@@ -420,6 +427,10 @@ export class TranscriptSectionCache {
 			metaParts.push(
 				paint(`${ckpt.tools.length} ${ckpt.tools.length === 1 ? "tool" : "tools"}`, PALETTE.inkMuted),
 			);
+		}
+		if (ckpt.cacheMiss) {
+			const reasonTag = ckpt.cacheBreakReason ? ` (${formatCacheBreakLabel(ckpt.cacheBreakReason)})` : "";
+			metaParts.push(paint(`!cache miss${reasonTag}`, PALETTE.danger, PALETTE.bold));
 		}
 		metaParts.push(paint(formatRelativeAge(ckpt.createdAt, now), PALETTE.inkMuted));
 		const metaLine = metaParts.join(paint(" · ", PALETTE.border));
@@ -667,12 +678,41 @@ export class TranscriptSectionCache {
 		const innerWrapW = Math.max(10, width - 6);
 		const toolWrapW = Math.max(10, width - 8);
 
-		if (ckpt.tokensUsed !== undefined || ckpt.costUsd !== undefined) {
+		if (
+			ckpt.tokensUsed !== undefined ||
+			ckpt.costUsd !== undefined ||
+			ckpt.cacheReadTokens !== undefined ||
+			ckpt.cacheWriteTokens !== undefined
+		) {
 			const usageParts: string[] = [];
-			if (ckpt.tokensUsed !== undefined) usageParts.push(`tokens: ${ckpt.tokensUsed.toLocaleString()}`);
-			if (ckpt.costUsd !== undefined) usageParts.push(`cost: $${ckpt.costUsd.toFixed(4)}`);
+			if (ckpt.tokensUsed !== undefined) usageParts.push(paint(`tokens: ${ckpt.tokensUsed.toLocaleString()}`, PALETTE.inkMuted));
+			if (ckpt.costUsd !== undefined) usageParts.push(paint(`cost: $${ckpt.costUsd.toFixed(4)}`, PALETTE.inkMuted));
+			const cr = ckpt.cacheReadTokens ?? 0;
+			const cw = ckpt.cacheWriteTokens ?? 0;
+			const ci = ckpt.inputTokens ?? 0;
+			if (cr > 0 || cw > 0) {
+				const denom = ci + cr + cw;
+				const hitPct = denom > 0 ? Math.round((cr / denom) * 100) : 0;
+				const hitCol = ckpt.cacheMiss || hitPct < 40 ? PALETTE.danger : hitPct < 75 ? PALETTE.accent : PALETTE.success;
+				const savingsTag =
+					ckpt.cacheSavingsUsd && ckpt.cacheSavingsUsd > 0
+						? `, saved ${formatSavingsUsd(ckpt.cacheSavingsUsd)}`
+						: "";
+				usageParts.push(
+					`${paint(`cache: ${hitPct}% hit`, hitCol)}${paint(` (${formatCacheReadWriteCompact(cr, cw)}${savingsTag})`, PALETTE.inkMuted)}`,
+				);
+			}
+			if (ckpt.cacheMiss) {
+				usageParts.push(
+					paint(
+						`!cache miss${ckpt.cacheBreakDetail ? ` · ${ckpt.cacheBreakDetail}` : ""}`,
+						PALETTE.danger,
+						PALETTE.bold,
+					),
+				);
+			}
 			lines.push({
-				line: `  ${paint(usageParts.join(" · "), PALETTE.inkMuted)}`,
+				line: `  ${usageParts.join(paint(" · ", PALETTE.border))}`,
 				checkpointId: ckpt.id,
 			});
 		}
@@ -897,6 +937,9 @@ export class TranscriptSectionCache {
 			thinkingText: ckpt.thinkingText,
 			tokensUsed: ckpt.tokensUsed,
 			costUsd: ckpt.costUsd,
+			cacheReadTokens: ckpt.cacheReadTokens,
+			cacheWriteTokens: ckpt.cacheWriteTokens,
+			cacheMiss: ckpt.cacheMiss,
 			tools: toolSnaps,
 			timeline: timelineSnaps,
 			lines,
