@@ -106,6 +106,8 @@ export const PALETTE = {
 	reset: RESET,
 } as const;
 
+const INTERNAL_RESET_RE = /\x1b\[0?m/g;
+
 export function paint(text: string, ...codes: string[]): string {
 	let prefix = "";
 	for (let i = 0; i < codes.length; i++) {
@@ -113,6 +115,16 @@ export function paint(text: string, ...codes: string[]): string {
 		if (c) prefix += c;
 	}
 	return prefix ? `${prefix}${text}${RESET}` : text;
+}
+
+/**
+ * Paint a full-width selected row with inverse + bold styling, restoring
+ * inverse + bold after any embedded ANSI reset (e.g. `\x1b[0m…\x1b[0m`
+ * injected by `truncateToWidth`) so the selection bar never breaks mid-row.
+ */
+export function paintSelectedRow(row: string): string {
+	const style = `${PALETTE.inverse}${PALETTE.bold}`;
+	return `${style}${row.replace(INTERNAL_RESET_RE, `${RESET}${style}`)}${RESET}`;
 }
 
 export function padRight(text: string, width: number, bgCode = ""): string {

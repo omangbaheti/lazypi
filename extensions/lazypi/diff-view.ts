@@ -1,4 +1,4 @@
-import { PALETTE, fillRow, joinColumns, padRight, paint, renderBoxPane } from "./ansi.ts";
+import { PALETTE, fillRow, joinColumns, padRight, paint, paintSelectedRow, renderBoxPane } from "./ansi.ts";
 import { getGlyphs } from "./terminal.ts";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { CheckpointStore } from "./checkpoints.ts";
@@ -334,7 +334,7 @@ export function renderDiffViewport(options: {
 				const row = showStats
 					? fillRow(leftText, `${statStr} `, filesInnerW)
 					: padRight(truncateToWidth(leftText, filesInnerW, "…"), filesInnerW);
-				fileLines.push(`${PALETTE.inverse}${PALETTE.bold}${row}${PALETTE.reset}`);
+				fileLines.push(paintSelectedRow(row));
 			} else if (isSel) {
 				const leftStyled = `${paint("▌", PALETTE.accent)}${paintDiffStatus(st)} ${paint(f.path, PALETTE.accent, PALETTE.bold)}`;
 				const rightStyled = showStats
@@ -443,7 +443,7 @@ export function renderDiffViewport(options: {
 		const st = f.status ?? "M";
 		if (isSel && filesFocused) {
 			const raw = fillRow(` ${st} ${f.path}`, `+${f.added} -${f.removed} `, width);
-			out.push(`${PALETTE.inverse}${PALETTE.bold}${raw}${PALETTE.reset}`);
+			out.push(paintSelectedRow(raw));
 		} else if (isSel) {
 			out.push(
 				fillRow(
