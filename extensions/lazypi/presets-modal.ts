@@ -14,6 +14,7 @@ import {
 	joinColumns,
 	padRight,
 	paint,
+	paintSelectedRow,
 	renderBoxPane,
 	renderInputText,
 	wrapPlain,
@@ -189,6 +190,9 @@ export class PresetsModalController {
 	// Form view state
 	private editingOriginalName: string | undefined;
 	private editingOriginalScope: PresetConfigScope | undefined;
+	private formScroll = 0;
+	private lastFormMaxScroll = 0;
+	private editConfirmDelete = false;
 	private draft: SubagentPreset = {
 		name: "",
 		model: "",
@@ -307,6 +311,9 @@ export class PresetsModalController {
 	close(): void {
 		this.openFlag = false;
 		this.confirmDeleteName = undefined;
+		this.editConfirmDelete = false;
+		this.formScroll = 0;
+		this.lastFormMaxScroll = 0;
 		this.formError = undefined;
 		this.formNote = undefined;
 		this.pickerFocus = "list";
@@ -367,6 +374,8 @@ export class PresetsModalController {
 		};
 		this.formField = "name";
 		this.actionBtnIdx = 0;
+		this.formScroll = 0;
+		this.editConfirmDelete = false;
 		this.formError = undefined;
 		this.formNote = undefined;
 		this.confirmDeleteName = undefined;
@@ -388,6 +397,8 @@ export class PresetsModalController {
 		};
 		this.formField = "name";
 		this.actionBtnIdx = 0;
+		this.formScroll = 0;
+		this.editConfirmDelete = false;
 		this.formError = undefined;
 		this.formNote = undefined;
 		this.confirmDeleteName = undefined;
@@ -705,6 +716,7 @@ export class PresetsModalController {
 	}
 
 	private moveFormField(delta: -1 | 1): void {
+		this.editConfirmDelete = false;
 		const idx = FORM_FIELDS.indexOf(this.formField);
 		const next = (idx + delta + FORM_FIELDS.length) % FORM_FIELDS.length;
 		this.formField = FORM_FIELDS[next]!;
@@ -734,11 +746,26 @@ export class PresetsModalController {
 	}
 
 	private handleFormInput(data: string, ch: string | undefined): void {
+		if (this.editConfirmDelete) {
+			if (ch === "y" || ch === "Y" || matchesKey(data, "enter") || data === "\r") {
+				this.editConfirmDelete = false;
+				if (this.editingOriginalName) {
+					this.executeDelete(this.editingOriginalName, this.editingOriginalScope);
+				}
+				return;
+			}
+			if (ch === "n" || ch === "N" || matchesKey(data, "escape")) {
+				this.editConfirmDelete = false;
+				return;
+			}
+			return;
+		}
 		if (matchesKey(data, "ctrl+s")) {
 			this.saveDraft();
 			return;
 		}
 		if (matchesKey(data, "escape")) {
+			this.editConfirmDelete = false;
 			this.formError = undefined;
 			this.formNote = undefined;
 			this.view = "list";
@@ -945,7 +972,7 @@ export class PresetsModalController {
 				} else if (this.actionBtnIdx === 1) {
 					this.view = "list";
 				} else if (this.actionBtnIdx === 2 && this.editingOriginalName) {
-					this.executeDelete(this.editingOriginalName, this.editingOriginalScope);
+					this.editConfirmDelete = true;
 				}
 			}
 		}
@@ -1161,7 +1188,11 @@ export class PresetsModalController {
 				return { handled: true, render: true };
 			}
 			if (this.view === "form") {
-				this.moveFormField(delta);
+				if (this.lastFormMaxScroll > 0) {
+					this.formScroll = Math.max(0, Math.min(this.lastFormMaxScroll, this.formScroll + delta * 2));
+				} else {
+					this.moveFormField(delta);
+				}
 				return { handled: true, render: true };
 			}
 			if (
@@ -1304,7 +1335,7 @@ export class PresetsModalController {
 		this.previewBounds = undefined;
 		this.splitPreviewVisible = false;
 		if (this.pickerFocus !== "list") this.pickerFocus = "list";
-		const modalW = Math.max(44, Math.min(totalWidth - 4, 92));
+		const modalW = Math.max(24, Math.min(totalWidth - 2, Math.max(34, Math.min(totalWidth - 4, 92))));
 		const pickerItems = this.view === "picker" ? this.getPickerRows() : undefined;
 		let targetH: number;
 		if (this.view === "form") {
@@ -1317,9 +1348,10 @@ export class PresetsModalController {
 			const extra = this.pickerKind === "skills" && this.skillsSortMode === "group" ? 9 : 6;
 			targetH = Math.min(24, Math.max(11, count + extra));
 		}
-		const modalH = Math.max(10, Math.min(termHeight - 4, targetH));
+		const maxModalH = termHeight - 4 >= 8 ? termHeight - 4 : Math.max(6, termHeight - 2);
+		const modalH = Math.max(6, Math.min(maxModalH, targetH));
 		const startRow = Math.max(1, Math.floor((termHeight - modalH) / 2));
-		const startCol = Math.max(2, Math.floor((totalWidth - modalW) / 2));
+		const startCol = Math.max(1, Math.floor((totalWidth - modalW) / 2));
 		const innerW = modalW - 2;
 		const bodyH = Math.max(4, modalH - 2);
 		const bodyOriginX = startCol + 1;
@@ -1478,7 +1510,7 @@ export class PresetsModalController {
 				const leftText = `  @${p.name} · ${scopeTag}`;
 				const budget = Math.max(8, innerW - visibleWidth(leftText) - 2);
 				const rightFit = truncateToWidth(rightMeta, budget, "…");
-				rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(leftText, rightFit, innerW)}${PALETTE.reset}`);
+				rows.push(paintSelectedRow(fillRow(leftText, rightFit, innerW)));
 			} else {
 				const leftText = `  ${paint(`@${p.name}`, PALETTE.magenta, PALETTE.bold)} ${paint(`· ${scopeTag}`, PALETTE.inkMuted)}`;
 				const budget = Math.max(8, innerW - visibleWidth(leftText) - 2);
@@ -1580,6 +1612,15 @@ export class PresetsModalController {
 	): string[] {
 		const g = getGlyphs();
 		const rows: string[] = [];
+		const deferredHits: Array<{
+			rowStart: number;
+			rowSpan: number;
+			x: number;
+			width: number;
+			onClick: () => void;
+		}> = [];
+		let focusStartRow = 0;
+		let focusEndRow = 0;
 		const supportedThinking = this.getSupportedThinkingForDraft();
 		const selectedModelOpt = this.findModelOption(this.draft.model);
 
@@ -1591,19 +1632,23 @@ export class PresetsModalController {
 			onClick?: () => void,
 		) => {
 			const isFocused = this.formField === field;
-			const rowY = originY + rows.length;
+			const rowIdx = rows.length;
+			if (isFocused) {
+				focusStartRow = rowIdx;
+				focusEndRow = rowIdx;
+			}
 			const prefix = isFocused
 				? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ${paint(label.padEnd(11), PALETTE.accent, PALETTE.bold)} `
 				: `   ${paint(label.padEnd(11), PALETTE.inkMuted)} `;
-			const hintStr = hint ? `${paint(hint, PALETTE.inkMuted)} ` : "";
+			const hintStr = hint && innerW >= 50 ? `${paint(hint, PALETTE.inkMuted)} ` : "";
 			const line = fillRow(`${prefix}${valueRendered}`, hintStr, innerW);
 			rows.push(line);
 			if (onClick) {
-				this.hitRegions.push({
+				deferredHits.push({
+					rowStart: rowIdx,
+					rowSpan: 1,
 					x: originX,
-					y: rowY,
 					width: innerW,
-					height: 1,
 					onClick,
 				});
 			}
@@ -1659,41 +1704,57 @@ export class PresetsModalController {
 		});
 
 		// 4. Thinking (inline clickable pills for supported levels only)
-		const thinkingRowY = originY + rows.length;
+		const thinkingRowIdx = rows.length;
 		const isThinkingFocused = this.formField === "thinking";
+		if (isThinkingFocused) {
+			focusStartRow = thinkingRowIdx;
+			focusEndRow = thinkingRowIdx;
+		}
 		const thinkingPrefix = isThinkingFocused
 			? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ${paint("Thinking".padEnd(11), PALETTE.accent, PALETTE.bold)} `
 			: `   ${paint("Thinking".padEnd(11), PALETTE.inkMuted)} `;
-		let pillX = originX + visibleWidth(thinkingPrefix);
+		const prefixW = visibleWidth(thinkingPrefix);
 		const visibleLevels = supportedThinking.includes(this.draft.thinking)
 			? supportedThinking
 			: [...supportedThinking, this.draft.thinking];
+		const fullPillsW =
+			visibleLevels.reduce((sum, lvl) => sum + lvl.length + 2, 0) +
+			Math.max(0, visibleLevels.length - 1);
+		const hintRaw = "←→ cycle ";
+		const availPillsW = Math.max(8, innerW - prefixW - 1);
+		const tightPills = fullPillsW > availPillsW;
+		const showCycleHint = !tightPills && prefixW + fullPillsW + 1 + hintRaw.length <= innerW;
+		const maxPillEndX = originX + (showCycleHint ? innerW - hintRaw.length - 1 : innerW);
+		let pillX = originX + prefixW;
 		const pillParts: string[] = [];
 		for (const lvl of visibleLevels) {
 			const isActive = this.draft.thinking === lvl;
-			const rawPill = ` ${lvl} `;
+			const rawPill = tightPills ? lvl : ` ${lvl} `;
 			const styled = isActive
 				? `${PALETTE.inverse}${PALETTE.bold}${rawPill}${PALETTE.reset}`
 				: paint(rawPill, PALETTE.inkMuted);
 			pillParts.push(styled);
 			const clickX = pillX;
-			this.hitRegions.push({
-				x: clickX,
-				y: thinkingRowY,
-				width: rawPill.length,
-				height: 1,
-				onClick: () => {
-					this.formField = "thinking";
-					this.draft.thinking = lvl;
-					this.formNote = undefined;
-				},
-			});
+			const hitW = Math.min(rawPill.length, maxPillEndX - clickX);
+			if (hitW > 0) {
+				deferredHits.push({
+					rowStart: thinkingRowIdx,
+					rowSpan: 1,
+					x: clickX,
+					width: hitW,
+					onClick: () => {
+						this.formField = "thinking";
+						this.draft.thinking = lvl;
+						this.formNote = undefined;
+					},
+				});
+			}
 			pillX += rawPill.length + 1;
 		}
 		rows.push(
 			fillRow(
 				`${thinkingPrefix}${pillParts.join(" ")}`,
-				paint("←→ cycle ", PALETTE.inkMuted),
+				showCycleHint ? paint(hintRaw, PALETTE.inkMuted) : "",
 				innerW,
 			),
 		);
@@ -1768,15 +1829,19 @@ export class PresetsModalController {
 			focused: isPromptFocused,
 			lines: boxContentLines,
 		});
-		const promptBoxStartY = originY + rows.length;
+		const promptBoxStartIdx = rows.length;
 		for (const boxLine of promptBox) {
 			rows.push(padRight(`  ${boxLine}`, innerW));
 		}
-		this.hitRegions.push({
+		if (isPromptFocused) {
+			focusStartRow = promptBoxStartIdx;
+			focusEndRow = promptBoxStartIdx + promptBoxH - 1;
+		}
+		deferredHits.push({
+			rowStart: promptBoxStartIdx,
+			rowSpan: promptBoxH,
 			x: originX + 2,
-			y: promptBoxStartY,
 			width: promptBoxW,
-			height: promptBoxH,
 			onClick: () => {
 				this.formField = "systemPrompt";
 			},
@@ -1799,61 +1864,136 @@ export class PresetsModalController {
 
 		rows.push(paint("─".repeat(innerW), PALETTE.border));
 
-		// 8. Action buttons row (clean pills without [ ] brackets)
-		const actionsY = originY + rows.length;
-		const isActionsFocused = this.formField === "actions";
-		const saveLabel = " Save (Ctrl+S) ";
-		const cancelLabel = " Cancel ";
-		const delLabel = " Delete ";
+		// 8. Action buttons row (Save / Cancel / Delete or inline Delete confirmation)
+		const actionsRowIdx = rows.length;
+		const isActionsFocused = this.formField === "actions" || this.editConfirmDelete;
+		if (isActionsFocused) {
+			focusStartRow = Math.max(0, actionsRowIdx - 1);
+			focusEndRow = actionsRowIdx;
+		}
 
-		const styleBtn = (label: string, idx: number, baseColor: string) =>
-			isActionsFocused && this.actionBtnIdx === idx
-				? `${PALETTE.inverse}${PALETTE.bold}${label}${PALETTE.reset}`
-				: paint(label, baseColor, PALETTE.bold);
-
-		const btnLead = isActionsFocused ? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ` : "   ";
-		let btnX = originX + visibleWidth(btnLead);
-		let btnLine = `${btnLead}${styleBtn(saveLabel, 0, PALETTE.success)}`;
-		this.hitRegions.push({
-			x: btnX,
-			y: actionsY,
-			width: saveLabel.length,
-			height: 1,
-			onClick: () => this.saveDraft(),
-		});
-		btnX += saveLabel.length + 2;
-
-		btnLine += `  ${styleBtn(cancelLabel, 1, PALETTE.inkMuted)}`;
-		this.hitRegions.push({
-			x: btnX,
-			y: actionsY,
-			width: cancelLabel.length,
-			height: 1,
-			onClick: () => {
-				this.formError = undefined;
-				this.view = "list";
-			},
-		});
-		btnX += cancelLabel.length + 2;
-
-		if (this.editingOriginalName) {
-			btnLine += `  ${styleBtn(delLabel, 2, PALETTE.danger)}`;
-			this.hitRegions.push({
-				x: btnX,
-				y: actionsY,
-				width: delLabel.length,
-				height: 1,
+		if (this.editConfirmDelete && this.editingOriginalName) {
+			const yesLabel = " Delete (y) ";
+			const noLabel = " Cancel (n) ";
+			const prefix = ` ${paint(`Delete @${this.editingOriginalName}?`, PALETTE.danger, PALETTE.bold)}  `;
+			const yesX = originX + visibleWidth(prefix);
+			const noX = yesX + yesLabel.length + 2;
+			rows.push(
+				padRight(
+					`${prefix}${PALETTE.inverse}${PALETTE.danger}${PALETTE.bold}${yesLabel}${PALETTE.reset}  ${paint(noLabel, PALETTE.inkMuted)}`,
+					innerW,
+				),
+			);
+			deferredHits.push({
+				rowStart: actionsRowIdx,
+				rowSpan: 1,
+				x: yesX,
+				width: yesLabel.length,
 				onClick: () => {
+					this.editConfirmDelete = false;
 					if (this.editingOriginalName) {
 						this.executeDelete(this.editingOriginalName, this.editingOriginalScope);
 					}
 				},
 			});
-		}
-		rows.push(padRight(btnLine, innerW));
+			deferredHits.push({
+				rowStart: actionsRowIdx,
+				rowSpan: 1,
+				x: noX,
+				width: noLabel.length,
+				onClick: () => {
+					this.editConfirmDelete = false;
+				},
+			});
+		} else {
+			const saveLabel = innerW < 42 ? " Save " : " Save (Ctrl+S) ";
+			const cancelLabel = " Cancel ";
+			const delLabel = " Delete ";
 
-		while (rows.length < bodyH) rows.push("");
-		return rows.slice(0, bodyH);
+			const styleBtn = (label: string, idx: number, baseColor: string) =>
+				isActionsFocused && this.actionBtnIdx === idx
+					? `${PALETTE.inverse}${PALETTE.bold}${label}${PALETTE.reset}`
+					: paint(label, baseColor, PALETTE.bold);
+
+			const btnLead = isActionsFocused ? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ` : "   ";
+			let btnX = originX + visibleWidth(btnLead);
+			let btnLine = `${btnLead}${styleBtn(saveLabel, 0, PALETTE.success)}`;
+			deferredHits.push({
+				rowStart: actionsRowIdx,
+				rowSpan: 1,
+				x: btnX,
+				width: saveLabel.length,
+				onClick: () => this.saveDraft(),
+			});
+			btnX += saveLabel.length + 2;
+
+			btnLine += `  ${styleBtn(cancelLabel, 1, PALETTE.inkMuted)}`;
+			deferredHits.push({
+				rowStart: actionsRowIdx,
+				rowSpan: 1,
+				x: btnX,
+				width: cancelLabel.length,
+				onClick: () => {
+					this.editConfirmDelete = false;
+					this.formError = undefined;
+					this.view = "list";
+				},
+			});
+			btnX += cancelLabel.length + 2;
+
+			if (this.editingOriginalName) {
+				btnLine += `  ${styleBtn(delLabel, 2, PALETTE.danger)}`;
+				deferredHits.push({
+					rowStart: actionsRowIdx,
+					rowSpan: 1,
+					x: btnX,
+					width: delLabel.length,
+					onClick: () => {
+						if (this.editingOriginalName) {
+							this.formField = "actions";
+							this.actionBtnIdx = 2;
+							this.editConfirmDelete = true;
+						}
+					},
+				});
+			}
+			rows.push(padRight(btnLine, innerW));
+		}
+
+		// Scroll form body on short terminals so focused field stays visible and zero hit regions leak
+		const maxScroll = Math.max(0, rows.length - bodyH);
+		this.lastFormMaxScroll = maxScroll;
+		if (maxScroll === 0) {
+			this.formScroll = 0;
+		} else {
+			if (focusStartRow < this.formScroll) {
+				this.formScroll = focusStartRow;
+			} else if (focusEndRow >= this.formScroll + bodyH) {
+				this.formScroll = focusEndRow - bodyH + 1;
+			}
+			this.formScroll = Math.max(0, Math.min(maxScroll, this.formScroll));
+		}
+
+		const visEnd = this.formScroll + bodyH;
+		const maxRightX = originX + innerW;
+		for (const h of deferredHits) {
+			const clippedStart = Math.max(h.rowStart, this.formScroll);
+			const clippedEnd = Math.min(h.rowStart + h.rowSpan, visEnd);
+			if (clippedEnd <= clippedStart) continue;
+			const hitW = Math.min(h.width, maxRightX - h.x);
+			if (hitW <= 0) continue;
+			this.hitRegions.push({
+				x: h.x,
+				y: originY + (clippedStart - this.formScroll),
+				width: hitW,
+				height: clippedEnd - clippedStart,
+				onClick: h.onClick,
+			});
+		}
+
+		const visibleRows = rows.slice(this.formScroll, visEnd);
+		while (visibleRows.length < bodyH) visibleRows.push("");
+		return visibleRows;
 	}
 
 	private renderSkillPreviewBox(
@@ -1887,7 +2027,7 @@ export class PresetsModalController {
 			const grpName = item.group ?? "local";
 			const grpColor = item.groupColor ?? resolveSkillGroupColor(grpName);
 			const groupBadge = paint(`● ${grpName}`, grpColor, PALETTE.bold);
-			const pickedBadge = isSelected ? paint("● In preset", PALETTE.success, PALETTE.bold) : "";
+			const pickedBadge = isSelected ? paint(`${getGlyphs().check} In preset`, PALETTE.success, PALETTE.bold) : "";
 
 			const metaBadges = [statusBadge, groupBadge, pickedBadge].filter(Boolean).join("  ");
 			const combinedHeader = `  ${paint(item.label, PALETTE.ink, PALETTE.bold)}  ${metaBadges}`;
@@ -2150,7 +2290,7 @@ export class PresetsModalController {
 							? `${grpLabel}${detailPlain ? ` · ${detailPlain}` : ""}`
 							: detailPlain;
 					const right = rightLabel ? `${truncateToWidth(rightLabel, budget, "…")} ` : "";
-					rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
+					rows.push(paintSelectedRow(fillRow(left, right, innerW)));
 				} else {
 					const markStyled = isChecked
 						? paint(checkMark, PALETTE.success, PALETTE.bold)
@@ -2231,7 +2371,7 @@ export class PresetsModalController {
 					const left = `  ${checkMark} ${item.label}`;
 					const budget = Math.max(8, innerW - visibleWidth(left) - 3);
 					const right = item.detail ? `${truncateToWidth(item.detail, budget, "…")} ` : "";
-					rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
+					rows.push(paintSelectedRow(fillRow(left, right, innerW)));
 				} else {
 					const markStyled = isChecked
 						? paint(checkMark, PALETTE.success, PALETTE.bold)

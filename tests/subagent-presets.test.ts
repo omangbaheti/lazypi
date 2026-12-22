@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
 import { ExtensionsManager } from "../extensions/lazypi/extensions-manager.ts";
 import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
@@ -1236,7 +1237,7 @@ test("PresetsModalController skills picker renders full adjacent SKILL.md panel 
 		modal.handleInput("g");
 		assert.equal(modal.getSkillPreviewScroll(), 0);
 		snap = renderAt(118, 26);
-		assert.ok(snap.plain.includes("● In preset"), "Space in preview should toggle skill into preset");
+		assert.ok(snap.plain.includes("✓ In preset"), "Space in preview should toggle skill into preset");
 
 		// 6. Esc in preview focus returns to list without closing picker
 		modal.handleInput("\x1b");
@@ -1269,7 +1270,7 @@ test("PresetsModalController skills picker renders full adjacent SKILL.md panel 
 		modal.handleInput("\x1b[A"); // back to create-formal-verification-skill (selected)
 		snap = renderAt(88, 24);
 		assert.ok(snap.plain.includes("Apply (Enter) · Esc"), "88-col split footer should keep Apply · Esc intact");
-		assert.ok(snap.plain.includes("● In preset"), "long skill name should wrap badges cleanly without clipping");
+		assert.ok(snap.plain.includes("✓ In preset"), "long skill name should wrap badges cleanly without clipping");
 
 		// 9. Narrow terminal fallback (< 88 cols): single-pane picker, Tab does not trap focus in hidden preview
 		snap = renderAt(76, 22);
@@ -1283,6 +1284,95 @@ test("PresetsModalController skills picker renders full adjacent SKILL.md panel 
 		modal.handleInput("\r");
 		assert.equal(modal.getView(), "form");
 		assert.deepEqual(modal.getDraft().skills, ["create-formal-verification-skill"]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("PresetsModalController item 11 fixes: narrow fit, short form scroll + hit clipping, 7-level thinking pills at 80 cols, and Edit delete confirmation", () => {
+	const root = mkdtempSync(join(tmpdir(), "lazypi-presets-item11-"));
+	try {
+		const projectDir = join(root, "proj");
+		mkdirSync(projectDir, { recursive: true });
+		const store = new SubagentPresetStore({ cwd: projectDir, agentDir: join(root, "agent") });
+		store.savePreset({
+			name: "auditor",
+			model: "claude-code/claude-opus-5",
+			thinking: "high",
+			skills: [],
+			tools: [],
+			mcpServers: [],
+			systemPrompt: "Check everything",
+			scope: "project",
+		});
+
+		const modal = new PresetsModalController({
+			store,
+			getAvailableModels: () => [
+				{
+					provider: "claude-code",
+					id: "claude-opus-5",
+					fullId: "claude-code/claude-opus-5",
+					name: "Claude Opus 5",
+					reasoning: true,
+					supportedThinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+				},
+			],
+			getAvailableSkills: () => [],
+			getAvailableTools: () => [],
+			getAvailableMcpServers: () => [],
+			onToast() {},
+		});
+
+		const renderAt = (w: number, h: number) => {
+			const screen = Array.from({ length: h }, () => " ".repeat(w));
+			modal.composite(screen, w, h, true);
+			return { raw: screen, plain: stripAnsi(screen.join("\n")) };
+		};
+
+		modal.open();
+		modal.handleInput("\r"); // open Edit form for @auditor
+		assert.equal(modal.getView(), "form");
+
+		// 1. Narrow 40x16 terminal: modal must fit within 40 cols and NOT leak button hits below modal
+		const narrow40 = renderAt(40, 16);
+		for (const line of narrow40.raw) {
+			assert.ok(visibleWidth(line) <= 40, `narrow modal line overflowed 40 cols: ${stripAnsi(line)}`);
+		}
+		// Clicking the bottom workspace row (y=15) closes modal (outside click) instead of triggering hidden Save/Delete
+		modal.handleMouse({ type: "click", button: "left", x: 10, y: 15 });
+		assert.equal(modal.isOpen(), false, "clicking outside short modal must close it, not hit leaked form buttons");
+		assert.ok(store.getByName("auditor"), "leaked Delete hit must not delete preset");
+
+		// 2. 80-col terminal: all 7 thinking levels including 'max' must render intact without clipping
+		modal.open();
+		modal.handleInput("\r");
+		const wide80 = renderAt(80, 24);
+		const thinkLine = wide80.raw.map(stripAnsi).find((l) => l.includes("Thinking")) ?? "";
+		assert.ok(
+			thinkLine.includes("off") && thinkLine.includes("xhigh") && thinkLine.includes("max"),
+			`7-level Thinking pills must not clip 'max' at 80 cols: ${thinkLine}`,
+		);
+
+		// 3. Edit form Delete requires inline confirmation (n cancels, y deletes)
+		// Move to actions -> Delete button (index 2)
+		for (let i = 0; i < 8; i++) modal.handleInput("\t");
+		modal.handleInput("l"); // Cancel
+		modal.handleInput("l"); // Delete
+		modal.handleInput("\r"); // Trigger inline confirm (must NOT delete yet!)
+		assert.ok(store.getByName("auditor"), "pressing Enter on Delete in Edit form must ask confirmation first");
+		const confirmFrame = renderAt(80, 24).plain;
+		assert.ok(confirmFrame.includes("Delete @auditor?") && confirmFrame.includes("Delete (y)"));
+
+		// Press 'n' -> cancels delete and stays in Edit form
+		modal.handleInput("n");
+		assert.ok(store.getByName("auditor"));
+		assert.equal(modal.getView(), "form");
+
+		// Trigger Delete again and press 'y' -> deletes preset
+		modal.handleInput("\r");
+		modal.handleInput("y");
+		assert.equal(store.getByName("auditor"), undefined, "confirming with y must delete preset");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
