@@ -17,6 +17,7 @@ import {
 	joinColumns,
 	padRight,
 	paint,
+	paintSelectedRow,
 	renderBoxPane,
 } from "./ansi.ts";
 import type { CheckpointStore } from "./checkpoints.ts";
@@ -121,6 +122,7 @@ import type {
 	OutputTab,
 	PaneId,
 	PresetModelOption,
+	PromptCacheSummary,
 	SkillConfigScope,
 	SkillSortMode,
 	ThreadFilter,
@@ -149,6 +151,9 @@ export interface WorkspaceCallbacks {
 	onRenameFork?(sessionPath: string, newName: string, isCurrent: boolean): void;
 	onRefreshForks?(): void;
 	getThreadTree?(): readonly ThreadNode[];
+	isThreadsDelegated?(): boolean;
+	onFocusSharedThreads?(opts?: { filter?: ThreadFilter }): void;
+	onThreadUiStateChange?(): void;
 	onActivateThread?(node: ThreadNode): void;
 	onResolveThread?(node: ThreadNode): void;
 	onUnresolveThread?(node: ThreadNode): void;
@@ -166,6 +171,7 @@ export interface WorkspaceCallbacks {
 		forkCheckpoints?: readonly Checkpoint[],
 	): ContextTreemapSnapshot;
 	onSubmenuClosed?(): void;
+	onPrefixMutated?(reason: string): void;
 	getBottomOverlayHeight?(): number;
 	getSessionMeta(): {
 		cwd?: string;
@@ -180,6 +186,7 @@ export interface WorkspaceCallbacks {
 		awaitingUserAnswer?: boolean;
 		askUserHeaders?: string[];
 		askUserCount?: number;
+		cacheSummary?: PromptCacheSummary;
 		git: GitSummary;
 	};
 }
@@ -205,6 +212,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private activeFocus: InputFocus = "checkpoints";
 	private lastWorkspacePane: PaneId = "checkpoints";
 	private zenMode: boolean;
+	private readonly subagentMode: boolean;
+	private readonly subagentLabel: string | undefined;
 	private ckptFilter: CheckpointFilter = "all";
 	private selectedCheckpointId: string | undefined;
 	private followLive = true;
@@ -254,6 +263,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private forkRenameTargetPath: string | undefined;
 	private forkRenameLabel: string | undefined;
 	private forkRenameIsCurrent = false;
+	private forkRenameIsThread = false;
 	private forkModalWorktree = false;
 	private forkNameInput = "";
 	private forkDirInput = "";
@@ -279,18 +289,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			transcriptCursor: number;
 			followLive: boolean;
 			selectedCheckpointId: string | undefined;
+			pendingJumpToCheckpointId: string | undefined;
+			ckptScroll: number;
 			forkCursor: number;
+			forkScroll: number;
 			threadCursor: number;
+			threadScroll: number;
 			selectedThreadPath: string | undefined;
 			extCursor: number;
 			extScroll: number;
 			extInspectorScroll: number;
 			mcpToolCursor: number;
 			contextSelectedIdx: number;
+			diffFileIdx: number;
+			diffListScroll: number;
 		}
 		| undefined;
 	private helpOpen = false;
 	private helpScroll = 0;
+	private lastHelpMaxScroll = 0;
 	private wasSubmenuOpen = false;
 	private dockedOverlayHeight = 0;
 	private activeSubmenuModal: ActiveSubmenuBounds | undefined;
@@ -342,6 +359,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		presets?: SubagentPresetStore;
 		callbacks: WorkspaceCallbacks;
 		zenMode?: boolean;
+		subagentMode?: boolean;
+		subagentLabel?: string;
 		extensionsCollapsed?: boolean;
 		extensionsTab?: ExtensionsTab;
 		selectedCheckpointId?: string;
@@ -388,7 +407,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			},
 			showToast: (msg) => this.showToast(msg),
 		});
-		this.zenMode = options.zenMode ?? false;
+		this.subagentMode = options.subagentMode ?? false;
+		this.subagentLabel = options.subagentLabel?.trim() || undefined;
+		this.zenMode = options.zenMode ?? this.subagentMode;
 		if (this.zenMode) {
 			this.activeFocus = "output";
 			this.lastWorkspacePane = "output";
@@ -569,6 +590,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return this.selectedCheckpointId;
 	}
 
+	getActiveFocus(): InputFocus {
+		return this.activeFocus;
+	}
+
 	getOutputTab(): OutputTab {
 		return this.outputTab;
 	}
@@ -680,7 +705,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return {
 			lastVisitedPath: cur?.sessionPath,
 			targetSessionPath: targetSessionPath ? normalizeThreadPath(targetSessionPath) : undefined,
-			activeFocus: this.activeFocus,
+			activeFocus: this.activeFocus === "session" ? "output" : this.activeFocus,
 			threadFilter: this.threadFilter,
 			collapsedPaths: Array.from(this.collapsedThreadPaths),
 			sidebarWidthRatio: this.sidebarWidthRatio,
@@ -690,8 +715,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		};
 	}
 
-	applyThreadUiSync(sync: ThreadUiSyncState, currentSessionPath?: string): boolean {
+	applyThreadUiSync(
+		sync: ThreadUiSyncState,
+		currentSessionPath?: string,
+		currentPaneId?: string,
+	): boolean {
 		const curNorm = normalizeThreadPath(currentSessionPath) || this.getCurrentThreadNode()?.sessionPath;
+		const curPane = currentPaneId?.trim();
 		if (sync.lastVisitedPath && sync.lastVisitedPath !== curNorm) {
 			this.lastVisitedThreadPath = sync.lastVisitedPath;
 		}
@@ -710,15 +740,33 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (typeof sync.threadsWidthRatio === "number" && Number.isFinite(sync.threadsWidthRatio)) {
 			this.threadsWidthRatio = Math.max(0.14, Math.min(0.38, sync.threadsWidthRatio));
 		}
-		const isTargetedHere =
-			Boolean(curNorm) &&
-			Boolean(sync.targetSessionPath) &&
-			sync.targetSessionPath === curNorm &&
-			Date.now() - sync.handedOffAt < 15_000;
+		const fresh = Date.now() - sync.handedOffAt < 15_000;
+		const matchesSession = Boolean(curNorm) && Boolean(sync.targetSessionPath) && sync.targetSessionPath === curNorm;
+		const matchesPane = Boolean(curPane) && Boolean(sync.targetPaneId) && sync.targetPaneId === curPane;
+		const isTargetedHere = fresh && (matchesSession || matchesPane);
 		if (isTargetedHere) {
-			if (sync.activeFocus && sync.activeFocus !== "prompt") {
-				this.activeFocus = sync.activeFocus;
-				this.lastWorkspacePane = sync.activeFocus;
+			let effectiveFocus = sync.activeFocus;
+			if (effectiveFocus === "session" && sync.sourceAction !== "focus-threads") {
+				const all = this.getAllThreads();
+				const curNode = all.find((n) => n.sessionPath === curNorm || n.isCurrent);
+				const senderNode = sync.lastVisitedPath
+					? all.find((n) => n.sessionPath === sync.lastVisitedPath)
+					: undefined;
+				const fromSiblingInSameTab =
+					Boolean(curNode?.tabId) &&
+					Boolean(senderNode?.tabId) &&
+					curNode!.tabId === senderNode!.tabId;
+				if (sync.sourceAction === "activate" || (sync.lastVisitedPath && !fromSiblingInSameTab)) {
+					effectiveFocus = "output";
+				}
+			}
+			if (effectiveFocus === "session" && this.zenMode) {
+				this.zenMode = false;
+			}
+			if (effectiveFocus && effectiveFocus !== "prompt") {
+				this.activeFocus = effectiveFocus;
+				this.lastWorkspacePane = effectiveFocus;
+				if (effectiveFocus !== "extensions") this.extInspectorFocused = false;
 			}
 			const visible = this.getVisibleThreads();
 			const selfIdx = visible.findIndex((n) => n.sessionPath === curNorm || n.isCurrent);
@@ -751,7 +799,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return this.presetsModal.isOpen();
 	}
 
-	openRenameForkModal(node: ForkTreeNode): void {
+	openRenameForkModal(node: ForkTreeNode, isThread = false): void {
 		if (node.isSynthetic || !node.path) {
 			this.showToast("Save at least one message before renaming");
 			return;
@@ -761,6 +809,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.forkRenameTargetPath = node.path;
 		this.forkRenameLabel = node.name;
 		this.forkRenameIsCurrent = node.isCurrent;
+		this.forkRenameIsThread = isThread;
 		this.forkNameInput = node.explicitName ?? "";
 		this.forkModalOpen = true;
 		this.quickJumpOpen = false;
@@ -811,12 +860,24 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		);
 	}
 
+	isSubagentMode(): boolean {
+		return this.subagentMode;
+	}
+
+	isThreadsDelegated(): boolean {
+		return Boolean(this.callbacks.isThreadsDelegated?.());
+	}
+
+	private isThreadsOwnedHere(): boolean {
+		return this.hasThreadTree() && !this.isThreadsDelegated();
+	}
+
 	isThreadsMinimized(): boolean {
-		return !this.zenMode && !this.layoutMeta.narrow && this.hasThreadTree() && !this.isThreadsFocused();
+		return !this.zenMode && !this.layoutMeta.narrow && this.isThreadsOwnedHere() && !this.isThreadsFocused();
 	}
 
 	isExtensionsEffectivelyCollapsed(): boolean {
-		return this.extensionsCollapsed || this.activeFocus !== "extensions";
+		return this.activeFocus !== "extensions";
 	}
 
 	isZenMode(): boolean {
@@ -846,6 +907,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	focusPane(pane: InputFocus): void {
+		if (pane === "session" && this.isThreadsDelegated()) {
+			this.callbacks.onFocusSharedThreads?.();
+			return;
+		}
 		if (this.zenMode && (pane === "session" || pane === "checkpoints" || pane === "extensions")) {
 			this.zenMode = false;
 			this.callbacks.onToggleZen();
@@ -988,11 +1053,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	private setThreadFilter(next: ThreadFilter): void {
+		const changed = this.threadFilter !== next;
 		this.threadFilter = next;
 		if (next !== "history") this.lastActiveThreadFilter = next;
 		this.threadCursor = 0;
 		this.selectedThreadPath = undefined;
 		this.threadScroll = 0;
+		if (changed) this.callbacks.onThreadUiStateChange?.();
 	}
 
 	private syncThreadCursor(visible: readonly ThreadNode[]): number {
@@ -1069,6 +1136,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.callbacks.onActivateThread(target);
 		} else if (target.sessionPath && !target.isSynthetic) {
 			this.callbacks.onSwitchFork?.(target.sessionPath);
+			this.focusPane("output");
 		}
 	}
 
@@ -1382,7 +1450,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const next: SkillConfigScope = this.getMcpScope() === "project" ? "global" : "project";
 		this.extensions.setMcpScope?.(next);
 		this.showToast(
-			`MCP scope → ${next === "project" ? "Project (.pi/mcp.json)" : "Global (~/.pi/agent/mcp.json)"}`,
+			`MCP scope ${getGlyphs().arrowRight} ${next === "project" ? "Project (.pi/mcp.json)" : "Global (~/.pi/agent/mcp.json)"}`,
 		);
 	}
 
@@ -1397,7 +1465,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const next: SkillConfigScope = this.getSkillScope() === "project" ? "global" : "project";
 		this.extensions.setSkillScope?.(next);
 		this.showToast(
-			`Skills scope → ${next === "project" ? "Project (.pi/supi)" : "Global (~/.pi/agent/supi)"}`,
+			`Skills scope ${getGlyphs().arrowRight} ${next === "project" ? "Project (.pi/supi)" : "Global (~/.pi/agent/supi)"}`,
 		);
 	}
 
@@ -1406,7 +1474,18 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.extensions.setSkillSort?.(next);
 		this.extCursor = 0;
 		this.extScroll = 0;
-		this.showToast(`Skills sort → ${next === "group" ? "By Group" : "Alphabetical (A-Z)"}`);
+		this.showToast(`Skills sort ${getGlyphs().arrowRight} ${next === "group" ? "By Group" : "Alphabetical (A-Z)"}`);
+	}
+
+	private notifyPrefixMutation(toastMessage: string, mutationReason: string): void {
+		this.contextSnapshotDirty = true;
+		this.callbacks.onPrefixMutated?.(mutationReason);
+		const cs = this.callbacks.getSessionMeta().cacheSummary ?? this.checkpoints.getCacheSummary();
+		const isWarm = Boolean(cs?.isWarm);
+		this.showToast(
+			isWarm ? `${toastMessage} · ! busts prompt cache` : toastMessage,
+			isWarm ? 3500 : 2200,
+		);
 	}
 
 	private toggleAllSkills(): void {
@@ -1419,8 +1498,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const nextEnabled = !anyActive;
 		this.extensions.setAllSkills(nextEnabled);
 		const scopeLabel = this.getSkillScope() === "project" ? "Project" : "Global";
-		this.showToast(
+		this.notifyPrefixMutation(
 			`${nextEnabled ? "Enabled" : "Disabled"} all ${counts.totalSkills} skills (${scopeLabel})`,
+			`${nextEnabled ? "enabled" : "disabled"} all skills`,
 		);
 		this.tui.requestRender();
 	}
@@ -1443,13 +1523,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const res = this.extensions.cycleSkill
 				? this.extensions.cycleSkill(target.id)
 				: this.extensions.toggleSkill(target.id);
-			this.showToast(res.message);
+			this.notifyPrefixMutation(res.message, `toggled skill ${target.name}`);
 		} else if (this.extensionsTab === "mcp") {
 			const res = this.extensions.toggleMcpServer?.(target.id);
-			if (res) this.showToast(res.message);
+			if (res) this.notifyPrefixMutation(res.message, `toggled MCP server ${target.name}`);
 		} else {
 			const res = this.extensions.togglePlugin(target.id);
-			this.showToast(res.message);
+			this.notifyPrefixMutation(res.message, `toggled plugin ${target.name}`);
 		}
 	}
 
@@ -1532,12 +1612,32 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return;
 			}
 			if (ch === "j" || matchesKey(data, "down")) {
-				this.helpScroll++;
+				this.helpScroll = Math.min(this.lastHelpMaxScroll, this.helpScroll + 1);
 				this.tui.requestRender();
 				return;
 			}
 			if (ch === "k" || matchesKey(data, "up")) {
 				this.helpScroll = Math.max(0, this.helpScroll - 1);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "J" || matchesKey(data, "pageDown") || matchesKey(data, "ctrl+d")) {
+				this.helpScroll = Math.min(this.lastHelpMaxScroll, this.helpScroll + 5);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "K" || matchesKey(data, "pageUp") || matchesKey(data, "ctrl+u")) {
+				this.helpScroll = Math.max(0, this.helpScroll - 5);
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "g") {
+				this.helpScroll = 0;
+				this.tui.requestRender();
+				return;
+			}
+			if (ch === "G") {
+				this.helpScroll = this.lastHelpMaxScroll;
 				this.tui.requestRender();
 				return;
 			}
@@ -1570,13 +1670,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		if (this.activeFocus === "prompt") {
-			if (matchesKey(data, "ctrl+b")) {
-				this.setExtensionsCollapsed(!this.extensionsCollapsed);
-				return;
-			}
 			const result = this.prompt.handleInput(data);
 			if (result.action === "blur") {
-				this.activeFocus = this.lastWorkspacePane;
+				this.activeFocus = this.zenMode ? "output" : this.lastWorkspacePane;
 			} else if (result.action === "submit") {
 				const targetThread = this.getFocusedPreviewThread();
 				if (targetThread && this.callbacks.onSubmitPromptToThread) {
@@ -1584,8 +1680,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					this.lastWorkspacePane = "session";
 					this.callbacks.onSubmitPromptToThread(targetThread, result.event);
 				} else {
-					this.activeFocus = "checkpoints";
-					this.lastWorkspacePane = "checkpoints";
+					const nextFocus: PaneId = this.zenMode ? "output" : "checkpoints";
+					this.activeFocus = nextFocus;
+					this.lastWorkspacePane = nextFocus;
 					this.followLive = true;
 					this.callbacks.onSubmitPrompt(result.event);
 				}
@@ -1702,10 +1799,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.callbacks.onDisableLazyPi?.();
 			return;
 		}
-		if (ch === "b" || matchesKey(data, "ctrl+b")) {
-			this.setExtensionsCollapsed(!this.extensionsCollapsed);
-			return;
-		}
 		if (ch === "R") {
 			void Promise.resolve(this.callbacks.onRefreshAll()).finally(() => {
 				this.showToast("Refreshed skills, plugins, git & checkpoints");
@@ -1799,7 +1892,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					const tool = srv?.tools[this.mcpToolCursor];
 					if (srv && tool) {
 						const res = this.extensions.toggleMcpTool?.(srv.name, tool.name);
-						if (res) this.showToast(res.message);
+						if (res) {
+							if ("ok" in res && !res.ok) this.showToast(res.message);
+							else this.notifyPrefixMutation(res.message, `toggled MCP tool ${srv.name}:${tool.name}`);
+						}
 					}
 				} else {
 					this.toggleExtensionAt(this.extCursor);
@@ -1848,14 +1944,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			transcriptCursor: this.transcriptCursor,
 			followLive: this.followLive,
 			selectedCheckpointId: this.selectedCheckpointId,
+			pendingJumpToCheckpointId: this.pendingJumpToCheckpointId,
+			ckptScroll: this.ckptScroll,
 			forkCursor: this.forkCursor,
+			forkScroll: this.forkScroll,
 			threadCursor: this.threadCursor,
+			threadScroll: this.threadScroll,
 			selectedThreadPath: this.selectedThreadPath,
 			extCursor: this.extCursor,
 			extScroll: this.extScroll,
 			extInspectorScroll: this.extInspectorScroll,
 			mcpToolCursor: this.mcpToolCursor,
 			contextSelectedIdx: this.contextSelectedIdx,
+			diffFileIdx: this.diffFileIdx,
+			diffListScroll: this.diffListScroll,
 		};
 	}
 
@@ -1864,14 +1966,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.transcriptCursor = snap.transcriptCursor;
 		this.followLive = snap.followLive;
 		this.selectedCheckpointId = snap.selectedCheckpointId;
+		this.pendingJumpToCheckpointId = snap.pendingJumpToCheckpointId;
+		this.ckptScroll = snap.ckptScroll;
 		this.forkCursor = snap.forkCursor;
+		this.forkScroll = snap.forkScroll;
 		this.threadCursor = snap.threadCursor;
+		this.threadScroll = snap.threadScroll;
 		this.selectedThreadPath = snap.selectedThreadPath;
 		this.extCursor = snap.extCursor;
 		this.extScroll = snap.extScroll;
 		this.extInspectorScroll = snap.extInspectorScroll;
 		this.mcpToolCursor = snap.mcpToolCursor;
 		this.contextSelectedIdx = snap.contextSelectedIdx;
+		this.diffFileIdx = snap.diffFileIdx;
+		this.diffListScroll = snap.diffListScroll;
 	}
 
 	private handleStyleBThreadChord(
@@ -1884,7 +1992,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const all = this.getAllThreads();
 		const current = this.getCurrentThreadNode();
 		if (key === "H") {
-			this.setThreadFilter(this.threadFilter === "history" ? this.lastActiveThreadFilter : "history");
+			const nextFilter = this.threadFilter === "history" ? this.lastActiveThreadFilter : "history";
+			if (this.isThreadsDelegated()) {
+				this.callbacks.onFocusSharedThreads?.({ filter: nextFilter });
+				return;
+			}
+			this.setThreadFilter(nextFilter);
 			this.focusPane("session");
 			this.tui.requestRender();
 			return;
@@ -1966,6 +2079,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				!this.collapsedThreadPaths.has(selected.sessionPath)
 			) {
 				this.collapsedThreadPaths.add(selected.sessionPath);
+				this.callbacks.onThreadUiStateChange?.();
 				this.tui.requestRender();
 				return;
 			}
@@ -1980,6 +2094,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.collapsedThreadPaths.has(selected.sessionPath)
 			) {
 				this.collapsedThreadPaths.delete(selected.sessionPath);
+				this.callbacks.onThreadUiStateChange?.();
 				this.tui.requestRender();
 				return;
 			}
@@ -1991,24 +2106,30 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 		const pageStep = Math.max(4, this.lastThreadsViewportHeight);
 		const halfPage = Math.max(2, Math.floor(this.lastThreadsViewportHeight / 2));
+		const { shiftJCount, shiftKCount, lowerJCount, lowerKCount } = getVerticalScrollCounts(
+			data,
+			ch,
+		);
 
-		if (ch === "j" || matchesKey(data, "down")) {
-			this.moveThreadCursorTo(visible, this.threadCursor + 1);
+		if (shiftJCount > 0 || matchesKey(data, "pageDown")) {
+			const pages = shiftJCount > 0 ? shiftJCount : 1;
+			this.moveThreadCursorTo(visible, this.threadCursor + pageStep * pages);
 			this.tui.requestRender();
 			return;
 		}
-		if (ch === "k" || matchesKey(data, "up")) {
-			this.moveThreadCursorTo(visible, this.threadCursor - 1);
+		if (shiftKCount > 0 || matchesKey(data, "pageUp")) {
+			const pages = shiftKCount > 0 ? shiftKCount : 1;
+			this.moveThreadCursorTo(visible, this.threadCursor - pageStep * pages);
 			this.tui.requestRender();
 			return;
 		}
-		if (ch === "J" || matchesKey(data, "pageDown")) {
-			this.moveThreadCursorTo(visible, this.threadCursor + pageStep);
+		if (lowerJCount > 0) {
+			this.moveThreadCursorTo(visible, this.threadCursor + lowerJCount);
 			this.tui.requestRender();
 			return;
 		}
-		if (ch === "K" || matchesKey(data, "pageUp")) {
-			this.moveThreadCursorTo(visible, this.threadCursor - pageStep);
+		if (lowerKCount > 0) {
+			this.moveThreadCursorTo(visible, this.threadCursor - lowerKCount);
 			this.tui.requestRender();
 			return;
 		}
@@ -2041,6 +2162,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				} else {
 					this.collapsedThreadPaths.add(selected.sessionPath);
 				}
+				this.callbacks.onThreadUiStateChange?.();
 				this.tui.requestRender();
 			}
 			return;
@@ -2052,6 +2174,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				} else {
 					this.collapsedThreadPaths.add(selected.sessionPath);
 				}
+				this.callbacks.onThreadUiStateChange?.();
 				this.tui.requestRender();
 				return;
 			}
@@ -2101,14 +2224,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				prefix: selected.prefix,
 				isCurrent: selected.isCurrent,
 				isSynthetic: selected.isSynthetic,
-			});
+			}, true);
 		}
 	}
 
 	private cycleFocusOrder(delta: -1 | 1): void {
-		const order: readonly InputFocus[] = this.extensionsCollapsed
-			? ["session", "checkpoints", "output", "prompt"]
-			: ["session", "checkpoints", "extensions", "output", "prompt"];
+		const delegated = this.isThreadsDelegated();
+		const order: readonly InputFocus[] = this.zenMode
+			? ["output", "prompt"]
+			: delegated
+				? ["checkpoints", "extensions", "output", "prompt"]
+				: ["session", "checkpoints", "extensions", "output", "prompt"];
 		const next = cycleItem(order, this.activeFocus, delta);
 		this.activeFocus = next;
 		if (next !== "extensions") this.extInspectorFocused = false;
@@ -2233,6 +2359,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 	}
 
+	private scrollExtensionInspector(deltaRows: number): void {
+		if (this.extensionsTab === "mcp") {
+			const srv = this.getSelectedMcpServer();
+			const toolCount = srv?.tools.length ?? 0;
+			if (toolCount > 0) {
+				this.mcpToolCursor = Math.max(0, Math.min(toolCount - 1, this.mcpToolCursor + deltaRows));
+			}
+			return;
+		}
+		this.extInspectorScroll = Math.max(
+			0,
+			Math.min(this.lastExtInspectorMaxScroll, this.extInspectorScroll + deltaRows),
+		);
+	}
+
 	private handleExtensionsKey(data: string, ch: string | undefined): void {
 		const { shiftJCount, shiftKCount, lowerJCount, lowerKCount } = getVerticalScrollCounts(
 			data,
@@ -2240,31 +2381,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		);
 		if (shiftJCount > 0) {
 			const page = Math.max(4, this.lastExtInspectorViewportHeight - 1);
-			this.extInspectorScroll = Math.min(
-				this.lastExtInspectorMaxScroll,
-				this.extInspectorScroll + page * shiftJCount,
-			);
+			this.scrollExtensionInspector(page * shiftJCount);
 			this.tui.requestRender();
 			return;
 		}
 		if (shiftKCount > 0) {
 			const page = Math.max(4, this.lastExtInspectorViewportHeight - 1);
-			this.extInspectorScroll = Math.max(0, this.extInspectorScroll - page * shiftKCount);
+			this.scrollExtensionInspector(-page * shiftKCount);
 			this.tui.requestRender();
 			return;
 		}
 		if (matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) {
 			const half = Math.max(4, Math.floor(this.lastExtInspectorViewportHeight / 2));
-			this.extInspectorScroll = Math.min(
-				this.lastExtInspectorMaxScroll,
-				this.extInspectorScroll + half,
-			);
+			this.scrollExtensionInspector(half);
 			this.tui.requestRender();
 			return;
 		}
 		if (matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) {
 			const half = Math.max(4, Math.floor(this.lastExtInspectorViewportHeight / 2));
-			this.extInspectorScroll = Math.max(0, this.extInspectorScroll - half);
+			this.scrollExtensionInspector(-half);
 			this.tui.requestRender();
 			return;
 		}
@@ -2317,12 +2452,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			if (ch === "a") {
 				this.extensions.setAllSkills(true);
-				this.showToast("Enabled all skills");
+				this.notifyPrefixMutation("Enabled all skills", "enabled all skills");
 				return;
 			}
 			if (ch === "n") {
 				this.extensions.setAllSkills(false);
-				this.showToast("Disabled all skills");
+				this.notifyPrefixMutation("Disabled all skills", "disabled all skills");
 				return;
 			}
 			if (ch === "u") {
@@ -2330,7 +2465,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const target = itemsNow[this.extCursor];
 				if (target && this.extensions.unsetSkillOverride) {
 					const res = this.extensions.unsetSkillOverride(target.id);
-					this.showToast(res.message);
+					if (res.ok) this.notifyPrefixMutation(res.message, `reset skill override ${target.id}`);
+					else this.showToast(res.message);
 				}
 				return;
 			}
@@ -2371,7 +2507,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const tool = tools[this.mcpToolCursor];
 				if (srv && tool) {
 					const res = this.extensions.toggleMcpTool?.(srv.name, tool.name);
-					if (res) this.showToast(res.message);
+					if (res) this.notifyPrefixMutation(res.message, `toggled MCP tool ${srv.name}/${tool.name}`);
 				}
 				this.tui.requestRender();
 				return;
@@ -2380,7 +2516,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const tool = tools[this.mcpToolCursor];
 				if (srv && tool) {
 					const res = this.extensions.cycleMcpToolExposure?.(srv.name, tool.name);
-					if (res) this.showToast(res.message);
+					if (res) this.notifyPrefixMutation(res.message, `changed MCP exposure ${srv.name}/${tool.name}`);
 				}
 				this.tui.requestRender();
 				return;
@@ -2391,12 +2527,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			if (ch === "a" && srv) {
 				this.extensions.setAllMcpTools?.(srv.name, true);
-				this.showToast(`Enabled all tools on ${srv.name}`);
+				this.notifyPrefixMutation(`Enabled all tools on ${srv.name}`, `enabled MCP tools on ${srv.name}`);
 				return;
 			}
 			if (ch === "n" && srv) {
 				this.extensions.setAllMcpTools?.(srv.name, false);
-				this.showToast(`Disabled all tools on ${srv.name}`);
+				this.notifyPrefixMutation(`Disabled all tools on ${srv.name}`, `disabled MCP tools on ${srv.name}`);
 				return;
 			}
 			return;
@@ -2464,7 +2600,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const target = items[this.extCursor];
 				if (target && this.extensions.unsetSkillOverride) {
 					const res = this.extensions.unsetSkillOverride(target.id);
-					this.showToast(res.message);
+					if (res.ok) this.notifyPrefixMutation(res.message, `reset skill override ${target.id}`);
+					else this.showToast(res.message);
 				}
 				return;
 			}
@@ -2478,7 +2615,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const target = items[this.extCursor];
 				if (target) {
 					const res = this.extensions.cycleMcpServerExposure?.(target.id);
-					if (res) this.showToast(res.message);
+					if (res) {
+						if ("ok" in res && !res.ok) this.showToast(res.message);
+						else this.notifyPrefixMutation(res.message, `changed MCP exposure for ${target.id}`);
+					}
 				}
 				return;
 			}
@@ -2487,14 +2627,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			if (this.extensionsTab === "skills") this.extensions.setAllSkills(true);
 			else if (this.extensionsTab === "mcp") this.extensions.setAllMcpServers?.(true);
 			else this.extensions.setAllPlugins(true);
-			this.showToast(`Enabled all ${this.extensionsTab}`);
+			this.notifyPrefixMutation(`Enabled all ${this.extensionsTab}`, `enabled all ${this.extensionsTab}`);
 			return;
 		}
 		if (ch === "n") {
 			if (this.extensionsTab === "skills") this.extensions.setAllSkills(false);
 			else if (this.extensionsTab === "mcp") this.extensions.setAllMcpServers?.(false);
 			else this.extensions.setAllPlugins(false);
-			this.showToast(`Disabled all ${this.extensionsTab}`);
+			this.notifyPrefixMutation(`Disabled all ${this.extensionsTab}`, `disabled all ${this.extensionsTab}`);
 		}
 	}
 
@@ -3179,6 +3319,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (event.type === "wheel") {
 			this.panelSelection = undefined;
 			const delta = (event.wheelDelta ?? 0) > 0 ? 1 : -1;
+			if (this.helpOpen) {
+				this.helpScroll = Math.max(0, Math.min(this.lastHelpMaxScroll, this.helpScroll + delta * 3));
+				return { handled: true, render: true };
+			}
+			if (this.threadPickerOpen) {
+				const matches = this.getThreadPickerMatches();
+				if (matches.length > 0) {
+					this.threadPickerIdx = Math.max(0, Math.min(matches.length - 1, this.threadPickerIdx + delta));
+				}
+				return { handled: true, render: true };
+			}
+			if (this.quickJumpOpen) {
+				const matches = this.getQuickJumpMatches();
+				if (matches.length > 0) {
+					this.quickJumpIdx = Math.max(0, Math.min(matches.length - 1, this.quickJumpIdx + delta));
+				}
+				return { handled: true, render: true };
+			}
+			if (this.forkModalOpen) {
+				return { handled: true, render: false };
+			}
 			const wheelOverOutput = () => {
 				if (this.outputTab === "context") {
 					const count = this.lastContextItems.length;
@@ -3219,6 +3380,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					return { handled: true, render: true };
 				}
 				if (pane === "extensions") {
+					if (this.extInspectorFocused) {
+						this.scrollExtensionInspector(this.extensionsTab === "mcp" ? delta : delta * 3);
+						return { handled: true, render: true };
+					}
 					const items = this.getFilteredExtensions();
 					if (items.length > 0) {
 						this.extCursor = Math.max(0, Math.min(items.length - 1, this.extCursor + delta));
@@ -3230,10 +3395,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 			if (event.x >= this.layoutMeta.rightStartX) {
 				if (this.activeFocus === "extensions" && !this.isExtensionsEffectivelyCollapsed()) {
-					this.extInspectorScroll = Math.max(
-						0,
-						Math.min(this.lastExtInspectorMaxScroll, this.extInspectorScroll + delta * 3),
-					);
+					this.scrollExtensionInspector(this.extensionsTab === "mcp" ? delta : delta * 3);
 					return { handled: true, render: true };
 				}
 				wheelOverOutput();
@@ -3355,13 +3517,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.callbacks.onDisableLazyPi?.();
 				return;
 			case "toggle_ext_collapse":
-				if (this.isExtensionsEffectivelyCollapsed()) {
-					if (this.extensionsCollapsed) this.setExtensionsCollapsed(false);
-					this.focusPane("extensions");
-				} else {
-					this.setExtensionsCollapsed(true);
-					if (this.activeFocus === "extensions") this.focusPane("checkpoints");
-				}
+				this.focusPane("extensions");
 				return;
 			case "select_ckpt_filter": {
 				this.focusPane("checkpoints");
@@ -3383,6 +3539,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				} else {
 					this.collapsedThreadPaths.add(action.sessionPath);
 				}
+				this.callbacks.onThreadUiStateChange?.();
 				return;
 			case "select_thread": {
 				this.focusPane("session");
@@ -3400,6 +3557,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						} else {
 							this.collapsedThreadPaths.add(target.sessionPath);
 						}
+						this.callbacks.onThreadUiStateChange?.();
 						return;
 					}
 					if (target.resolved) this.callbacks.onUnresolveThread?.(target);
@@ -3482,7 +3640,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const tool = srv?.tools[action.toolIndex];
 				if (srv && tool && action.toggle) {
 					const res = this.extensions.toggleMcpTool?.(srv.name, tool.name);
-					if (res) this.showToast(res.message);
+					if (res) {
+						if ("ok" in res && !res.ok) this.showToast(res.message);
+						else this.notifyPrefixMutation(res.message, `toggled MCP tool ${srv.name}:${tool.name}`);
+					}
 				}
 				return;
 			}
@@ -3596,10 +3757,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.quickJumpOpen = false;
 				this.threadPickerOpen = false;
 				this.helpOpen = false;
+				this.helpScroll = 0;
 				this.presetsModal.close();
 				return;
 			case "open_help":
 				this.helpOpen = true;
+				this.helpScroll = 0;
 				return;
 			case "open_quickjump":
 				this.quickJumpOpen = true;
@@ -3692,7 +3855,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				selectedCkpt,
 				counts,
 			);
-		} else if (this.hasThreadTree()) {
+		} else if (this.isThreadsOwnedHere()) {
 			// 3-column layout: [1] Threads (auto-minimizes to borderless left strip when unfocused) | [2] Checkpoints + [3] Skills | [4] Output
 			const threadsExpanded = this.isThreadsFocused();
 			const maxThreadsW = Math.max(18, Math.floor(safeWidth * 0.38));
@@ -3844,26 +4007,34 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const pendingTag = pendingExt > 0 ? ` (${pendingExt} pending)` : "";
 			const branchPart = meta.git.branch ? ` (${meta.git.branch})` : "";
 			const cwdShort = meta.cwdLabel.split("/").filter(Boolean).at(-1) ?? meta.cwdLabel;
-			const toast =
+			const toastText =
 				this.toastMessage && Date.now() < this.toastUntil
-					? ` · ${paint(this.toastMessage, PALETTE.accent, PALETTE.bold)}`
+					? paint(this.toastMessage, PALETTE.accent, PALETTE.bold)
 					: "";
+			const toast = toastText ? ` · ${toastText}` : "";
 			const askHeaders =
 				meta.askUserHeaders && meta.askUserHeaders.length > 0
 					? ` (${meta.askUserHeaders.join(" · ")})`
 					: "";
 			const threadAttn = this.hasThreadTree() ? countThreadAttention(this.getAllThreads()) : undefined;
+			const blockedTag =
+				threadAttn && threadAttn.blocked > 0
+					? paint(`!${threadAttn.blocked} blocked${threadAttn.firstBlockedName ? ` (${threadAttn.firstBlockedName})` : ""} · ga`, PALETTE.danger, PALETTE.bold)
+					: "";
 			const attnTag = threadAttn
-				? threadAttn.blocked > 0
-					? ` ${paint(`!${threadAttn.blocked} blocked${threadAttn.firstBlockedName ? ` (${threadAttn.firstBlockedName})` : ""} · ga`, PALETTE.danger, PALETTE.bold)}`
+				? blockedTag
+					? ` ${blockedTag}`
 					: threadAttn.working > 1 || (threadAttn.working > 0 && !meta.streaming)
-						? ` ${paint(`● ${threadAttn.working} working · ^T`, PALETTE.info)}`
+						? ` ${paint(`● ${threadAttn.working} working · ^T`, PALETTE.accent)}`
 						: threadAttn.done > 0
 							? ` ${paint(`${threadAttn.done} done · ga`, PALETTE.success)}`
 							: ""
 				: "";
+			const urgentAlert = meta.awaitingUserAnswer
+				? paint(`● Awaiting answer${askHeaders}`, PALETTE.danger, PALETTE.bold)
+				: blockedTag;
 			const liveDot = meta.awaitingUserAnswer
-				? ` ${paint(`● Awaiting answer${askHeaders}`, PALETTE.accent, PALETTE.bold)}`
+				? ` ${paint(`● Awaiting answer${askHeaders}`, PALETTE.danger, PALETTE.bold)}`
 				: attnTag;
 			const mcpTotal = counts.totalMcpServers ?? 0;
 			const mcpEnabled = counts.enabledMcpServers ?? 0;
@@ -3873,33 +4044,85 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				meta.askUserHeaders && meta.askUserHeaders.length > 0
 					? ` · ${meta.askUserHeaders.join(" · ")}`
 					: "";
+			const subagentCompact = this.subagentMode && this.zenMode && !dockedAboveOverlay;
+			const subStatusDot = meta.awaitingUserAnswer
+				? paint(`● Awaiting answer${askHeaders}`, PALETTE.danger, PALETTE.bold)
+				: meta.streaming
+					? paint("● Working", PALETTE.accent, PALETTE.bold)
+					: paint(`${getGlyphs().check} Idle`, PALETTE.success);
 			const leftMeta =
 				dockedAboveOverlay && meta.awaitingUserAnswer
-					? `${paint("● Awaiting answer", PALETTE.accent, PALETTE.bold)}${dockedHeaders ? paint(dockedHeaders, PALETTE.ink) : ""}${toast}`
-					: toast
-						? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)}${toast}`
-						: safeWidth < 96
-							? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${mcpCompact}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
-							: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${mcpWide}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
-			const zenBtn = paint(this.zenMode ? "z Sidebar" : "z Zen", PALETTE.accent, PALETTE.bold);
+					? `${paint("● Awaiting answer", PALETTE.danger, PALETTE.bold)}${dockedHeaders ? paint(dockedHeaders, PALETTE.ink) : ""}${toast}`
+					: subagentCompact
+						? toastText
+							? `${toastText} · ${subStatusDot}`
+							: `${subStatusDot} ${paint(`· ${cwdShort}${branchPart}`, PALETTE.inkMuted)}`
+						: toastText
+							? toastText
+							: urgentAlert
+								? `${urgentAlert} ${paint(`· ${cwdShort}${branchPart}`, PALETTE.inkMuted)}`
+								: safeWidth < 96
+									? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${mcpCompact}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
+									: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${mcpWide}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
+			const zenBtn = paint(
+				this.zenMode ? (this.subagentMode ? "z Full" : "z Sidebar") : "z Zen",
+				PALETTE.accent,
+				PALETTE.bold,
+			);
 			const dockedRight =
 				`${paint("scroll above", PALETTE.inkMuted)}${paint(" · ", PALETTE.border)}` +
 				`${paint("Ctrl+]", PALETTE.ink, PALETTE.bold)} ${paint("collapse", PALETTE.inkMuted)}${paint(" · ", PALETTE.border)}` +
 				`${paint("Esc", PALETTE.ink, PALETTE.bold)} ${paint("cancel", PALETTE.inkMuted)}`;
+			const cacheSummary = meta.cacheSummary ?? this.checkpoints.getCacheSummary();
+			let cacheBadge = "";
+			if (!dockedAboveOverlay && cacheSummary) {
+				if (cacheSummary.lastTurnMissed) {
+					const pct = Math.round(cacheSummary.lastHitRate * 100);
+					cacheBadge = paint(`!cache miss ${pct}%`, PALETTE.danger, PALETTE.bold);
+				} else if (cacheSummary.pendingPrefixBustReason && cacheSummary.isWarm) {
+					cacheBadge = paint("~cache bust", PALETTE.accent, PALETTE.bold);
+				} else if (
+					cacheSummary.turnCount > 0 &&
+					(cacheSummary.totalCacheRead > 0 || cacheSummary.totalCacheWrite > 0)
+				) {
+					const pct = Math.round(cacheSummary.hitRate * 100);
+					const col = pct >= 75 ? PALETTE.success : pct >= 40 ? PALETTE.accent : PALETTE.danger;
+					cacheBadge = paint(`${pct}% cache`, col);
+				}
+			}
+			const cacheSep = cacheBadge ? ` ${paint("·", PALETTE.border)} ${cacheBadge}` : "";
 			const rightMeta = dockedAboveOverlay
 				? dockedRight
-				: safeWidth < 88
-					? `${paint(`${meta.modelLabel} · ${meta.contextLabel}`, PALETTE.ink)}  ${zenBtn}`
-					: `${paint(`${meta.modelLabel} (${meta.thinkingLevel}) · ${meta.contextLabel} · ${meta.costLabel}`, PALETTE.ink)}  ${zenBtn}`;
-			if (!dockedAboveOverlay) {
+				: safeWidth < 56
+					? `${cacheBadge ? `${cacheBadge}  ` : ""}${zenBtn}`
+					: safeWidth < 76
+						? `${paint(meta.contextLabel, PALETTE.ink)}${cacheSep}  ${zenBtn}`
+						: safeWidth < 96
+							? `${paint(`${meta.modelLabel} · ${meta.contextLabel}`, PALETTE.ink)}${cacheSep}  ${zenBtn}`
+							: `${paint(`${meta.modelLabel} (${meta.thinkingLevel}) · ${meta.contextLabel} · ${meta.costLabel}`, PALETTE.ink)}${cacheSep}  ${zenBtn}`;
+			if (!dockedAboveOverlay && visibleWidth(rightMeta) + 1 <= safeWidth) {
 				const zenW = visibleWidth(zenBtn);
+				const zenX = Math.max(0, safeWidth - zenW - 1);
 				this.hitRegions.push({
-					x: Math.max(0, safeWidth - zenW - 1),
+					x: zenX,
 					y: statusY,
 					width: zenW,
 					height: 1,
 					action: { type: "toggle_zen" },
 				});
+				if (cacheBadge) {
+					const badgeW = visibleWidth(cacheBadge);
+					const badgeX = zenX - 2 - badgeW;
+					if (badgeX >= 0) {
+						this.hitRegions.push({
+							x: badgeX,
+							y: statusY,
+							width: badgeW,
+							height: 1,
+							action: { type: "select_output_tab", tab: "context" },
+						});
+					}
+				}
 			}
 			bottomMetaLines.push(fillRow(` ${leftMeta}`, `${rightMeta} `, safeWidth));
 		}
@@ -3956,7 +4179,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					this.presetsModal.isOpen() ||
 					this.threadPickerOpen ||
 					this.forkModalOpen ||
-					this.quickJumpOpen;
+					this.quickJumpOpen ||
+					(this.activeFocus === "extensions" && this.extFilterMode);
 				this.syncCursorBlink(hasBlinkingModalInput);
 				if (this.presetsModal.isOpen()) {
 					this.presetsModal.composite(screen, safeWidth, termHeight, this.cursorBlinkVisible);
@@ -3977,6 +4201,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						totalWidth: safeWidth,
 						termHeight,
 						mode: this.forkModalMode,
+						isThread: this.forkRenameIsThread,
 						worktree: this.forkModalWorktree,
 						checkpoint: this.checkpoints.getById(this.forkModalCheckpointId),
 						targetLabel: this.forkRenameLabel,
@@ -4000,7 +4225,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.helpOpen) {
-					compositeHelpModal(
+					const helpRes = compositeHelpModal(
 						screen,
 						safeWidth,
 						termHeight,
@@ -4015,6 +4240,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							hasThreadTree: this.hasThreadTree(),
 						},
 					);
+					this.lastHelpMaxScroll = helpRes.maxScroll;
+					this.helpScroll = Math.min(this.helpScroll, helpRes.maxScroll);
 				}
 			}
 		}
@@ -4049,35 +4276,125 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			? (this.diffScope === "checkpoint" && selectedCkpt ? ckptDiffFiles!.length : allDiffFiles!.length)
 			: getActiveDiffCount(this.diffScope, this.checkpoints, selectedCkpt, meta.git, meta.cwd);
 
-		const compactTabs = width < 68;
-		const tabLabels: Array<[string, OutputTab]> = [
-			[compactTabs ? "Chat" : "Transcript", "transcript"],
-			[diffCount > 0 ? `Diff(${diffCount})` : "Diff", "diff"],
-			["Tools", "tools"],
-			[compactTabs ? "Think" : "Thinking", "thinking"],
-			[compactTabs ? "Ctx" : "Context", "context"],
-			["Raw", "raw"],
+		const g = getGlyphs();
+		let headerPrefix: string;
+		if (this.subagentMode) {
+			const curThread = this.getCurrentThreadNode();
+			const rawName = this.subagentLabel || curThread?.name || "subagent";
+			const maxBadgeW = Math.max(8, Math.min(22, Math.floor(width * 0.26)));
+			const shortName = truncateToWidth(rawName, maxBadgeW, "…");
+			const glyphColor = meta.awaitingUserAnswer
+				? PALETTE.danger
+				: meta.streaming
+					? PALETTE.accent
+					: PALETTE.info;
+			headerPrefix = ` ${paint(g.diamond, glyphColor, PALETTE.bold)} ${paint(shortName, PALETTE.info, PALETTE.bold)}  `;
+		} else {
+			headerPrefix = ` ${paint("π", PALETTE.accent, PALETTE.bold)}  `;
+		}
+		const headerRight = `${ckptTag} `;
+		const prefixW = visibleWidth(headerPrefix);
+		const maxLeftW = Math.max(0, width - visibleWidth(headerRight) - 1);
+		const availTabsW = Math.max(0, maxLeftW - prefixW);
+		const diffWithCount = diffCount > 0 ? `Diff(${diffCount})` : "Diff";
+		const zenTabCandidates: Array<{ sep: string; items: Array<[string, OutputTab]> }> = [
+			{
+				sep: " · ",
+				items: [
+					["Transcript", "transcript"],
+					[diffWithCount, "diff"],
+					["Tools", "tools"],
+					["Thinking", "thinking"],
+					["Context", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: " · ",
+				items: [
+					["Chat", "transcript"],
+					[diffWithCount, "diff"],
+					["Tools", "tools"],
+					["Think", "thinking"],
+					["Ctx", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Chat", "transcript"],
+					[diffWithCount, "diff"],
+					["Tools", "tools"],
+					["Think", "thinking"],
+					["Ctx", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Chat", "transcript"],
+					["Diff", "diff"],
+					["Tools", "tools"],
+					["Think", "thinking"],
+					["Ctx", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Chat", "transcript"],
+					["Diff", "diff"],
+					["Tool", "tools"],
+					["Thk", "thinking"],
+					["Ctx", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Ch", "transcript"],
+					["Df", "diff"],
+					["Tl", "tools"],
+					["Th", "thinking"],
+					["Cx", "context"],
+					["Rw", "raw"],
+				],
+			},
 		];
+		const chosenZen =
+			zenTabCandidates.find((c) => {
+				const w = c.items.reduce((s, [lbl]) => s + lbl.length, 0) + c.sep.length * (c.items.length - 1);
+				return w <= availTabsW;
+			}) ?? zenTabCandidates[zenTabCandidates.length - 1]!;
+		const tabSepRaw = chosenZen.sep;
+		const tabLabels = chosenZen.items;
 		const tabStr = tabLabels
 			.map(([lbl, tab]) =>
 				this.outputTab === tab
 					? paint(lbl, PALETTE.accent, PALETTE.bold, PALETTE.underline)
 					: paint(lbl, PALETTE.inkMuted),
 			)
-			.join(paint(" · ", PALETTE.border));
-		const headerLeft = ` ${paint("π", PALETTE.accent, PALETTE.bold)}  ${tabStr}`;
-		const headerRight = `${ckptTag} `;
+			.join(paint(tabSepRaw, PALETTE.border));
+		const headerLeft = `${headerPrefix}${tabStr}`;
 
-		let tx = 4; // " π  "
+		let tx = prefixW;
 		for (const [lbl, tab] of tabLabels) {
-			this.hitRegions.push({
-				x: tx,
-				y: 0,
-				width: lbl.length,
-				height: 1,
-				action: { type: "select_output_tab", tab },
-			});
-			tx += lbl.length + 3;
+			if (tx >= maxLeftW) break;
+			const hitW = Math.min(lbl.length, maxLeftW - tx);
+			if (hitW > 0) {
+				this.hitRegions.push({
+					x: tx,
+					y: 0,
+					width: hitW,
+					height: 1,
+					action: { type: "select_output_tab", tab },
+				});
+			}
+			tx += lbl.length + tabSepRaw.length;
 		}
 
 		const headerLine = fillRow(headerLeft, headerRight, width);
@@ -4119,18 +4436,61 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		selectedCkpt: Checkpoint | undefined,
 		counts: ReturnType<ExtensionsManager["getCounts"]>,
 	): string[] {
-		const activePane: PaneId =
+		const delegated = this.isThreadsDelegated();
+		const rawPane: PaneId =
 			this.activeFocus === "prompt" ? this.lastWorkspacePane : this.activeFocus;
+		const activePane: PaneId = delegated && rawPane === "session" ? "output" : rawPane;
 		const allCkpts = this.checkpoints.getAll();
 
-		const tabs: Array<{ pane: PaneId; label: string }> = [
-			{ pane: "session", label: "[1]Ses" },
-			{ pane: "checkpoints", label: `[2]Ckpt(${allCkpts.length})` },
-			{ pane: "extensions", label: `[3]Ext(${counts.enabledSkills})` },
-			{ pane: "output", label: selectedCkpt ? `[4]${selectedCkpt.id}` : "[4]Out" },
+		const sesFull = this.hasThreadTree() ? "[1]Thr" : "[1]Ses";
+		const outFull = selectedCkpt ? `[4]${selectedCkpt.id}` : "[4]Out";
+		const narrowCandidates: Array<{ sep: string; tabs: Array<{ pane: PaneId; label: string }> }> = [
+			{
+				sep: " · ",
+				tabs: [
+					...(delegated ? [] : [{ pane: "session" as const, label: sesFull }]),
+					{ pane: "checkpoints", label: `[2]Ckpt(${allCkpts.length})` },
+					{ pane: "extensions", label: `[3]Ext(${counts.enabledSkills})` },
+					{ pane: "output", label: outFull },
+				],
+			},
+			{
+				sep: "·",
+				tabs: [
+					...(delegated ? [] : [{ pane: "session" as const, label: sesFull }]),
+					{ pane: "checkpoints", label: `[2]Ckpt(${allCkpts.length})` },
+					{ pane: "extensions", label: `[3]Ext(${counts.enabledSkills})` },
+					{ pane: "output", label: outFull },
+				],
+			},
+			{
+				sep: "·",
+				tabs: [
+					...(delegated ? [] : [{ pane: "session" as const, label: sesFull }]),
+					{ pane: "checkpoints", label: "[2]Ckpt" },
+					{ pane: "extensions", label: "[3]Ext" },
+					{ pane: "output", label: outFull },
+				],
+			},
+			{
+				sep: "·",
+				tabs: [
+					...(delegated ? [] : [{ pane: "session" as const, label: this.hasThreadTree() ? "[1]T" : "[1]S" }]),
+					{ pane: "checkpoints", label: "[2]C" },
+					{ pane: "extensions", label: "[3]E" },
+					{ pane: "output", label: "[4]O" },
+				],
+			},
 		];
+		const availNarrowW = Math.max(0, width - 2);
+		const chosenNarrow =
+			narrowCandidates.find((c) => {
+				const w = c.tabs.reduce((s, t) => s + t.label.length, 0) + c.sep.length * Math.max(0, c.tabs.length - 1);
+				return w <= availNarrowW;
+			}) ?? narrowCandidates[narrowCandidates.length - 1]!;
+		const tabs = chosenNarrow.tabs;
+		const sepRaw = chosenNarrow.sep;
 		const tabParts: string[] = [];
-		const sepRaw = " · ";
 		let tx = 1;
 		for (const t of tabs) {
 			const isActive = activePane === t.pane;
@@ -4139,13 +4499,18 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					? paint(t.label, PALETTE.accent, PALETTE.bold, PALETTE.underline)
 					: paint(t.label, PALETTE.inkMuted),
 			);
-			this.hitRegions.push({
-				x: tx,
-				y: 0,
-				width: t.label.length,
-				height: 1,
-				action: { type: "focus_pane", pane: t.pane },
-			});
+			if (tx < width) {
+				const hitW = Math.min(t.label.length, width - tx);
+				if (hitW > 0) {
+					this.hitRegions.push({
+						x: tx,
+						y: 0,
+						width: hitW,
+						height: 1,
+						action: { type: "focus_pane", pane: t.pane },
+					});
+				}
+			}
 			tx += t.label.length + sepRaw.length;
 		}
 		const tabBar = fillRow(` ${tabParts.join(paint(sepRaw, PALETTE.border))}`, "", width);
@@ -4157,14 +4522,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		} else if (activePane === "checkpoints") {
 			paneLines = this.renderCheckpointsPane(width, paneHeight, 1, selectedCkpt);
 		} else if (activePane === "extensions") {
-			paneLines = this.renderExtensionsPaneBox(
-				width,
-				paneHeight,
-				1,
-				counts,
-				false,
-				this.getFilteredExtensions(),
-			);
+			const extItems = this.getFilteredExtensions();
+			paneLines = this.extInspectorFocused
+				? this.renderRightRail(0, 1, width, paneHeight, meta, selectedCkpt, false, extItems)
+				: this.renderExtensionsPaneBox(width, paneHeight, 1, counts, false, extItems);
 		} else {
 			paneLines = this.renderRightRail(0, 1, width, paneHeight, meta, selectedCkpt, true);
 		}
@@ -4200,7 +4561,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return this.renderThreadsPane(width, height, startY);
 		}
 		const repoShort = meta.cwdLabel.split("/").filter(Boolean).at(-1) ?? meta.cwdLabel;
-		const branch = meta.git.branch ? `${paint(meta.git.branch, PALETTE.info, PALETTE.bold)} → ` : "";
+		const branch = meta.git.branch ? `${paint(meta.git.branch, PALETTE.info, PALETTE.bold)} ${getGlyphs().arrowRight} ` : "";
 		const dirtyMark = meta.git.dirty ? paint(" *", PALETTE.accent) : "";
 		const liveTag = meta.streaming ? paint(" ●", PALETTE.success) : "";
 
@@ -4296,8 +4657,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const fullGlobal = `Global(${attn.active})`;
 		const fullProject = `Project(${attn.projectActive})`;
 		const fullHist = attn.resolved > 0 ? `Hist(${attn.resolved})` : "Hist";
-		const rightBudget = rightRich ? visibleWidth(rightRich) + 5 : 3;
-		const availTitleW = Math.max(9, innerW - rightBudget - 4);
+		const rightW = rightRich ? visibleWidth(rightRich) + 2 : 0;
+		const availTitleW = Math.max(0, innerW - rightW - 7);
 		const candidates: Array<{ sep: string; items: Array<[string, ThreadFilter]> }> = [
 			{
 				sep: " · ",
@@ -4347,6 +4708,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					["H", "history"],
 				],
 			},
+			{
+				sep: "·",
+				items: [
+					["G", "global"],
+					["P", "project"],
+					["H", "history"],
+				],
+			},
 		];
 		const chosen =
 			candidates.find((c) => {
@@ -4365,16 +4734,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				)
 				.join(paint(sepRaw, PALETTE.border));
 
-		// Clickable Global / Project / Hist sub-tabs in top border
+		// Clickable Global / Project / Hist sub-tabs in top border (clamped to rendered title span)
+		const maxTabEndX = Math.max(7, 7 + availTitleW);
 		let tx = 7;
 		for (const [lbl, f] of tabItems) {
-			this.hitRegions.push({
-				x: tx,
-				y: startY,
-				width: lbl.length,
-				height: 1,
-				action: { type: "select_thread_filter", filter: f },
-			});
+			if (tx >= maxTabEndX) break;
+			const hitW = Math.min(lbl.length, maxTabEndX - tx);
+			if (hitW > 0) {
+				this.hitRegions.push({
+					x: tx,
+					y: startY,
+					width: hitW,
+					height: 1,
+					action: { type: "select_thread_filter", filter: f },
+				});
+			}
 			tx += lbl.length + sepRaw.length;
 		}
 
@@ -4433,7 +4807,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				if (isSel && isFocused) {
 					const left = ` ${caret} ${t.name}`;
 					const right = `${rightTag} `;
-					rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
+					rows.push(paintSelectedRow(fillRow(left, right, innerW)));
 				} else {
 					const lead = isCurrentProj ? paint("▌", PALETTE.info) : " ";
 					const caretPainted = paint(caret, isCurrentProj ? PALETTE.accent : PALETTE.inkMuted);
@@ -4481,8 +4855,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								: t.status === "cancelled"
 									? "stop"
 									: t.status;
-			const statusColor =
-				t.status === "blocked" || t.status === "error"
+			const statusColor = t.resolved
+				? PALETTE.inkMuted
+				: t.status === "blocked" || t.status === "error"
 					? PALETTE.danger
 					: t.status === "working"
 						? PALETTE.accent
@@ -4494,12 +4869,18 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			if (isSel && isFocused) {
 				const left = ` ${treePre}${kindGlyph} ${collapseTag}${t.name}${wtTag}`;
 				const right = `${t.isCurrent ? "● " : ""}${statusRaw} `;
-				rows.push(`${PALETTE.inverse}${PALETTE.bold}${fillRow(left, right, innerW)}${PALETTE.reset}`);
+				rows.push(paintSelectedRow(fillRow(left, right, innerW)));
 			} else {
 				const lead = t.isCurrent ? paint("▌", PALETTE.accent) : " ";
 				const kindPainted = paint(
 					kindGlyph,
-					t.isCurrent ? PALETTE.accent : t.kind === "fork" ? PALETTE.info : PALETTE.success,
+					t.isCurrent
+						? PALETTE.accent
+						: t.resolved
+							? PALETTE.inkMuted
+							: t.kind === "fork"
+								? PALETTE.info
+								: PALETTE.success,
 					t.isCurrent ? PALETTE.bold : "",
 				);
 				const namePainted = paint(
@@ -4508,7 +4889,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					t.isCurrent ? PALETTE.bold : "",
 				);
 				const left = `${lead}${paint(treePre, PALETTE.border)}${kindPainted} ${collapseTag ? paint(collapseTag, PALETTE.accent) : ""}${namePainted}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
-				const right = `${paint(statusRaw, statusColor, t.status === "blocked" ? PALETTE.bold : "")} `;
+				const right = `${paint(statusRaw, statusColor, !t.resolved && t.status === "blocked" ? PALETTE.bold : "")} `;
 				rows.push(fillRow(left, right, innerW));
 			}
 
@@ -4519,6 +4900,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				height: 1,
 				action: { type: "select_thread", sessionPath: t.sessionPath, activate: false },
 			});
+			if (t.hasChildren) {
+				const foldW = Math.max(3, Math.min(innerW, 1 + visibleWidth(treePre) + 2 + collapseTag.length));
+				this.hitRegions.push({
+					x: 1,
+					y: rowY,
+					width: foldW,
+					height: 1,
+					action: { type: "toggle_thread_collapse", sessionPath: t.sessionPath },
+				});
+			}
 		}
 
 		const hasAbove = this.threadScroll > 0;
@@ -4586,34 +4977,91 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
 				: paint(label, PALETTE.inkMuted);
 		const prefix = "[2]";
-		const tAll = width >= 34 ? "Checkpoints" : "All";
-		const tCode = "Code";
-		const tPin = "Pin";
-		const tForks = "Forks";
-		const sepRaw = width >= 44 ? " · " : "·";
+		const previewTag = threadPreview ? paint("preview", PALETTE.accent) : undefined;
+		const rightW = previewTag ? visibleWidth(previewTag) + 2 : 0;
+		const availCkptTabsW = Math.max(0, width - 2 - rightW - 7);
+		const ckptTabCandidates: Array<{ sep: string; items: Array<[string, CheckpointFilter]> }> = [
+			{
+				sep: " · ",
+				items: [
+					["Checkpoints", "all"],
+					["Code", "code"],
+					["Pin", "pinned"],
+					["Forks", "forks"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Checkpoints", "all"],
+					["Code", "code"],
+					["Pin", "pinned"],
+					["Forks", "forks"],
+				],
+			},
+			{
+				sep: " · ",
+				items: [
+					["All", "all"],
+					["Code", "code"],
+					["Pin", "pinned"],
+					["Forks", "forks"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["All", "all"],
+					["Code", "code"],
+					["Pin", "pinned"],
+					["Forks", "forks"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["All", "all"],
+					["Cd", "code"],
+					["Pn", "pinned"],
+					["Fk", "forks"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["A", "all"],
+					["C", "code"],
+					["P", "pinned"],
+					["F", "forks"],
+				],
+			},
+		];
+		const chosenCkpt =
+			ckptTabCandidates.find((c) => {
+				const w = c.items.reduce((s, [lbl]) => s + lbl.length, 0) + c.sep.length * (c.items.length - 1);
+				return w <= availCkptTabsW;
+			}) ?? ckptTabCandidates[ckptTabCandidates.length - 1]!;
+		const sepRaw = chosenCkpt.sep;
+		const filterPairs = chosenCkpt.items;
 		const sep = paint(sepRaw, PALETTE.border);
 		const titleRich =
 			`${paint(prefix, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ` +
-			`${mkTab(tAll, this.ckptFilter === "all")}${sep}` +
-			`${mkTab(tCode, this.ckptFilter === "code")}${sep}` +
-			`${mkTab(tPin, this.ckptFilter === "pinned")}${sep}` +
-			`${mkTab(tForks, this.ckptFilter === "forks")}`;
+			filterPairs.map(([lbl, flt]) => mkTab(lbl, this.ckptFilter === flt)).join(sep);
 
 		let tx = startX + 3 + prefix.length + 1;
-		const filterPairs: Array<[string, CheckpointFilter]> = [
-			[tAll, "all"],
-			[tCode, "code"],
-			[tPin, "pinned"],
-			[tForks, "forks"],
-		];
+		const maxCkptTabEndX = Math.max(tx, tx + availCkptTabsW);
 		for (const [lbl, flt] of filterPairs) {
-			this.hitRegions.push({
-				x: tx,
-				y: startY,
-				width: lbl.length,
-				height: 1,
-				action: { type: "select_ckpt_filter", filter: flt },
-			});
+			if (tx >= maxCkptTabEndX) break;
+			const hitW = Math.min(lbl.length, maxCkptTabEndX - tx);
+			if (hitW > 0) {
+				this.hitRegions.push({
+					x: tx,
+					y: startY,
+					width: hitW,
+					height: 1,
+					action: { type: "select_ckpt_filter", filter: flt },
+				});
+			}
 			tx += lbl.length + sepRaw.length;
 		}
 
@@ -4651,7 +5099,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					if (isSel && isFocused) {
 						const left = ` ${activeDot} ${forkPrefix}${node.name}`;
 						const row = metaRight ? fillRow(left, `${metaRight} `, ckptInnerW) : padRight(truncateToWidth(left, ckptInnerW, "…"), ckptInnerW);
-						ckptBody.push(`${PALETTE.inverse}${PALETTE.bold}${row}${PALETTE.reset}`);
+						ckptBody.push(paintSelectedRow(row));
 					} else if (isSel) {
 						const dotColored = node.isCurrent ? paint("●", PALETTE.success, PALETTE.bold) : " ";
 						const left = `${paint("▌", PALETTE.accent)}${dotColored} ${paint(forkPrefix, PALETTE.border)}${paint(node.name, PALETTE.accent, PALETTE.bold)}`;
@@ -4706,7 +5154,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				if (isSel && isFocused) {
 					const rawLine = ` ${mark}${ckpt.id}  ${ckpt.title}`;
 					const fitted = padRight(truncateToWidth(rawLine, ckptInnerW, "…"), ckptInnerW);
-					ckptBody.push(`${PALETTE.inverse}${PALETTE.bold}${fitted}${PALETTE.reset}`);
+					ckptBody.push(paintSelectedRow(fitted));
 				} else if (isSel) {
 					const markColored = colorMark();
 					const row = `${paint("▌", PALETTE.accent)}${markColored}${paint(ckpt.id, PALETTE.accent, PALETTE.bold)}  ${paint(ckpt.title, PALETTE.ink, PALETTE.bold)}`;
@@ -4729,7 +5177,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		const counter = listLen > 0 ? `${activeIdx + 1}/${listLen}` : undefined;
-		const previewTag = threadPreview ? paint("preview", PALETTE.accent) : undefined;
 		return renderBoxPane({
 			title: "[2] Checkpoints",
 			titleRich,
@@ -4779,6 +5226,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			extScroll: this.extScroll,
 			extFilterMode: this.extFilterMode,
 			extFilterQuery: this.extFilterQuery,
+			cursorVisible: this.cursorBlinkVisible,
 			scopeMode: this.getSkillScope(),
 			sortMode: this.getSkillSort(),
 			mcpScopeMode: this.getMcpScope(),
@@ -4832,9 +5280,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		counts: ReturnType<ExtensionsManager["getCounts"]>,
 		filteredExt?: readonly FilteredExtensionItem[],
 	): string[] {
+		const delegated = this.isThreadsDelegated();
 		const hasThreads = this.hasThreadTree();
-		const statusHeight =
-			height < 12
+		const statusHeight = delegated
+			? 0
+			: height < 12
 				? 1
 				: !hasThreads
 					? this.activeFocus === "session"
@@ -4856,14 +5306,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.layoutMeta.extStartY = yExt;
 		this.layoutMeta.extEndY = yExt + extHeight;
 
-		const statusLines = this.renderStatusPane(
-			width,
-			statusHeight,
-			yStatus,
-			meta,
-			selectedCkpt,
-			counts,
-		);
+		const statusLines =
+			statusHeight > 0
+				? this.renderStatusPane(
+						width,
+						statusHeight,
+						yStatus,
+						meta,
+						selectedCkpt,
+						counts,
+					)
+				: [];
 		const ckptLines = this.renderCheckpointsPane(width, ckptHeight, yCkpt, selectedCkpt);
 		const extLines = this.renderExtensionsPaneBox(
 			width,
@@ -4970,43 +5423,104 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			: getActiveDiffCount(this.diffScope, this.checkpoints, effectiveCkpt, meta.git, meta.cwd);
 
 		const toolCount = effectiveCkpt?.tools.length ?? 0;
-		const compactTabs = innerW < 68;
-		const tTrans = compactTabs ? "Chat" : "Transcript";
-		const tDiff = diffCount > 0 ? `Diff(${diffCount})` : "Diff";
-		const tTools = toolCount > 0 ? `Tools(${toolCount})` : "Tools";
-		const tThink = compactTabs ? "Think" : "Thinking";
-		const tContext = compactTabs ? "Ctx" : "Context";
-		const tRaw = "Raw";
-
+		const tDiffFull = diffCount > 0 ? `Diff(${diffCount})` : "Diff";
+		const tToolsFull = toolCount > 0 ? `Tools(${toolCount})` : "Tools";
 		const prefix = "[4]";
-		const sepRaw = " · ";
+		const availOutTabsW = Math.max(0, innerW - 7);
+		const outTabCandidates: Array<{ sep: string; items: Array<[string, OutputTab]> }> = [
+			{
+				sep: " · ",
+				items: [
+					["Transcript", "transcript"],
+					[tDiffFull, "diff"],
+					[tToolsFull, "tools"],
+					["Thinking", "thinking"],
+					["Context", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: " · ",
+				items: [
+					["Chat", "transcript"],
+					[tDiffFull, "diff"],
+					[tToolsFull, "tools"],
+					["Think", "thinking"],
+					["Ctx", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Chat", "transcript"],
+					[tDiffFull, "diff"],
+					[tToolsFull, "tools"],
+					["Think", "thinking"],
+					["Ctx", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Chat", "transcript"],
+					["Diff", "diff"],
+					["Tools", "tools"],
+					["Think", "thinking"],
+					["Ctx", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Chat", "transcript"],
+					["Diff", "diff"],
+					["Tool", "tools"],
+					["Thk", "thinking"],
+					["Ctx", "context"],
+					["Raw", "raw"],
+				],
+			},
+			{
+				sep: "·",
+				items: [
+					["Ch", "transcript"],
+					["Df", "diff"],
+					["Tl", "tools"],
+					["Th", "thinking"],
+					["Cx", "context"],
+					["Rw", "raw"],
+				],
+			},
+		];
+		const chosenOut =
+			outTabCandidates.find((c) => {
+				const w = c.items.reduce((s, [lbl]) => s + lbl.length, 0) + c.sep.length * (c.items.length - 1);
+				return w <= availOutTabsW;
+			}) ?? outTabCandidates[outTabCandidates.length - 1]!;
+		const sepRaw = chosenOut.sep;
+		const tabPairs = chosenOut.items;
 		const sep = paint(sepRaw, PALETTE.border);
 		const titleRich =
 			`${paint(prefix, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ` +
-			`${mkTab(tTrans, this.outputTab === "transcript")}${sep}` +
-			`${mkTab(tDiff, this.outputTab === "diff")}${sep}` +
-			`${mkTab(tTools, this.outputTab === "tools")}${sep}` +
-			`${mkTab(tThink, this.outputTab === "thinking")}${sep}` +
-			`${mkTab(tContext, this.outputTab === "context")}${sep}` +
-			`${mkTab(tRaw, this.outputTab === "raw")}`;
+			tabPairs.map(([lbl, tab]) => mkTab(lbl, this.outputTab === tab)).join(sep);
 
 		let tx = startX + 3 + prefix.length + 1;
-		const tabPairs: Array<[string, OutputTab]> = [
-			[tTrans, "transcript"],
-			[tDiff, "diff"],
-			[tTools, "tools"],
-			[tThink, "thinking"],
-			[tContext, "context"],
-			[tRaw, "raw"],
-		];
+		const maxOutTabEndX = Math.max(tx, tx + availOutTabsW);
 		for (const [label, tab] of tabPairs) {
-			this.hitRegions.push({
-				x: tx,
-				y: startY,
-				width: label.length,
-				height: 1,
-				action: { type: "select_output_tab", tab },
-			});
+			if (tx >= maxOutTabEndX) break;
+			const hitW = Math.min(label.length, maxOutTabEndX - tx);
+			if (hitW > 0) {
+				this.hitRegions.push({
+					x: tx,
+					y: startY,
+					width: hitW,
+					height: 1,
+					action: { type: "select_output_tab", tab },
+				});
+			}
 			tx += label.length + sepRaw.length;
 		}
 
@@ -5031,8 +5545,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.outputTab === "context" && this.lastContextItems.length > 0
 				? `${this.contextSelectedIdx + 1}/${this.lastContextItems.length}`
 				: undefined;
+		const previewThreadForFooter = forkPreview ? this.getFocusedPreviewThread() : undefined;
+		const previewFooterGlyph = previewThreadForFooter
+			? previewThreadForFooter.kind === "main"
+				? "●"
+				: previewThreadForFooter.kind === "fork"
+					? getGlyphs().fork
+					: getGlyphs().diamond
+			: getGlyphs().fork;
 		const ckptLabel = forkPreview
-			? `${getGlyphs().fork} ${forkPreview.node.name}`
+			? `${previewFooterGlyph} ${forkPreview.node.name}`
 			: (this.selectedCheckpointId ?? selectedCkpt?.id ?? "");
 		const cursorBottomTag =
 			this.isTranscriptView() && this.lastOutputTotalLines > 0
@@ -5152,9 +5674,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const activeCache = forkPreview ? this.forkPreviewCache : this.transcriptCache;
 		const activeSelId = forkPreview ? selectedCkpt?.id : this.selectedCheckpointId;
 
+		const previewThread = forkPreview ? this.getFocusedPreviewThread() : undefined;
+		const isThreadPreview = Boolean(previewThread);
 		if (forkPreview) {
-			const previewThread = this.getFocusedPreviewThread();
-			const isThreadPreview = Boolean(previewThread);
 			const g = getGlyphs();
 			const previewGlyph = isThreadPreview
 				? previewThread!.kind === "main"
@@ -5176,7 +5698,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.transcriptAnchors = [];
 			rawContentLines.push(
 				{ line: "" },
-				{ line: paint("  No messages recorded in this fork yet.", PALETTE.inkMuted) },
+				{
+					line: paint(
+						isThreadPreview
+							? "  No messages recorded in this thread yet."
+							: "  No messages recorded in this fork yet.",
+						PALETTE.inkMuted,
+					),
+				},
 			);
 		} else if (allCheckpoints.length === 0) {
 			this.transcriptAnchors = [];
@@ -5189,7 +5718,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				{ line: hintRow("i", "Focus prompt box") },
 				{ line: hintRow("/ · @", "Fuzzy commands, models, presets, skills & files") },
 				{ line: hintRow("1–4 · j/k", "Switch panes · browse threads, checkpoints & output") },
-				{ line: hintRow("b · z · ?", "Collapse [3] Extensions · Zen mode · keybindings") },
+				{ line: hintRow("z · ?", "Zen mode · keybindings") },
 			);
 		} else if (this.outputTab === "transcript") {
 			this.transcriptAnchors = activeCache.buildFullTranscriptLines(
@@ -5380,20 +5909,19 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 										k("[/]", "tab"),
 									]
 						: width < 76
-							? [k("Space", "toggle", true), k("[/]", "tab"), k("b", "hide")]
+							? [k("Space", "toggle", true), k("[/]", "tab")]
 							: [
 									k("Space", "toggle", true),
 									k("a/n", "all/none"),
 									k("[/]", "tab"),
 									k("/", "filter"),
-									k("b", "collapse"),
 									k("z", "zen"),
 								];
 		} else if (this.activeFocus === "session" && this.hasThreadTree()) {
 			items =
 				this.threadFilter === "history"
 					? width < 76
-						? [k("j/k", "scroll"), k("u/Enter", "reopen", true), k("H", "global")]
+						? [k("u/Enter", "reopen", true), k("Space", "fold"), k("H", this.lastActiveThreadFilter === "project" ? "project" : "global")]
 						: [
 								k("j/k", "scroll"),
 								k("J/K", "page"),
@@ -5426,7 +5954,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("[/]", "tab"),
 							]
 					: width < 76
-						? [k("j/k", "move"), k("n/N", "fork/wt", true), k("m", "pin")]
+						? [k("j/k", "move"), k("n/N", "fork/wt", true), k("m", "pin"), k("[/]", "filter")]
 						: [
 								k("i", "prompt", true),
 								k("j/k", "select"),
@@ -5452,9 +5980,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							...(this.contextDrillPath.length > 0 ? [k("Esc", "back", true)] : []),
 							k("f", this.contextShowWindowFree ? "used view" : "window view"),
 							k("[/]", "tab"),
-							k("z", this.zenMode ? "sidebar" : "zen"),
+							k("z", this.zenMode ? (this.subagentMode ? "full" : "sidebar") : "zen"),
 						];
 		} else if (this.activeFocus === "output" && this.outputTab === "diff") {
+			const zenLabel = this.zenMode ? (this.subagentMode ? "full" : "sidebar") : "zen";
 			items =
 				this.diffSubFocus === "diff"
 					? width < 76
@@ -5466,7 +5995,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("s", "scope"),
 								k("[/]", "tab"),
 								k("{/}", "width"),
-								k("z", this.zenMode ? "sidebar" : "zen"),
+								k("z", zenLabel),
 							]
 					: width < 76
 						? [k("j/k", "file"), k("Enter", "diff", true), k("[/]", "tab"), k("{/}", "width")]
@@ -5477,11 +6006,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("s", "scope"),
 								k("[/]", "tab"),
 								k("{/}", "width"),
-								k("z", this.zenMode ? "sidebar" : "zen"),
+								k("z", zenLabel),
 							];
 		} else if (this.zenMode) {
-			items =
-				width < 76
+			items = this.subagentMode
+				? width < 76
+					? [
+							k("i", "steer", true),
+							k("[/]", "tab"),
+							k("1", "threads"),
+							k("z", "full"),
+						]
+					: [
+							k("i", "steer", true),
+							k("j/k", "scroll"),
+							k("Shift+J/K", "page"),
+							k("[/]", "tab"),
+							k("1", "threads"),
+							k("Ctrl+T", "picker"),
+							k("z", "full"),
+						]
+				: width < 76
 					? [
 							k("i", "prompt", true),
 							k("/", "cmd"),

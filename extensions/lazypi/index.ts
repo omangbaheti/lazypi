@@ -72,6 +72,7 @@ import {
 	consumePendingThreadPrompt,
 	createFreshThreadSession,
 	createParallelForkSession,
+	detectSubagentContext,
 	getBulkResolvableChildThreads,
 	listWorkspaceThreadTree,
 	loadThreadStore,
@@ -79,11 +80,14 @@ import {
 	markThreadUnresolved,
 	readThreadUiSync,
 	resolveBaseDirectory,
+	resolveSharedThreadsLeader,
 	resolveThreadsStorePath,
 	slugifyBranchName,
 	writePendingThreadPrompt,
 	writeThreadUiSync,
 	type PersistedThreadStore,
+	type SharedThreadsLeaderInfo,
+	type ThreadUiSyncState,
 } from "./threads.ts";
 import type {
 	Checkpoint,
@@ -257,9 +261,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 	const herdrBridge = new HerdrBridge();
 	const threadStorePath = resolveThreadsStorePath();
 	let threadStore: PersistedThreadStore = loadThreadStore(threadStorePath);
+	const subagentContext = detectSubagentContext();
 	let threadTree: ThreadNode[] = [];
 	let threadRefreshSeq = 0;
 	let herdrSnapshot: HerdrSnapshot | null = null;
+	let sharedThreadsLeader: SharedThreadsLeaderInfo = { isLeader: true, siblingPaneCount: 1 };
 	let threadPollTimer: ReturnType<typeof setInterval> | undefined;
 	let threadStoreWatcher: FSWatcher | undefined;
 	let lastAppliedUiSyncAt = 0;
@@ -779,11 +785,47 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 	};
 
-	const persistThreadUiHandoff = (targetSessionPath?: string) => {
+	const persistThreadUiHandoff = (
+		targetSessionPath?: string,
+		opts?: {
+			targetPaneId?: string;
+			preserveTargetZen?: boolean;
+			activeFocus?: ThreadUiSyncState["activeFocus"];
+			sourceAction?: ThreadUiSyncState["sourceAction"];
+			threadFilter?: ThreadUiSyncState["threadFilter"];
+			zenMode?: boolean;
+		},
+	) => {
 		if (!view) return;
 		threadStore = loadThreadStore(threadStorePath);
-		const sync = view.exportThreadUiSync(targetSessionPath);
-		lastAppliedUiSyncAt = sync.handedOffAt;
+		const base = view.exportThreadUiSync(targetSessionPath);
+		const handedOffAt = Math.max(Date.now(), lastAppliedUiSyncAt + 1);
+		const sync: ThreadUiSyncState = {
+			...base,
+			targetPaneId: opts?.targetPaneId,
+			...(opts?.activeFocus ? { activeFocus: opts.activeFocus } : {}),
+			...(opts?.sourceAction ? { sourceAction: opts.sourceAction } : {}),
+			...(opts?.threadFilter ? { threadFilter: opts.threadFilter } : {}),
+			zenMode: opts?.preserveTargetZen ? undefined : (opts?.zenMode ?? base.zenMode),
+			handedOffAt,
+		};
+		lastAppliedUiSyncAt = handedOffAt;
+		writeThreadUiSync(threadStore, sync, threadStorePath);
+	};
+
+	const persistSharedThreadState = () => {
+		if (!view) return;
+		threadStore = loadThreadStore(threadStorePath);
+		const base = view.exportThreadUiSync(undefined);
+		const handedOffAt = Math.max(Date.now(), lastAppliedUiSyncAt + 1);
+		const sync: ThreadUiSyncState = {
+			threadFilter: base.threadFilter,
+			collapsedPaths: base.collapsedPaths,
+			sidebarWidthRatio: base.sidebarWidthRatio,
+			threadsWidthRatio: base.threadsWidthRatio,
+			handedOffAt,
+		};
+		lastAppliedUiSyncAt = handedOffAt;
 		writeThreadUiSync(threadStore, sync, threadStorePath);
 	};
 
@@ -815,7 +857,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			getSessionFile?: () => string | undefined;
 		} | undefined;
 		const curFile = sm?.getSessionFile?.();
-		const targetedHere = view.applyThreadUiSync(sync, curFile);
+		const targetedHere = view.applyThreadUiSync(sync, curFile, process.env.HERDR_PANE_ID);
 		if (targetedHere && typeof sync.zenMode === "boolean" && sync.zenMode !== zenMode) {
 			zenMode = sync.zenMode;
 			view.setZenMode(zenMode);
@@ -867,6 +909,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 		});
 		if (seq === threadRefreshSeq) {
 			threadTree = nextTree;
+			sharedThreadsLeader = resolveSharedThreadsLeader(
+				herdrSnapshot,
+				process.env.HERDR_PANE_ID,
+				nextTree,
+			);
 			syncUiFromThreadStore(target, false);
 			overlayTui?.requestRender();
 		}
@@ -909,13 +956,20 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 		if (herdrBridge.isAvailable()) {
 			if (node.paneId) {
-				persistThreadUiHandoff(node.sessionPath);
+				persistThreadUiHandoff(node.sessionPath, {
+					targetPaneId: node.paneId,
+					preserveTargetZen: node.kind === "subagent",
+					activeFocus: "output",
+					sourceAction: "activate",
+				});
 				const focused = await herdrBridge.focusThreadPane(
 					node.paneId,
 					node.workspaceId,
 					node.tabId,
 				);
-				if (!focused) {
+				if (focused) {
+					view?.focusPane("output");
+				} else {
 					view?.showToast(`Could not focus Herdr pane for "${node.name}"`);
 				}
 				return;
@@ -924,7 +978,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 				view?.showToast("Subagent has no saved session file to reopen");
 				return;
 			}
-			persistThreadUiHandoff(node.sessionPath);
+			persistThreadUiHandoff(node.sessionPath, { activeFocus: "output", sourceAction: "activate" });
 			const workspaceId = herdrBridge.resolveCurrentWorkspaceId(herdrSnapshot);
 			const targetCwd = node.worktreePath || node.cwd || target?.cwd || process.cwd();
 			const spawned = await herdrBridge.spawnSessionInNewWorkspace({
@@ -935,6 +989,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 				focus: true,
 			});
 			if (spawned.ok) {
+				view?.focusPane("output");
 				view?.showToast(`Reopened "${node.name}" in Herdr`);
 				void refreshThreads(target);
 			} else {
@@ -984,7 +1039,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 			},
 			threadStorePath,
 		);
-		persistThreadUiHandoff(node.sessionPath);
+		persistThreadUiHandoff(node.sessionPath, {
+			targetPaneId: node.paneId,
+			activeFocus: "output",
+			sourceAction: "activate",
+		});
 
 		if (herdrBridge.isAvailable()) {
 			if (node.paneId) {
@@ -1254,7 +1313,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 					view?.showToast(`New worktree thread failed: ${created.error ?? "could not create session"}`);
 					return;
 				}
-				persistThreadUiHandoff(created.sessionPath);
+				persistThreadUiHandoff(created.sessionPath, { activeFocus: "output", sourceAction: "activate" });
 				let launched = false;
 				if (wt.paneId) {
 					launched = await herdrBridge.sendTextToPane(
@@ -1293,7 +1352,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 				view?.showToast(`New thread failed: ${created.error ?? "could not create session"}`);
 				return;
 			}
-			persistThreadUiHandoff(created.sessionPath);
+			persistThreadUiHandoff(created.sessionPath, { activeFocus: "output", sourceAction: "activate" });
 			const spawned = await herdrBridge.spawnSessionInNewWorkspace({
 				workspaceId,
 				cwd: baseDir,
@@ -1406,7 +1465,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 		const target = ctx ?? lastCtx;
 		lazyPiEnabled = true;
 		zenMode = nextZen;
-		persistConfig({ autoOpen: true, zenMode });
+		if (!subagentContext.isSubagent) {
+			persistConfig({ autoOpen: true, zenMode });
+		}
 		appendUiEntry({ zenMode });
 		view?.setZenMode(nextZen);
 		applyOverlayVisibility();
@@ -1647,6 +1708,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 						fuzzy: fuzzyEngine,
 						presets: presetStore,
 						zenMode,
+						subagentMode: subagentContext.isSubagent,
+						subagentLabel: subagentContext.subagentId,
 						extensionsCollapsed:
 							restoredUi?.extensionsCollapsed ?? config.extensionsCollapsed,
 						extensionsTab: restoredUi?.extensionsTab ?? config.extensionsTab,
@@ -1727,6 +1790,29 @@ export default function lazypi(pi: ExtensionAPI): void {
 								void executeCreateFreshThread(ctx, name, Boolean(opts?.worktree), opts?.cwd);
 							},
 							getThreadTree: () => threadTree,
+							isThreadsDelegated: () => !sharedThreadsLeader.isLeader,
+							onFocusSharedThreads: (opts) => {
+								const leader = sharedThreadsLeader;
+								if (!leader.isLeader && leader.leaderPaneId && herdrBridge.isAvailable()) {
+									persistThreadUiHandoff(leader.leaderSessionPath, {
+										targetPaneId: leader.leaderPaneId,
+										activeFocus: "session",
+										sourceAction: "focus-threads",
+										zenMode: false,
+										threadFilter: opts?.filter,
+									});
+									void herdrBridge.focusThreadPane(
+										leader.leaderPaneId,
+										leader.workspaceId,
+										leader.tabId,
+									);
+									return;
+								}
+								view?.focusPane("session");
+							},
+							onThreadUiStateChange: () => {
+								persistSharedThreadState();
+							},
 							onActivateThread: (node) => {
 								void activateThread(node);
 							},
@@ -1842,7 +1928,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 									checkpoints: forkCheckpoints ?? checkpoints.getAll(),
 									managedSkills: extensions.getSkills(),
 									managedMcpServers: extensions.getMcpServers(),
+									liveCacheSummary: forkCheckpoints ? undefined : checkpoints.getCacheSummary(),
 								});
+							},
+							onPrefixMutated: (reason) => {
+								checkpoints.recordPrefixMutation(reason);
 							},
 							onSubmenuClosed: () => {
 								lastSubmenuCommand = "";
@@ -1872,6 +1962,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 									awaitingUserAnswer: askUser.isBlocked(),
 									askUserHeaders: askUser.getActiveHeaders(),
 									askUserCount: askUser.getActivePrompts().length,
+									cacheSummary: checkpoints.getCacheSummary(),
 									git: gitSummary,
 								};
 							},
@@ -1991,6 +2082,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 					},
 				});
 				if (res.cancelled) view?.showToast("Fork switch cancelled");
+				else view?.focusPane("output");
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				view?.showToast(`Switch failed: ${msg}`);
@@ -2318,7 +2410,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		presetStore.reload(ctx.cwd);
 		lazyPiEnabled = config.autoOpen;
 		const restoredUi = restoreSessionState(ctx);
-		zenMode = restoredUi?.zenMode ?? config.zenMode;
+		zenMode = restoredUi?.zenMode ?? (subagentContext.isSubagent ? true : config.zenMode);
 
 		// 1. Install fuzzy `/` command & `/model` autocomplete into Pi's editor (works in Zen mode too!)
 		if (ctx.hasUI && !autocompleteInstalled) {
@@ -2424,6 +2516,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("session_compact", async (_event, ctx) => {
 		lastCtx = ctx;
 		restoreSessionState(ctx);
+		checkpoints.recordCompaction();
 		view?.onCheckpointsChanged();
 		await refreshAll(ctx);
 	});
@@ -2536,12 +2629,20 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (msg?.role === "assistant") {
 			checkpoints.onAssistantEnd(
 				msg.content,
-				msg.usage as { totalTokens?: number; cost?: { total?: number } } | undefined,
+				msg.usage as Record<string, unknown> | undefined,
 				{
 					stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
 					errorMessage: typeof msg.errorMessage === "string" ? msg.errorMessage : undefined,
+					model: typeof msg.model === "string" ? msg.model : lastCtx?.model?.id,
+					thinkingLevel: pi.getThinkingLevel(),
+					timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
 				},
 			);
+			const cacheTurn = checkpoints.getLastCacheTurnResult();
+			if (cacheTurn?.isMiss && cacheTurn.breakEvent) {
+				const pct = Math.round(cacheTurn.hitRate * 100);
+				view?.showToast(`! Cache miss (${pct}% hit) · ${cacheTurn.breakEvent.detail}`, 5000);
+			}
 			flushStreamRender();
 		}
 	});

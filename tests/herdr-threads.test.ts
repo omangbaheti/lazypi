@@ -19,6 +19,7 @@ import {
 	countThreadAttention,
 	createFreshThreadSession,
 	createParallelForkSession,
+	detectSubagentContext,
 	extractSubagentLinksFromEntries,
 	findAttentionThread,
 	findNextThread,
@@ -34,6 +35,7 @@ import {
 	normalizeCollapseKey,
 	readThreadUiSync,
 	resolveBaseDirectory,
+	resolveSharedThreadsLeader,
 	slugifyBranchName,
 	writePendingThreadPrompt,
 	writeThreadUiSync,
@@ -665,7 +667,7 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	// Export & apply uiSync handoff preserves lastVisitedPath so gl hops back cleanly
 	const handoff = view.exportThreadUiSync("/s/fork-wt.jsonl");
 	assert.equal(handoff.lastVisitedPath, "/s/main.jsonl");
-	assert.equal(handoff.activeFocus, "session");
+	assert.equal(handoff.activeFocus, "output");
 	const applied = view.applyThreadUiSync(
 		{ ...handoff, lastVisitedPath: "/s/sub-1.jsonl", targetSessionPath: "/s/main.jsonl" },
 		"/s/main.jsonl",
@@ -829,7 +831,7 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("?");
 	const threadsHelp = stripAnsi(view.render(140).join("\n"));
 	assert.ok(threadsHelp.includes("Keybindings · [1] Threads"));
-	assert.ok(threadsHelp.includes("Current Pane · [1] Threads"));
+	assert.ok(!threadsHelp.includes("Current Pane · [1] Threads"));
 	assert.ok(threadsHelp.includes("Thread Chords"));
 	assert.ok(!threadsHelp.includes("PANES & VIM NAVIGATION"));
 	view.handleInput("?");
@@ -838,7 +840,7 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("?");
 	const skillsHelp = stripAnsi(view.render(140).join("\n"));
 	assert.ok(skillsHelp.includes("Keybindings · [3] Skills"));
-	assert.ok(skillsHelp.includes("Current Pane · [3] Skills"));
+	assert.ok(!skillsHelp.includes("Current Pane · [3] Skills"));
 	view.handleInput("?");
 });
 
@@ -1704,6 +1706,453 @@ test("History auto-categorizes resolved threads by project with independent coll
 		assert.equal(view.getThreadFilter(), "history", "l on collapsed history project should expand it");
 		const expandedFrame = stripAnsi(view.render(130).join("\n"));
 		assert.ok(expandedFrame.includes("Old spike"), "expanded history project should show its resolved threads again");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("Subagent Stream Mode and Tab-Leader Shared [1] declutter split panes and delegate [1]/gH to the tab leader", () => {
+	// 1. detectSubagentContext reads PI_SUBAGENT_ID / PI_SUBAGENT_DEPTH cleanly
+	assert.deepEqual(detectSubagentContext({}), { isSubagent: false, subagentId: undefined, depth: 0 });
+	assert.deepEqual(detectSubagentContext({ PI_SUBAGENT_ID: "login-api", PI_SUBAGENT_DEPTH: "1" }), {
+		isSubagent: true,
+		subagentId: "login-api",
+		depth: 1,
+	});
+	assert.deepEqual(detectSubagentContext({ PI_SUBAGENT_DEPTH: "2" }), {
+		isSubagent: true,
+		subagentId: undefined,
+		depth: 2,
+	});
+
+	// 2. resolveSharedThreadsLeader deterministically elects one [1] leader per split tab (ignoring plain shell panes, preferring main > fork > subagent)
+	const now = Date.now();
+	const splitSnapshot: HerdrSnapshot = {
+		focused_workspace_id: "ws-1",
+		focused_tab_id: "tab-1",
+		focused_pane_id: "pane-sub1",
+		workspaces: [{ workspace_id: "ws-1", label: "lazypi" }],
+		tabs: [
+			{ tab_id: "tab-1", workspace_id: "ws-1", label: "Split", pane_count: 4 },
+			{ tab_id: "tab-2", workspace_id: "ws-1", label: "Solo", pane_count: 1 },
+		],
+		panes: [
+			// Plain shell pane (not Pi!) must never steal [1] leadership
+			{ pane_id: "pane-shell", tab_id: "tab-1", workspace_id: "ws-1", cwd: "/work/lazypi" },
+			{ pane_id: "pane-sub1", tab_id: "tab-1", workspace_id: "ws-1", cwd: "/work/lazypi", agent: "pi", agent_session: { value: "/s/sub1.jsonl" } },
+			{ pane_id: "pane-main", tab_id: "tab-1", workspace_id: "ws-1", cwd: "/work/lazypi", agent: "pi", agent_session: { value: "/s/main.jsonl" } },
+			{ pane_id: "pane-sub2", tab_id: "tab-1", workspace_id: "ws-1", cwd: "/work/lazypi", agent: "pi", agent_session: { value: "/s/sub2.jsonl" } },
+			{ pane_id: "pane-solo", tab_id: "tab-2", workspace_id: "ws-1", cwd: "/work/lazypi", agent: "pi", agent_session: { value: "/s/solo.jsonl" } },
+		],
+		agents: [],
+	};
+	const nodes: ThreadNode[] = [
+		{
+			id: "main",
+			sessionPath: "/s/main.jsonl",
+			kind: "main",
+			name: "Coordinator",
+			status: "idle",
+			resolved: false,
+			cwd: "/work/lazypi",
+			paneId: "pane-main",
+			tabId: "tab-1",
+			workspaceId: "ws-1",
+			isCurrent: false,
+			depth: 0,
+			prefix: "",
+			hasChildren: true,
+			childCount: 2,
+			messageCount: 5,
+			createdMs: now - 50_000,
+			modifiedMs: now - 1_000,
+		},
+		{
+			id: "sub1",
+			sessionPath: "/s/sub1.jsonl",
+			parentSessionPath: "/s/main.jsonl",
+			kind: "subagent",
+			name: "login-api",
+			status: "working",
+			resolved: false,
+			cwd: "/work/lazypi",
+			paneId: "pane-sub1",
+			tabId: "tab-1",
+			workspaceId: "ws-1",
+			isCurrent: true,
+			depth: 1,
+			prefix: "├─",
+			hasChildren: false,
+			childCount: 0,
+			messageCount: 2,
+			createdMs: now - 30_000,
+			modifiedMs: now - 500,
+		},
+		{
+			id: "sub2",
+			sessionPath: "/s/sub2.jsonl",
+			parentSessionPath: "/s/main.jsonl",
+			kind: "subagent",
+			name: "login-test",
+			status: "done",
+			resolved: false,
+			cwd: "/work/lazypi",
+			paneId: "pane-sub2",
+			tabId: "tab-1",
+			workspaceId: "ws-1",
+			isCurrent: false,
+			depth: 1,
+			prefix: "└─",
+			hasChildren: false,
+			childCount: 0,
+			messageCount: 3,
+			createdMs: now - 25_000,
+			modifiedMs: now - 200,
+		},
+	];
+
+	// Even though pane-sub1 appears before pane-main in snapshot.panes, pane-main (kind="main") wins leadership!
+	const mainLeader = resolveSharedThreadsLeader(splitSnapshot, "pane-main", nodes);
+	assert.equal(mainLeader.isLeader, true);
+	assert.equal(mainLeader.siblingPaneCount, 3);
+	assert.equal(mainLeader.leaderPaneId, "pane-main");
+
+	const sub1Leader = resolveSharedThreadsLeader(splitSnapshot, "pane-sub1", nodes);
+	assert.equal(sub1Leader.isLeader, false);
+	assert.equal(sub1Leader.siblingPaneCount, 3);
+	assert.equal(sub1Leader.leaderPaneId, "pane-main");
+	assert.equal(sub1Leader.leaderSessionPath, "/s/main.jsonl");
+
+	// Solo pane in its own tab is its own leader
+	const soloLeader = resolveSharedThreadsLeader(splitSnapshot, "pane-solo", nodes);
+	assert.equal(soloLeader.isLeader, true);
+	assert.equal(soloLeader.siblingPaneCount, 1);
+
+	// Outside Herdr defaults to local leader
+	assert.equal(resolveSharedThreadsLeader(null, undefined, nodes).isLeader, true);
+
+	// 3. Subagent Stream Mode UI + Delegated [1]/gH handoff to tab leader + targetPaneId uiSync round-trip
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Implement login API");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Routes implemented." }]);
+	const sharedFocusCalls: Array<{ filter?: string }> = [];
+	let uiStateChanges = 0;
+
+	const subView = new LazyPiWorkspaceView({
+		tui: { requestRender() {}, terminal: { rows: 22, columns: 68 } } as any,
+		checkpoints,
+		subagentMode: true,
+		subagentLabel: "login-api",
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getMcpServers: () => [],
+			getSkillScope: () => "global",
+			getMcpScope: () => "global",
+			getSkillSort: () => "alpha",
+			getMcpTotalToolCount: () => 0,
+			getPendingChangeCount: () => 0,
+			getEnabledSkillCount: () => 0,
+			areAllSkillsDisabled: () => false,
+			getSkillGroups: () => [],
+			getCounts: () => ({
+				enabledSkills: 4,
+				totalSkills: 8,
+				enabledPlugins: 2,
+				totalPlugins: 2,
+				enabledMcp: 1,
+				totalMcp: 1,
+			}),
+		} as any,
+		fuzzy: new FuzzyCommandEngine(),
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getThreadTree: () => nodes,
+			isThreadsDelegated: () => true,
+			onFocusSharedThreads: (opts) => sharedFocusCalls.push({ filter: opts?.filter }),
+			onThreadUiStateChange: () => uiStateChanges++,
+			getSessionMeta: () => ({
+				cwd: "/work/lazypi",
+				cwdLabel: "lazypi",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "10k/1m",
+				costLabel: "$0.01",
+				streaming: true,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		// Auto-starts in Zen Subagent Stream Mode: clean header with ◆ login-api, compact status, NO [1]/[2]/[3]
+		assert.equal(subView.isSubagentMode(), true);
+		assert.equal(subView.isZenMode(), true);
+		assert.equal(subView.isThreadsDelegated(), true);
+		assert.equal(subView.isThreadsMinimized(), false);
+
+		const streamFrame = stripAnsi(subView.render(68).join("\n"));
+		assert.ok(streamFrame.includes("◆ login-api"), "Subagent Stream header must identify the subagent");
+		assert.ok(streamFrame.includes("z Full"), "Subagent Stream status bar should offer z Full toggle");
+		assert.ok(!streamFrame.includes("4/8s"), "Subagent Stream status bar should omit skills/plugins clutter");
+		assert.ok(!streamFrame.includes("[1]"), "Subagent Stream view must not render [1]");
+		assert.ok(!streamFrame.includes("[2]"), "Subagent Stream view must not render [2]");
+
+		// Pressing '1' or 'gH' in delegated subagent pane delegates to the tab leader instead of opening local [1]
+		subView.handleInput("1");
+		assert.equal(sharedFocusCalls.length, 1);
+		assert.equal(sharedFocusCalls[0]!.filter, undefined);
+		assert.equal(subView.isZenMode(), true, "delegating 1 to leader must keep subagent in clean stream mode");
+
+		subView.handleInput("g");
+		subView.handleInput("H");
+		assert.equal(sharedFocusCalls.length, 2);
+		assert.equal(sharedFocusCalls[1]!.filter, "history");
+
+		// Expanding subagent with z still suppresses [1] (both wide 2-col and narrow tabs!) because leader owns [1]
+		subView.setZenMode(false);
+		const expandedWide = stripAnsi(subView.render(100).join("\n"));
+		assert.ok(expandedWide.startsWith("╭─ [2]"), "expanded delegated pane must start with [2] at row 0 without [1]");
+		assert.ok(!expandedWide.includes(" [1] │"), "expanded delegated pane must never render [1] strip");
+		const expandedNarrow = stripAnsi(subView.render(68).join("\n"));
+		assert.ok(!expandedNarrow.includes("[1]Ses"), "narrow delegated pane must omit [1]Ses tab");
+		assert.ok(expandedNarrow.includes("[2]Ckpt"), "narrow delegated pane still shows [2]Ckpt");
+	} finally {
+		subView.dispose();
+	}
+
+	// 4. Leader pane receiving targetPaneId uiSync expands [1] immediately (even out of Zen mode)
+	const leaderView = new LazyPiWorkspaceView({
+		tui: { requestRender() {}, terminal: { rows: 22, columns: 130 } } as any,
+		checkpoints,
+		zenMode: true,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getMcpServers: () => [],
+			getSkillScope: () => "global",
+			getMcpScope: () => "global",
+			getSkillSort: () => "alpha",
+			getMcpTotalToolCount: () => 0,
+			getPendingChangeCount: () => 0,
+			getEnabledSkillCount: () => 0,
+			areAllSkillsDisabled: () => false,
+			getSkillGroups: () => [],
+			getCounts: () => ({
+				enabledSkills: 0,
+				totalSkills: 0,
+				enabledPlugins: 0,
+				totalPlugins: 0,
+				enabledMcp: 0,
+				totalMcp: 0,
+			}),
+		} as any,
+		fuzzy: new FuzzyCommandEngine(),
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getThreadTree: () => nodes,
+			isThreadsDelegated: () => false,
+			onThreadUiStateChange: () => uiStateChanges++,
+			getSessionMeta: () => ({
+				cwd: "/work/lazypi",
+				cwdLabel: "lazypi",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "10k/1m",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+	try {
+		const matched = leaderView.applyThreadUiSync(
+			{
+				targetPaneId: "pane-main",
+				activeFocus: "session",
+				threadFilter: "history",
+				zenMode: false,
+				handedOffAt: Date.now(),
+			},
+			undefined,
+			"pane-main",
+		);
+		assert.equal(matched, true);
+		assert.equal(leaderView.isZenMode(), false, "leader must exit Zen when delegated 1 targets it");
+		assert.equal(leaderView.isThreadsMinimized(), false, "leader must expand [1] immediately");
+		assert.equal(leaderView.getThreadFilter(), "history");
+
+		// Changing filter in [1] notifies onThreadUiStateChange so other workspaces stay synced
+		const changesBefore = uiStateChanges;
+		leaderView.handleInput("H");
+		assert.ok(uiStateChanges > changesBefore, "changing [1] filter should emit onThreadUiStateChange");
+	} finally {
+		leaderView.dispose();
+	}
+});
+
+test("UX audit fixes: single-Enter thread activation focuses Transcript, Rename Thread title, narrow [1]Thr, Kitty Shift+J/K, and muted History", () => {
+	const checkpoints = new CheckpointStore();
+	const extensions = {
+		getSkills: () => [],
+		getPlugins: () => [],
+		getCounts: () => ({ enabledSkills: 0, totalSkills: 0, enabledPlugins: 0, totalPlugins: 0 }),
+		getPendingChangeCount: () => 0,
+	} as unknown as ExtensionsManager;
+
+	const nodes: ThreadNode[] = Array.from({ length: 12 }, (_, i) => ({
+		id: `t-${i}`,
+		sessionPath: `/s/t-${i}.jsonl`,
+		name: i === 0 ? "Current Thread" : `Thread ${i}`,
+		projectRoot: "/work/lazypi",
+		projectLabel: "lazypi",
+		cwd: "/work/lazypi",
+		kind: i === 0 ? "main" : "fork",
+		status: i === 1 ? "blocked" : "idle",
+		createdMs: 1000 + i,
+		modifiedMs: 2000 - i,
+		messageCount: i === 1 ? 0 : 2,
+		depth: 0,
+		prefix: "",
+		hasChildren: false,
+		childCount: 0,
+		isCurrent: i === 0,
+		resolved: i === 11,
+	}));
+	nodes[11]!.status = "done";
+
+	const switchedForks: string[] = [];
+	const view = new LazyPiWorkspaceView({
+		tui: { requestRender() {}, terminal: { rows: 24, columns: 120 } } as unknown as TUI,
+		checkpoints,
+		extensions,
+		fuzzyEngine: new FuzzyCommandEngine(),
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			onSwitchFork: (path) => switchedForks.push(path),
+			getThreadTree: () => nodes,
+			getSessionMeta: () => ({
+				cwd: "/work/lazypi",
+				cwdLabel: "lazypi",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "10k/1m",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+	try {
+		// #16: Narrow mode tab shows [1]Thr when thread tree is active
+		const narrowFrame = stripAnsi(view.render(64).join("\n"));
+		assert.ok(narrowFrame.includes("[1]Thr"), "narrow tab should show [1]Thr when thread tree is active");
+
+		// #16: Rename from [1] Threads says "Rename Thread (r)" and "Thread"
+		view.focusPane("session");
+		view.render(120);
+		view.handleInput("g");
+		view.handleInput("j"); // Current Thread (after project header)
+		view.handleInput("j"); // Thread 1
+		const previewFrame = stripAnsi(view.render(120).join("\n"));
+		assert.ok(
+			previewFrame.includes("No messages recorded in this thread yet."),
+			"empty thread preview should say thread, not fork",
+		);
+		view.handleInput("r");
+		const renameFrame = stripAnsi(view.render(120).join("\n"));
+		assert.ok(renameFrame.includes("Rename Thread (r)"), "thread rename modal must say Rename Thread (r)");
+		view.handleInput("\x1b");
+
+		// #12: Kitty CSI-u Shift+J (\x1b[74;2u) pages down in [1] Threads
+		view.handleInput("\x1b[74;2u");
+		view.handleInput("\x1b[75;2u"); // Shift+K pages back up
+		// Return to Thread 1 (project header -> Current Thread -> Thread 1) and press Enter -> activates thread AND focuses output on the same Enter
+		view.handleInput("g");
+		view.handleInput("j");
+		view.handleInput("j");
+		view.handleInput("\r");
+		assert.equal(switchedForks[0], "/s/t-1.jsonl");
+		assert.equal(view.getActiveFocus(), "output", "Enter on another thread in [1] must focus output on the same Enter");
+
+		// Herdr handoff with activeFocus: "output" lands target pane directly on Transcript with [1] minimized
+		view.focusPane("session");
+		const applied = view.applyThreadUiSync(
+			{
+				targetSessionPath: "/s/t-0.jsonl",
+				activeFocus: "output",
+				handedOffAt: Date.now(),
+			},
+			"/s/t-0.jsonl",
+		);
+		assert.equal(applied, true);
+		assert.equal(view.getActiveFocus(), "output");
+		assert.equal(view.isThreadsMinimized(), true);
+
+		// #12: History resolved thread paints status muted instead of bright green
+		view.focusPane("session");
+		view.handleInput("H");
+		view.handleInput("g"); // keep cursor on project header so Thread 11 renders unselected
+		const rawHist = view.render(120).join("\n");
+		const histLine = rawHist.split("\n").find((l) => stripAnsi(l).slice(0, 32).includes("Thread 11")) ?? "";
+		assert.ok(stripAnsi(histLine).includes("hist"), "History row should show hist badge");
+		assert.equal(histLine.includes("\x1b[32mhist"), false, "resolved History status must not paint bright green");
+
+		// Child-to-parent handoff from a different-tab pane (even legacy activeFocus: "session") focuses output on 1 Enter,
+		// while explicit sourceAction: "focus-threads" still opens [1] Threads!
+		nodes[0]!.tabId = "tab-parent";
+		nodes[1]!.tabId = "tab-child";
+		view.focusPane("session");
+		view.applyThreadUiSync(
+			{
+				lastVisitedPath: "/s/t-1.jsonl",
+				targetSessionPath: "/s/t-0.jsonl",
+				activeFocus: "session",
+				handedOffAt: Date.now(),
+			},
+			"/s/t-0.jsonl",
+		);
+		assert.equal(
+			view.getActiveFocus(),
+			"output",
+			"cross-tab child-to-parent handoff without focus-threads intent must focus output",
+		);
+		view.applyThreadUiSync(
+			{
+				lastVisitedPath: "/s/t-1.jsonl",
+				targetSessionPath: "/s/t-0.jsonl",
+				activeFocus: "session",
+				sourceAction: "focus-threads",
+				handedOffAt: Date.now() + 10,
+			},
+			"/s/t-0.jsonl",
+		);
+		assert.equal(
+			view.getActiveFocus(),
+			"session",
+			"explicit focus-threads handoff must still open [1] Threads",
+		);
 	} finally {
 		view.dispose();
 	}

@@ -1,5 +1,5 @@
 import { compositeTuiLine, type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { PALETTE, fillRow, formatRelativeAge, padRight, paint, renderBoxPane, renderInputText } from "./ansi.ts";
+import { PALETTE, fillRow, formatRelativeAge, padRight, paint, paintSelectedRow, renderBoxPane, renderInputText, wrapPlain } from "./ansi.ts";
 import type { PanelContentRect } from "./mouse.ts";
 import { getGlyphs, isWindowsTerminal } from "./terminal.ts";
 import type {
@@ -186,7 +186,7 @@ export function compositeAutocompletePopup(options: {
 					? `${truncateToWidth(cleanDesc, descBudget, "…")} `
 					: "";
 			const rowText = rightPlain ? fillRow(leftPlain, rightPlain, innerW) : padRight(leftPlain, innerW);
-			rows.push(`${PALETTE.inverse}${PALETTE.bold}${rowText}${PALETTE.reset}`);
+			rows.push(paintSelectedRow(rowText));
 		} else {
 			const kindTag =
 				item.kind === "model"
@@ -286,18 +286,18 @@ export function compositeQuickJumpModal(options: {
 
 	const g = getGlyphs();
 	const now = Date.now();
+	const maxRows = Math.max(1, modalH - 4);
+	const clampedIdx = Math.max(0, Math.min(quickJumpIdx, Math.max(0, matches.length - 1)));
+	const matchCounter = matches.length > 0 ? `${clampedIdx + 1}/${matches.length} ` : "0 ";
 	const rows: string[] = [];
 	rows.push(
 		fillRow(
 			` ${paint(g.promptChevron, PALETTE.accent, PALETTE.bold)} ${renderInputText(quickJumpQuery, "Search checkpoints…", true, cursorVisible)}`,
-			paint(`${matches.length} `, PALETTE.inkMuted),
+			paint(matchCounter, PALETTE.inkMuted),
 			innerW,
 		),
 	);
 	rows.push(paint("─".repeat(innerW), PALETTE.border));
-
-	const maxRows = Math.max(1, modalH - 4);
-	const clampedIdx = Math.max(0, Math.min(quickJumpIdx, Math.max(0, matches.length - 1)));
 	const scrollStart = Math.max(
 		0,
 		Math.min(clampedIdx - maxRows + 1, Math.max(0, matches.length - maxRows)),
@@ -316,7 +316,7 @@ export function compositeQuickJumpModal(options: {
 		const titleHl = highlightQueryChars(c.title, quickJumpQuery, isSel);
 		if (isSel) {
 			const rowText = fillRow(` ${c.pinned ? g.star : " "} ${c.id}  ${titleHl}`, `${age} `, innerW);
-			rows.push(`${PALETTE.inverse}${PALETTE.bold}${rowText}${PALETTE.reset}`);
+			rows.push(paintSelectedRow(rowText));
 		} else {
 			rows.push(
 				fillRow(
@@ -384,18 +384,18 @@ export function compositeThreadPickerModal(options: {
 		{ x: startCol, y: startRow, width: modalW, height: modalH, action: { type: "noop" } },
 	);
 
+	const maxRows = Math.max(1, modalH - 4);
+	const clampedIdx = Math.max(0, Math.min(selectedIdx, Math.max(0, matches.length - 1)));
+	const matchCounter = matches.length > 0 ? `${clampedIdx + 1}/${matches.length} ` : "0 ";
 	const rows: string[] = [];
 	rows.push(
 		fillRow(
 			` ${paint(g.promptChevron, PALETTE.accent, PALETTE.bold)} ${renderInputText(query, "Search threads…", true, cursorVisible)}`,
-			paint(`${matches.length} `, PALETTE.inkMuted),
+			paint(matchCounter, PALETTE.inkMuted),
 			innerW,
 		),
 	);
 	rows.push(paint("─".repeat(innerW), PALETTE.border));
-
-	const maxRows = Math.max(1, modalH - 4);
-	const clampedIdx = Math.max(0, Math.min(selectedIdx, Math.max(0, matches.length - 1)));
 	const scrollStart = Math.max(
 		0,
 		Math.min(clampedIdx - maxRows + 1, Math.max(0, matches.length - maxRows)),
@@ -433,7 +433,7 @@ export function compositeThreadPickerModal(options: {
 				`${t.isCurrent ? "current · " : ""}${statusRaw} `,
 				innerW,
 			);
-			rows.push(`${PALETTE.inverse}${PALETTE.bold}${rowText}${PALETTE.reset}`);
+			rows.push(paintSelectedRow(rowText));
 		} else {
 			const left = `  ${paint(kindIcon, t.isCurrent ? PALETTE.accent : PALETTE.info)} ${projTag ? paint(projTag, PALETTE.inkMuted) : ""}${nameHl}${wtTag ? paint(wtTag, PALETTE.info) : ""}`;
 			const right = `${t.isCurrent ? paint("current · ", PALETTE.accent) : ""}${paint(statusRaw, statusColor)} `;
@@ -470,6 +470,7 @@ export function compositeForkModal(options: {
 	totalWidth: number;
 	termHeight: number;
 	mode?: "create" | "rename" | "new-thread";
+	isThread?: boolean;
 	worktree?: boolean;
 	checkpoint?: Checkpoint;
 	targetLabel?: string;
@@ -486,6 +487,7 @@ export function compositeForkModal(options: {
 		totalWidth,
 		termHeight,
 		mode = "create",
+		isThread = false,
 		worktree = false,
 		checkpoint,
 		targetLabel,
@@ -503,7 +505,7 @@ export function compositeForkModal(options: {
 	const isNewThread = mode === "new-thread";
 	const g = getGlyphs();
 	const defaultName = isRename
-		? targetLabel || "Renamed fork"
+		? targetLabel || (isThread ? "Renamed thread" : "Renamed fork")
 		: isNewThread
 			? worktree
 				? "Worktree thread"
@@ -527,13 +529,14 @@ export function compositeForkModal(options: {
 
 	if (!isNewThread) {
 		const sourceLabel = isRename
-			? targetLabel || "Selected fork"
+			? targetLabel || (isThread ? "Selected thread" : "Selected fork")
 			: checkpoint
 				? `${checkpoint.id} · ${checkpoint.title}`
 				: "Current conversation";
+		const renameFieldLabel = isThread ? "Thread" : "Fork";
 		rows.push(
 			fillRow(
-				`   ${paint((isRename ? "Fork" : "From").padEnd(5), PALETTE.inkMuted)} ${paint(sourceLabel, PALETTE.inkMuted)}`,
+				`   ${paint((isRename ? renameFieldLabel : "From").padEnd(6), PALETTE.inkMuted)} ${paint(sourceLabel, PALETTE.inkMuted)}`,
 				"",
 				innerW,
 			),
@@ -582,7 +585,7 @@ export function compositeForkModal(options: {
 				});
 				if (isSel) {
 					const line = fillRow(`         ${item}`, "", innerW);
-					rows.push(`${PALETTE.inverse}${PALETTE.bold}${line}${PALETTE.reset}`);
+					rows.push(paintSelectedRow(line));
 				} else {
 					rows.push(fillRow(`         ${paint(item, PALETTE.inkMuted)}`, "", innerW));
 				}
@@ -634,7 +637,9 @@ export function compositeForkModal(options: {
 
 	const box = renderBoxPane({
 		title: isRename
-			? "Rename Fork (r)"
+			? isThread
+				? "Rename Thread (r)"
+				: "Rename Fork (r)"
 			: isNewThread
 				? worktree
 					? "New Worktree Thread (N)"
@@ -649,7 +654,7 @@ export function compositeForkModal(options: {
 		rightLabel: isRename
 			? "Enter · Esc"
 			: isNewThread
-				? "↑↓ field · Enter · Esc"
+				? "↑↓ field · Tab mode · Enter"
 				: "Tab mode · Enter · Esc",
 		width: modalW,
 		height: modalH,
@@ -698,12 +703,13 @@ export function compositeHelpModal(
 	panelRects?: PanelContentRect[],
 	helpScroll = 0,
 	context?: HelpModalContext,
-): void {
+): { maxScroll: number } {
 	const g = getGlyphs();
 	const wt = isWindowsTerminal();
 	const modalW = Math.min(totalWidth - 4, 76);
 	const innerW = modalW - 2;
 	const keyColW = 21;
+	const descW = Math.max(12, innerW - keyColW - 3);
 	const focus = context?.activeFocus ?? "output";
 	const outputTab = context?.outputTab ?? "transcript";
 	const extTab = context?.extensionsTab ?? "skills";
@@ -712,13 +718,11 @@ export function compositeHelpModal(
 
 	const newlineKey = wt ? "Ctrl+J" : `Shift+${g.returnKey}`;
 	const followUpKey = wt ? "Ctrl+Enter" : "Alt+Enter";
-	const row = (keys: string, desc: string) =>
-		`  ${paint(keys.padEnd(keyColW), PALETTE.ink, PALETTE.bold)}${paint(desc, PALETTE.inkMuted)}`;
 	const heading = (title: string) => `  ${paint(title, PALETTE.accent, PALETTE.bold)}`;
 	const divider = () => paint("─".repeat(innerW), PALETTE.border);
 
 	interface HelpSection {
-		title: string;
+		title?: string;
 		rows: Array<[string, string]>;
 	}
 
@@ -728,7 +732,6 @@ export function compositeHelpModal(
 	if (focus === "session" && hasThreads) {
 		contextLabel = "[1] Threads";
 		contextSection = {
-			title: "Current Pane · [1] Threads",
 			rows: [
 				["j / k · g / G", "Browse threads (live-previews [2] and [4])"],
 				["Shift+J/K · PgUp/Dn", "Scroll page down / up (Ctrl+D / Ctrl+U half-page)"],
@@ -746,7 +749,6 @@ export function compositeHelpModal(
 		contextLabel = isForks ? "[2] Forks" : "[2] Checkpoints";
 		contextSection = isForks
 			? {
-					title: "Current Pane · [2] Forks",
 					rows: [
 						["j / k · g / G", "Browse fork tree (previews in [4])"],
 						["Enter", "Switch to selected fork"],
@@ -756,7 +758,6 @@ export function compositeHelpModal(
 					],
 				}
 			: {
-					title: "Current Pane · [2] Checkpoints",
 					rows: [
 						["j / k · g / G", "Select checkpoint (G jumps to latest & follows live)"],
 						["Enter", "Focus [4] Output for selected checkpoint"],
@@ -789,25 +790,22 @@ export function compositeHelpModal(
 							["a / n", "Enable all / disable all plugins"],
 						];
 		contextSection = {
-			title: `Current Pane · [3] ${tabName}`,
 			rows: [
 				["j / k · g / G", "Move cursor · Ctrl+D / Ctrl+U page"],
 				["h / l · [ / ]", "Switch tab (Skills / Plugins / MCP)"],
 				["/", "Live filter list (Esc clears)"],
 				...extraRows,
-				["b / Ctrl+B", "Collapse or expand [3] Extensions panel"],
 			],
 		};
 	} else if (focus === "output" && outputTab === "diff") {
 		contextLabel = "[4] Diff";
 		contextSection = {
-			title: "Current Pane · [4] Diff",
 			rows: [
 				["j / k · n / p", "Select changed file (or scroll diff when focused)"],
 				["Enter / Esc", "Focus diff viewer / return to file list"],
 				["Shift+J / K", "Scroll full page down / up (Ctrl+D / Ctrl+U half)"],
 				["s", "Toggle diff scope (All Session / Checkpoint)"],
-				["Shift+[ / ]", "Resize diff file list width"],
+				["{ / } · Shift+[ / ]", "Resize diff file list width"],
 				["y", "Copy active diff"],
 				["d · h / l", "Back to Transcript · switch [4] sub-tab"],
 			],
@@ -815,7 +813,6 @@ export function compositeHelpModal(
 	} else if (focus === "output" && outputTab === "context") {
 		contextLabel = "[4] Context";
 		contextSection = {
-			title: "Current Pane · [4] Context",
 			rows: [
 				["j / k · g / G", "Select context usage bar"],
 				["Enter / Space", "Drill into selected group"],
@@ -828,7 +825,6 @@ export function compositeHelpModal(
 	} else if (focus === "prompt") {
 		contextLabel = "Prompt";
 		contextSection = {
-			title: "Current Pane · Prompt & Fuzzy Commands",
 			rows: [
 				["Enter", "Submit prompt (or steer while streaming)"],
 				[followUpKey, "Queue follow-up message while streaming"],
@@ -852,11 +848,10 @@ export function compositeHelpModal(
 						: "Transcript";
 		contextLabel = `[4] ${outName}`;
 		contextSection = {
-			title: `Current Pane · [4] ${outName}`,
 			rows: [
 				["j / k · g / G", "Move cursor or scroll · jump to top / bottom"],
 				["Shift+J / K", "Scroll full page down / up (Ctrl+D / Ctrl+U half)"],
-				["h / l · [ / ]", "Switch tab (Transcript / Tools / Thinking / Context / Raw / Diff)"],
+				["h / l · [ / ]", "Switch tab (Transcript / Diff / Tools / Thinking / Context / Raw)"],
 				["r / d / c", "Toggle Raw / Diff / Context tab"],
 				...(outputTab === "tools" ? ([["Space / Enter", "Expand or collapse tool outputs"]] as Array<[string, string]>) : []),
 				["y", "Copy active output or mouse selection"],
@@ -883,12 +878,11 @@ export function compositeHelpModal(
 	sections.push({
 		title: "Global Navigation & Layout",
 		rows: [
-			["1 · 2 · 3 · 4", "Focus Threads / Checkpoints / Extensions / Output"],
+			["1 · 2 · 3 · 4", hasThreads ? "Focus Threads / Checkpoints / Extensions / Output" : "Focus Status / Checkpoints / Extensions / Output"],
 			["Tab / Shift+Tab", "Cycle focus across panes"],
 			["i / a / o · /", "Focus Prompt box · start slash command"],
 			["Ctrl+P", "Jump to Checkpoint"],
-			["Shift+[ / ]", "Resize sidebar or diff file list width"],
-			["b / Ctrl+B", "Collapse or expand [3] Extensions"],
+			["{ / } · Shift+[ / ]", "Resize sidebar or diff file list width"],
 			["z / q / Ctrl+\\", "Toggle Zen mode (hide sidebar)"],
 			["Q / Alt+L", "Disable LazyPi overlay (native Pi TUI)"],
 			["R", "Refresh skills, plugins, git, threads & checkpoints"],
@@ -911,15 +905,22 @@ export function compositeHelpModal(
 	}
 
 	const lines: string[] = [];
+	const contIndent = " ".repeat(2 + keyColW);
 	for (let sIdx = 0; sIdx < sections.length; sIdx++) {
 		const sec = sections[sIdx]!;
 		if (sIdx > 0) {
 			lines.push("");
 			lines.push(divider());
 		}
-		lines.push(heading(sec.title));
+		if (sec.title) lines.push(heading(sec.title));
 		for (const [k, d] of sec.rows) {
-			lines.push(row(k, d));
+			const wrapped = wrapPlain(d, descW);
+			lines.push(
+				`  ${paint(k.padEnd(keyColW), PALETTE.ink, PALETTE.bold)}${paint(wrapped[0] ?? "", PALETTE.inkMuted)}`,
+			);
+			for (let wIdx = 1; wIdx < wrapped.length; wIdx++) {
+				lines.push(`${contIndent}${paint(wrapped[wIdx]!, PALETTE.inkMuted)}`);
+			}
 		}
 	}
 
@@ -961,4 +962,5 @@ export function compositeHelpModal(
 			screen[r] = compositeTuiLine(screen[r]!, box[i]!, startCol, modalW, totalWidth);
 		}
 	}
+	return { maxScroll };
 }

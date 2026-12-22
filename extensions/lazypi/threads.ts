@@ -33,8 +33,12 @@ export interface ThreadUiSyncState {
 	lastVisitedPath?: string;
 	/** Target thread sessionPath receiving focus */
 	targetSessionPath?: string;
+	/** Target Herdr pane_id receiving focus (used when delegating [1] to the tab leader) */
+	targetPaneId?: string;
 	/** Focused LazyPi pane at handoff time */
 	activeFocus?: "session" | "checkpoints" | "extensions" | "output" | "prompt";
+	/** Explicit handoff intent so Enter activation never accidentally keeps [1] focused */
+	sourceAction?: "activate" | "focus-threads";
 	/** Global vs Project vs History filter in [1] Threads */
 	threadFilter?: ThreadFilter;
 	/** Collapsed project / parent thread keys */
@@ -235,7 +239,12 @@ export function loadThreadStore(storePath = resolveThreadsStorePath()): Persiste
 				? {
 						lastVisitedPath: rawSync.lastVisitedPath ? normalizeThreadPath(rawSync.lastVisitedPath) : undefined,
 						targetSessionPath: rawSync.targetSessionPath ? normalizeThreadPath(rawSync.targetSessionPath) : undefined,
+						targetPaneId: typeof rawSync.targetPaneId === "string" && rawSync.targetPaneId.trim() ? rawSync.targetPaneId.trim() : undefined,
 						activeFocus: rawSync.activeFocus,
+						sourceAction:
+							rawSync.sourceAction === "activate" || rawSync.sourceAction === "focus-threads"
+								? rawSync.sourceAction
+								: undefined,
 						threadFilter: normalizeThreadFilter(rawSync.threadFilter),
 						collapsedPaths: Array.isArray(rawSync.collapsedPaths)
 							? rawSync.collapsedPaths.map((p) => normalizeCollapseKey(String(p))).filter(Boolean)
@@ -335,6 +344,7 @@ export function writeThreadUiSync(
 		...sync,
 		lastVisitedPath: sync.lastVisitedPath ? normalizeThreadPath(sync.lastVisitedPath) : undefined,
 		targetSessionPath: sync.targetSessionPath ? normalizeThreadPath(sync.targetSessionPath) : undefined,
+		targetPaneId: sync.targetPaneId?.trim() || undefined,
 		threadFilter: sync.threadFilter ? normalizeThreadFilter(sync.threadFilter) : undefined,
 		collapsedPaths: sync.collapsedPaths?.map((p) => normalizeCollapseKey(p)).filter(Boolean),
 	};
@@ -2078,6 +2088,122 @@ export function getBulkResolvableChildThreads(
 			n.status !== "working" &&
 			n.status !== "blocked",
 	);
+}
+
+export interface SubagentRuntimeInfo {
+	isSubagent: boolean;
+	subagentId?: string;
+	depth: number;
+}
+
+/**
+ * Detects whether this Pi process was spawned as a delegated subagent child
+ * (pi-herdr-agents exports PI_SUBAGENT_ID and PI_SUBAGENT_DEPTH > 0).
+ */
+export function detectSubagentContext(env: NodeJS.ProcessEnv = process.env): SubagentRuntimeInfo {
+	const subagentId = env.PI_SUBAGENT_ID?.trim() || undefined;
+	const rawDepth = env.PI_SUBAGENT_DEPTH?.trim();
+	const depth = rawDepth !== undefined && /^\d+$/.test(rawDepth) ? Number.parseInt(rawDepth, 10) : 0;
+	return {
+		isSubagent: Boolean(subagentId) || depth > 0,
+		subagentId,
+		depth,
+	};
+}
+
+export interface SharedThreadsLeaderInfo {
+	/** True when this pane owns rendering [1] Threads (solo pane, tab leader, or outside Herdr). */
+	isLeader: boolean;
+	/** Number of Pi/agent panes sharing this Herdr tab (1 when solo or outside Herdr). */
+	siblingPaneCount: number;
+	/** Pane ID of the tab leader owning [1] Threads. */
+	leaderPaneId?: string;
+	/** Herdr tab ID shared by sibling panes. */
+	tabId?: string;
+	/** Herdr workspace ID containing the tab. */
+	workspaceId?: string;
+	/** Session path of the tab leader when available. */
+	leaderSessionPath?: string;
+}
+
+/**
+ * Deterministically elects a single [1] Threads tab leader per Herdr tab so split panes
+ * share one [1] panel instead of duplicating [1] in every side-by-side pane.
+ * Non-Pi shell panes in the same tab are ignored. Non-subagent/shallowest panes always win.
+ */
+export function resolveSharedThreadsLeader(
+	snapshot: HerdrSnapshot | null | undefined,
+	currentPaneId: string | undefined,
+	allNodes?: readonly ThreadNode[],
+): SharedThreadsLeaderInfo {
+	const curPane = currentPaneId?.trim();
+	if (!snapshot || !curPane) {
+		return { isLeader: true, siblingPaneCount: 1 };
+	}
+	const myPane = snapshot.panes.find((p) => p.pane_id === curPane);
+	if (!myPane?.tab_id) {
+		return { isLeader: true, siblingPaneCount: 1 };
+	}
+
+	const nodeByPaneId = new Map<string, ThreadNode>();
+	if (allNodes) {
+		for (const n of allNodes) {
+			if (n.kind !== "project" && n.paneId && !nodeByPaneId.has(n.paneId)) {
+				nodeByPaneId.set(n.paneId, n);
+			}
+		}
+	}
+
+	const isPiPane = (p: HerdrPaneSnapshot): boolean =>
+		p.pane_id === curPane ||
+		Boolean(p.agent) ||
+		Boolean(p.agent_session?.value) ||
+		nodeByPaneId.has(p.pane_id);
+
+	const piTabPanes = snapshot.panes
+		.map((pane, idx) => ({ pane, idx }))
+		.filter(({ pane }) => pane.tab_id === myPane.tab_id && isPiPane(pane));
+
+	if (piTabPanes.length <= 1) {
+		const selfNode = nodeByPaneId.get(curPane);
+		return {
+			isLeader: true,
+			siblingPaneCount: 1,
+			leaderPaneId: curPane,
+			tabId: myPane.tab_id,
+			workspaceId: myPane.workspace_id,
+			leaderSessionPath: normalizeThreadPath(myPane.agent_session?.value) || selfNode?.sessionPath,
+		};
+	}
+
+	const kindRank = (paneId: string): number => {
+		const kind = nodeByPaneId.get(paneId)?.kind;
+		if (kind === "main") return 0;
+		if (kind === "fork") return 1;
+		if (kind === "subagent") return 3;
+		return 2;
+	};
+
+	piTabPanes.sort((a, b) => {
+		const ra = kindRank(a.pane.pane_id);
+		const rb = kindRank(b.pane.pane_id);
+		if (ra !== rb) return ra - rb;
+		const da = nodeByPaneId.get(a.pane.pane_id)?.depth ?? 0;
+		const db = nodeByPaneId.get(b.pane.pane_id)?.depth ?? 0;
+		if (da !== db) return da - db;
+		return a.idx - b.idx;
+	});
+
+	const leader = piTabPanes[0]!.pane;
+	const leaderNode = nodeByPaneId.get(leader.pane_id);
+	return {
+		isLeader: leader.pane_id === curPane,
+		siblingPaneCount: piTabPanes.length,
+		leaderPaneId: leader.pane_id,
+		tabId: myPane.tab_id,
+		workspaceId: myPane.workspace_id,
+		leaderSessionPath: normalizeThreadPath(leader.agent_session?.value) || leaderNode?.sessionPath,
+	};
 }
 
 export interface ThreadAttentionCounts {

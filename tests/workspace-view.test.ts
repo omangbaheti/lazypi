@@ -152,6 +152,7 @@ function makeHarness(cols = 140, rows = 36) {
 
 	return {
 		view,
+		checkpoints,
 		skills,
 		plugins,
 		getZenToggles: () => zenToggles,
@@ -213,13 +214,16 @@ test("vim keys navigate checkpoints, collapse/uncollapse refreshes [3], and /neo
 	view.handleInput("j"); // move down to newer c02
 	assert.equal(view.getSelectedCheckpointId(), "c02");
 
-	// Collapse and uncollapse [3] Skills & Plugins -> must trigger refresh on uncollapse!
+	// b / Ctrl+B no longer toggles [3] Extensions; focus alone expands and collapses [3]
+	assert.equal(view.isExtensionsEffectivelyCollapsed(), true);
 	view.handleInput("b");
-	assert.equal(view.isExtensionsCollapsed(), true);
+	view.handleInput("\x02");
+	assert.equal(view.isExtensionsEffectivelyCollapsed(), true);
 	assert.equal(getRefreshCalls(), 0);
-	view.handleInput("b");
-	assert.equal(view.isExtensionsCollapsed(), false);
-	assert.equal(getRefreshCalls(), 1);
+	view.handleInput("3");
+	assert.equal(view.isExtensionsEffectivelyCollapsed(), false);
+	view.handleInput("2");
+	assert.equal(view.isExtensionsEffectivelyCollapsed(), true);
 
 	// Zen mode shortcut 'z'
 	view.handleInput("z");
@@ -329,9 +333,11 @@ test("handles Kitty CSI-u (Alacritty/Ghostty/Kitty) and modifyOtherKeys sequence
 	view.handleInput("\x1b[27;1;106~");
 	assert.equal(view.getSelectedCheckpointId(), "c02");
 
-	// Kitty CSI-u 'b' (\x1b[98u) collapses [3]
-	view.handleInput("\x1b[98u");
-	assert.equal(view.isExtensionsCollapsed(), true);
+	// Kitty CSI-u '3' (\x1b[51u) focuses/expands [3], '2' (\x1b[50u) returns to [2]
+	view.handleInput("\x1b[51u");
+	assert.equal(view.isExtensionsEffectivelyCollapsed(), false);
+	view.handleInput("\x1b[50u");
+	assert.equal(view.isExtensionsEffectivelyCollapsed(), true);
 
 	// Kitty CSI-u '/' + 'n','e','o' + Enter (\x1b[13u) submits /model gemini-4-neon
 	view.handleInput("\x1b[47u");
@@ -1967,6 +1973,301 @@ test("UI audit regressions: arrowRight badge, border clipping, Context focus/100
 			ctrl: false,
 		});
 		assert.equal(view.isForkModalOpen(), false, "clicking outside Fork modal should close it");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("UX audit fixes: Zen focus, narrow [3] inspector, no b/Ctrl+B, status alerts, MCP scroll, Help wrap/wheel/header, cache hygiene, and [3] filter cursor", () => {
+	const { view, getSubmitted } = makeHarness(140, 34);
+	try {
+		// #2: Zen mode prompt submit and Tab/Shift+Tab never focus invisible sidebar panes
+		view.setZenMode(true);
+		view.focusPane("prompt");
+		view.handleInput("h");
+		view.handleInput("i");
+		// Ctrl+B in prompt now moves cursor left (Emacs backward-char) instead of toggling [3]
+		view.handleInput("\x02");
+		view.handleInput("X");
+		view.handleInput("\r");
+		assert.equal(getSubmitted()[0], "hXi", "Ctrl+B in prompt must move cursor left, not collapse [3]");
+		assert.equal(view.getActiveFocus(), "output", "Zen submit must focus output, not hidden checkpoints");
+		view.handleInput("\t");
+		assert.equal(view.getActiveFocus(), "prompt", "Tab in Zen cycles output -> prompt");
+		view.handleInput("\x1b");
+		assert.equal(view.getActiveFocus(), "output", "Esc in Zen blurs prompt -> output");
+		view.handleInput("\x1b[Z");
+		assert.equal(view.getActiveFocus(), "prompt", "Shift+Tab in Zen cycles output -> prompt");
+		view.handleInput("\x1b");
+		assert.equal(view.getActiveFocus(), "output");
+		view.setZenMode(false);
+
+		// Removed b / Ctrl+B: no '· b' hint in [3] and no 'b / Ctrl+B' in Help
+		view.focusPane("checkpoints");
+		const widePlain = stripAnsi(view.render(120).join("\n"));
+		assert.equal(widePlain.includes("· b"), false, "collapsed [3] must not advertise removed b shortcut");
+
+		// #9 + Help duplicate header removal: no 'Current Pane ·', wraps cleanly at narrow width, clamps scroll, intercepts wheel
+		view.focusPane("output");
+		view.handleInput("?");
+		const helpWide = stripAnsi(view.render(120).join("\n"));
+		assert.ok(helpWide.includes("Keybindings · [4] Transcript"));
+		assert.equal(helpWide.includes("Current Pane ·"), false, "Help modal must not duplicate pane title");
+		assert.equal(helpWide.includes("b / Ctrl+B"), false, "Help modal must not list removed b / Ctrl+B");
+		assert.ok(
+			helpWide.includes("Transcript / Diff / Tools / Thinking") && helpWide.includes("Context / Raw)"),
+			"Help [4] tab list must wrap intact and match actual OUTPUT_TABS order",
+		);
+
+		// Narrow Help wraps long descriptions instead of truncating and wheel scrolls Help without scrolling background
+		const helpNarrow = stripAnsi(view.render(52).join("\n"));
+		assert.ok(helpNarrow.includes("Keybindings · [4]"));
+		const outScrollBefore = view.getOutputScroll();
+		const wheelRes = view.handleMouse({
+			type: "wheel",
+			button: "none",
+			x: 25,
+			y: 10,
+			screenX: 25,
+			screenY: 10,
+			width: 52,
+			height: 20,
+			shift: false,
+			alt: false,
+			ctrl: false,
+			wheelDelta: 1,
+		});
+		assert.equal(wheelRes?.handled, true);
+		assert.equal(view.getOutputScroll(), outScrollBefore, "wheel over Help modal must not scroll background output");
+		view.handleInput("\x1b");
+
+		// #3: Narrow (<76 cols) [3] Extensions Enter renders inspector full-width and Esc returns to list
+		view.focusPane("extensions");
+		view.render(64);
+		view.handleInput("\r");
+		assert.equal(view.isExtInspectorFocused(), true);
+		const narrowInspector = stripAnsi(view.render(64).join("\n"));
+		assert.ok(
+			narrowInspector.includes("diagnosing-bugs") && narrowInspector.includes("SKILL.md"),
+			"narrow mode Enter in [3] must render full-width inspector",
+		);
+		view.handleInput("\x1b");
+		assert.equal(view.isExtInspectorFocused(), false);
+
+		// #17: [3] '/' live filter shows typing distinction (Esc hint) while active and clears hint on Enter
+		view.handleInput("/");
+		view.handleInput("d");
+		const filterTyping = stripAnsi(view.render(120).join("\n"));
+		assert.ok(filterTyping.includes("· Esc"), "active [3] filter mode should show Esc hint");
+		view.handleInput("\r");
+		const filterApplied = stripAnsi(view.render(120).join("\n"));
+		assert.equal(filterApplied.includes("· Esc"), false, "applied [3] filter should drop typing Esc hint");
+		view.handleInput("\x1b");
+
+		// #5: Status bar toast appears at front without being pushed off behind cwd
+		view.showToast("Important alert toast");
+		const narrowStatus = stripAnsi(view.render(54).slice(-2)[0] ?? "");
+		assert.ok(narrowStatus.includes("Important alert"), "toast must stay visible on narrow status bar");
+		assert.ok(narrowStatus.includes("z Zen"), "z Zen button must remain visible on narrow status bar");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("UX audit fixes: cold Context hides false 0% cache, warm bust uses !, and MCP/skill overrides emit prefix mutations + MCP inspector wheel", () => {
+	const checkpoints = new CheckpointStore();
+	const mutations: string[] = [];
+	const mcpTools = [
+		{ name: "search_a", enabled: true },
+		{ name: "search_b", enabled: true },
+		{ name: "search_c", enabled: true },
+	];
+	const extensions = {
+		getSkills: () => [
+			{
+				name: "my-skill",
+				description: "Test skill",
+				scope: "global" as const,
+				enabled: true,
+				state: "enabled" as const,
+				stateSource: "project" as const,
+			},
+		],
+		getPlugins: () => [],
+		getMcpServers: () => [
+			{
+				name: "srv1",
+				enabled: true,
+				connected: true,
+				exposure: "codemode" as const,
+				tools: mcpTools,
+			},
+		],
+		getCounts: () => ({
+			enabledSkills: 1,
+			totalSkills: 1,
+			enabledPlugins: 0,
+			totalPlugins: 0,
+			enabledMcpServers: 1,
+			totalMcpServers: 1,
+		}),
+		getPendingChangeCount: () => 0,
+		toggleSkill: () => ({ ok: true, message: "Toggled skill" }),
+		unsetSkillOverride: () => ({ ok: true, message: "Reset override" }),
+		cycleMcpServerExposure: () => ({ ok: true, message: "Exposure -> direct" }),
+		toggleMcpTool: () => ({ ok: true, message: "Toggled tool" }),
+		setAllSkills: () => {},
+		setAllPlugins: () => {},
+	} as unknown as ExtensionsManager;
+
+	let isWarm = false;
+	const view = new LazyPiWorkspaceView({
+		tui: { requestRender() {}, terminal: { rows: 32, columns: 120 } } as unknown as TUI,
+		checkpoints,
+		extensions,
+		fuzzyEngine: new FuzzyCommandEngine(),
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			onPrefixMutated: (reason) => mutations.push(reason),
+			getSessionMeta: () => ({
+				cwd: "/tmp/proj",
+				cwdLabel: "proj",
+				modelLabel: "claude-sonnet",
+				thinkingLevel: "medium",
+				contextLabel: "1k/200k",
+				costLabel: "$0.00",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+				cacheSummary: {
+					turnCount: isWarm ? 2 : 0,
+					totalCacheRead: isWarm ? 5000 : 0,
+					totalCacheWrite: isWarm ? 1000 : 0,
+					totalInput: isWarm ? 6000 : 0,
+					hitRate: isWarm ? 0.83 : 0,
+					lastHitRate: isWarm ? 0.83 : 0,
+					lastTurnMissed: false,
+					breakCount: 0,
+					estimatedSavingsUsd: 0,
+					isWarm,
+					pendingPrefixBustReason: "toggled skill",
+				},
+			}),
+			getContextSnapshot: () => ({
+				contextWindow: 200_000,
+				usedTokens: 1000,
+				categories: [{ id: "sys", label: "System", tokens: 1000, color: "\x1b[36m" }],
+				cacheSummary: {
+					turnCount: isWarm ? 2 : 0,
+					totalCacheRead: isWarm ? 5000 : 0,
+					totalCacheWrite: isWarm ? 1000 : 0,
+					totalInput: isWarm ? 6000 : 0,
+					hitRate: isWarm ? 0.83 : 0,
+					lastHitRate: isWarm ? 0.83 : 0,
+					lastTurnMissed: false,
+					breakCount: 0,
+					estimatedSavingsUsd: 0,
+					isWarm,
+					pendingPrefixBustReason: "toggled skill",
+				},
+			}),
+		},
+	});
+	try {
+		// #10 cold session: Context tab must NOT show false "Cache 0% hit"
+		view.selectOutputTab("context");
+		const coldCtx = stripAnsi(view.render(120).join("\n"));
+		assert.equal(coldCtx.includes("Cache 0% hit"), false, "cold session must not show false Cache 0% hit");
+
+		// #10 warm session: Context banner and toast use WT-safe '!' instead of '⚠'
+		isWarm = true;
+		view.onCheckpointsChanged();
+		const warmCtx = stripAnsi(view.render(120).join("\n"));
+		assert.ok(warmCtx.includes("! Prefix cache will re-warm next turn"));
+		assert.equal(warmCtx.includes("⚠"), false, "must not emit ⚠ emoji");
+
+		// #10 all 4 prefix-mutation paths: 'u' unset override, 'e' MCP exposure, Tab on MCP tool
+		view.selectExtensionsTab("skills");
+		view.handleInput("u");
+		assert.ok(mutations.some((m) => m.includes("reset skill override")));
+		const toastFrame = stripAnsi(view.render(120).join("\n"));
+		assert.ok(toastFrame.includes("! busts prompt cache"));
+		assert.equal(toastFrame.includes("⚠"), false);
+
+		view.selectExtensionsTab("mcp");
+		view.handleInput("e");
+		assert.ok(mutations.some((m) => m.includes("changed MCP exposure")));
+
+		// #8: MCP inspector Shift+J and wheel scroll mcpToolCursor, and Tab toggles MCP tool with prefix mutation
+		view.render(120);
+		view.handleInput("\r"); // focus MCP inspector
+		view.handleInput("\t"); // toggle search_a
+		assert.ok(mutations.some((m) => m.includes("toggled MCP tool srv1:search_a")));
+		view.handleMouse({
+			type: "wheel",
+			button: "none",
+			x: 90,
+			y: 10,
+			screenX: 90,
+			screenY: 10,
+			width: 120,
+			height: 32,
+			shift: false,
+			alt: false,
+			ctrl: false,
+			wheelDelta: 1,
+		});
+		view.handleInput("\t"); // now on search_b!
+		assert.ok(mutations.some((m) => m.includes("toggled MCP tool srv1:search_b")));
+	} finally {
+		view.dispose();
+	}
+});
+
+test("UX audit items 1, 7, and 19: paintSelectedRow survives truncation, tab bars adapt cleanly without clipping, and QuickJump shows sel/total counter", () => {
+	const { view, checkpoints } = makeHarness(90, 24);
+	try {
+		// Item #1: truncated selected checkpoint keeps inverse+bold active after ellipsis
+		checkpoints.onUserPrompt("Aleksandra Wisniewska-Kowalska super long checkpoint title that definitely truncates");
+		checkpoints.onAgentEnd();
+		view.onCheckpointsChanged();
+		view.focusPane("checkpoints");
+		const rawLines = view.render(90);
+		const selLine = rawLines.find((l) => l.includes("Aleksandra")) ?? "";
+		const ellipIdx = selLine.indexOf("…");
+		assert.ok(ellipIdx > 0, "long checkpoint title should truncate with ellipsis");
+		const afterEllip = selLine.slice(ellipIdx);
+		assert.ok(
+			afterEllip.includes("\x1b[7m\x1b[1m"),
+			"paintSelectedRow must re-apply inverse+bold after truncateToWidth reset",
+		);
+
+		// Item #7: 90x24 and 38x20 tab bars shorten cleanly without clipping tabs with '…'
+		const top90 = stripAnsi(rawLines[0] ?? "");
+		assert.equal(top90.includes("…"), false, `90-col pane headers must shorten instead of truncating: ${top90}`);
+
+		const narrow38 = view.render(38);
+		const top38 = stripAnsi(narrow38[0] ?? "");
+		assert.equal(top38.includes("…"), false, `38-col narrow tab bar must fit without ellipsis: ${top38}`);
+		assert.ok(top38.includes("[4]"), "38-col narrow tab bar must still expose [4]");
+
+		// Item #7: Subagent Zen 60x24 fits all output tabs without truncating Raw
+		view.setZenMode(true);
+		const zen60 = stripAnsi(view.render(60)[0] ?? "");
+		assert.equal(zen60.includes("…"), false, `60-col Zen tab bar must not clip tabs: ${zen60}`);
+		view.setZenMode(false);
+
+		// Item #19: QuickJump shows sel/total counter (1/3) instead of just total (3)
+		view.handleInput("\x10"); // Ctrl+P
+		const qjFrame = stripAnsi(view.render(90).join("\n"));
+		assert.ok(qjFrame.includes("1/3"), "QuickJump modal should show sel/total match counter");
+		view.handleInput("\x1b");
 	} finally {
 		view.dispose();
 	}

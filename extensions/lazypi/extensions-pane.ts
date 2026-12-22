@@ -1,5 +1,5 @@
 import { fuzzyMatch, truncateToWidth } from "@earendil-works/pi-tui";
-import { PALETTE, fillRow, padRight, paint, renderBoxPane, wrapPlain } from "./ansi.ts";
+import { PALETTE, fillRow, padRight, paint, paintSelectedRow, renderBoxPane, renderInputText, wrapPlain } from "./ansi.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
 import { formatMcpExposureShort } from "./mcp-store.ts";
@@ -165,6 +165,7 @@ export function renderExtensionsPane(options: {
 	extScroll: number;
 	extFilterMode: boolean;
 	extFilterQuery: string;
+	cursorVisible?: boolean;
 	scopeMode: SkillConfigScope;
 	sortMode: SkillSortMode;
 	mcpScopeMode?: SkillConfigScope;
@@ -184,6 +185,7 @@ export function renderExtensionsPane(options: {
 		extItems,
 		extFilterMode,
 		extFilterQuery,
+		cursorVisible = true,
 		scopeMode,
 		sortMode,
 		mcpScopeMode = "global",
@@ -205,7 +207,7 @@ export function renderExtensionsPane(options: {
 		return {
 			lines: renderBoxPane({
 				title: `${getGlyphs().caretRight} [3] Skills · Plugins · MCP`,
-				rightLabel: `${counts.enabledSkills}/${counts.totalSkills} · b`,
+				rightLabel: `${counts.enabledSkills}/${counts.totalSkills}`,
 				width,
 				height: 1,
 				focused: false,
@@ -262,15 +264,6 @@ export function renderExtensionsPane(options: {
 		height: 1,
 		action: { type: "select_ext_tab", tab: "mcp" },
 	});
-	if (collapsible) {
-		hitRegions.push({
-			x: ox + Math.max(0, width - 8),
-			y: startY,
-			width: 8,
-			height: 1,
-			action: { type: "toggle_ext_collapse" },
-		});
-	}
 
 	const extInnerW = width - 2;
 	const extBody: string[] = [];
@@ -370,11 +363,14 @@ export function renderExtensionsPane(options: {
 	}
 
 	if (extFilterMode || extFilterQuery) {
-		const filterText = extFilterQuery || "filter…";
+		const slash = extFilterMode
+			? paint("/", PALETTE.accent, PALETTE.bold)
+			: paint("/", PALETTE.inkMuted);
+		const rightMeta = extFilterMode ? `${extItems.length} · Esc ` : `${extItems.length} `;
 		extBody.push(
 			fillRow(
-				` ${paint("/", PALETTE.accent, PALETTE.bold)} ${paint(filterText, extFilterQuery ? PALETTE.ink : PALETTE.inkMuted)}`,
-				paint(`${extItems.length} `, PALETTE.inkMuted),
+				` ${slash} ${renderInputText(extFilterQuery, "filter…", extFilterMode, cursorVisible)}`,
+				paint(rightMeta, PALETTE.inkMuted),
 				extInnerW,
 			),
 		);
@@ -472,7 +468,7 @@ export function renderExtensionsPane(options: {
 				const fitted = rightPlain
 					? fillRow(leftPlain, rightPlain, extInnerW)
 					: padRight(truncateToWidth(leftPlain, extInnerW, "…"), extInnerW);
-				extBody.push(`${PALETTE.inverse}${PALETTE.bold}${fitted}${PALETTE.reset}`);
+				extBody.push(paintSelectedRow(fitted));
 			} else {
 				const glyphStyled =
 					state === "enabled"
@@ -547,7 +543,7 @@ export function renderExtensionsPane(options: {
 					extInnerW >= 22
 						? fillRow(leftPlain, rightPlain, extInnerW)
 						: padRight(truncateToWidth(leftPlain, extInnerW, "…"), extInnerW);
-				extBody.push(`${PALETTE.inverse}${PALETTE.bold}${fitted}${PALETTE.reset}`);
+				extBody.push(paintSelectedRow(fitted));
 			} else {
 				const glyphStyled = !item.enabled
 					? paint(glyphPlain, PALETTE.danger)
@@ -593,6 +589,7 @@ export function renderExtensionsPane(options: {
 		if (extCursor >= extScroll + listSpace) {
 			extScroll = extCursor - listSpace + 1;
 		}
+		extScroll = Math.max(0, Math.min(extScroll, Math.max(0, extItems.length - listSpace)));
 		for (let i = 0; i < listSpace; i++) {
 			const realIdx = extScroll + i;
 			const item = extItems[realIdx];
@@ -604,7 +601,7 @@ export function renderExtensionsPane(options: {
 			if (isCur) {
 				const rawLine = ` ${glyphPlain} ${item.name}`;
 				const fitted = padRight(truncateToWidth(rawLine, extInnerW, "…"), extInnerW);
-				extBody.push(`${PALETTE.inverse}${PALETTE.bold}${fitted}${PALETTE.reset}`);
+				extBody.push(paintSelectedRow(fitted));
 			} else {
 				const glyphStyled = item.enabled
 					? paint(glyphPlain, PALETTE.success, PALETTE.bold)
@@ -641,7 +638,6 @@ export function renderExtensionsPane(options: {
 		lines: renderBoxPane({
 			title: "[3] Skills · Plugins · MCP",
 			titleRich,
-			rightLabel: collapsible ? "b" : undefined,
 			bottomRight: counter ? paint(counter, isFocused ? PALETTE.accent : PALETTE.inkMuted) : undefined,
 			width,
 			height,
@@ -936,7 +932,7 @@ export function renderExtensionInspector(options: {
 
 			if (isCur) {
 				const row = fillRow(`  ${glyphPlain} ${tool.name}`, rightPlain, innerW);
-				bodyLines.push(`${PALETTE.inverse}${PALETTE.bold}${row}${PALETTE.reset}`);
+				bodyLines.push(paintSelectedRow(row));
 			} else {
 				const glyphStyled = effectiveOn
 					? paint(glyphPlain, PALETTE.success, PALETTE.bold)
@@ -1040,10 +1036,12 @@ export function renderExtensionInspector(options: {
 	return {
 		lines: renderBoxPane({
 			title: `[4] Plugin${full ? ` · ${full.name}` : ""}`,
-			bottomRight: pluginPct ? paint(pluginPct, PALETTE.inkMuted) : undefined,
+			bottomRight: pluginPct
+				? paint(pluginPct, options.extInspectorFocused ? PALETTE.accent : PALETTE.inkMuted)
+				: undefined,
 			width,
 			height,
-			focused: false,
+			focused: options.extInspectorFocused,
 			lines: visiblePluginLines,
 		}),
 		extInspectorScroll: pluginScroll,
