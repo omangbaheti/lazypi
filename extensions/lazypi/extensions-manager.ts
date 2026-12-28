@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import {
 	DefaultPackageManager,
 	type ExtensionAPI,
@@ -113,6 +113,264 @@ function normalizePluginMatchKey(raw: string): string {
 	return parsed.name.toLowerCase();
 }
 
+interface CachedSkillFrontmatter {
+	mtimeMs: number;
+	size: number;
+	skills: Array<{
+		name: string;
+		description: string;
+		filePath: string;
+		disableModelInvocation: boolean;
+	}>;
+}
+
+interface DiskSkillsIndexFile {
+	version: 1;
+	entries: Record<string, CachedSkillFrontmatter>;
+}
+
+const skillFileCache = new Map<string, CachedSkillFrontmatter>();
+const loadedSkillIndexDirs = new Set<string>();
+const toolTokenEstimateCache = new WeakMap<object, number>();
+const SKILLS_INDEX_VERSION = 1;
+
+function resolveSkillsIndexPath(agentDir: string): string {
+	return join(agentDir, ".lazy-cache", "lazypi-skills-index-v1.json");
+}
+
+function ensureSkillsIndexLoaded(agentDir: string): void {
+	if (!agentDir || loadedSkillIndexDirs.has(agentDir)) return;
+	loadedSkillIndexDirs.add(agentDir);
+	const indexPath = resolveSkillsIndexPath(agentDir);
+	if (!existsSync(indexPath)) return;
+	try {
+		const raw = JSON.parse(stripUtf8Bom(readFileSync(indexPath, "utf8"))) as Partial<DiskSkillsIndexFile>;
+		if (raw?.version !== SKILLS_INDEX_VERSION || !raw.entries || typeof raw.entries !== "object") {
+			return;
+		}
+		for (const [k, v] of Object.entries(raw.entries)) {
+			if (
+				!v ||
+				typeof v.mtimeMs !== "number" ||
+				typeof v.size !== "number" ||
+				!Array.isArray(v.skills)
+			) {
+				continue;
+			}
+			if (!skillFileCache.has(k)) skillFileCache.set(k, v);
+		}
+	} catch {
+		// ignore corrupt cache
+	}
+}
+
+function persistSkillsIndex(agentDir: string): void {
+	if (!agentDir) return;
+	const indexPath = resolveSkillsIndexPath(agentDir);
+	const entries: Record<string, CachedSkillFrontmatter> = {};
+	for (const [k, v] of skillFileCache.entries()) {
+		entries[k] = v;
+	}
+	try {
+		mkdirSync(dirname(indexPath), { recursive: true });
+		const tmpPath = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
+		writeFileSync(
+			tmpPath,
+			JSON.stringify({ version: SKILLS_INDEX_VERSION, entries } satisfies DiskSkillsIndexFile),
+			"utf8",
+		);
+		renameSync(tmpPath, indexPath);
+	} catch {
+		// ignore write errors
+	}
+}
+
+function parseSimpleYamlScalar(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return "";
+	if (trimmed === "|" || trimmed === ">" || trimmed === "|-" || trimmed === ">-") return null;
+	if (
+		(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+		(trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+	) {
+		const quote = trimmed[0]!;
+		const inner = trimmed.slice(1, -1);
+		if (quote === "'") return inner.replace(/''/g, "'");
+		try {
+			return JSON.parse(trimmed) as string;
+		} catch {
+			return inner;
+		}
+	}
+	return trimmed;
+}
+
+function tryReadSkillFrontmatterFast(
+	filePath: string,
+): { name: string; description: string; filePath: string; disableModelInvocation: boolean } | null {
+	try {
+		const fd = openSync(filePath, "r");
+		let head = "";
+		try {
+			const buf = Buffer.allocUnsafe(4096);
+			const n = readSync(fd, buf, 0, buf.length, 0);
+			head = stripUtf8Bom(buf.subarray(0, n).toString("utf8"));
+		} finally {
+			closeSync(fd);
+		}
+		const normalized = head.replace(/\r\n?/g, "\n");
+		if (!normalized.startsWith("---\n")) return null;
+		const endIdx = normalized.indexOf("\n---", 4);
+		if (endIdx < 0) return null;
+		const fmLines = normalized.slice(4, endIdx).split("\n");
+
+		let name = "";
+		let description = "";
+		let disableModelInvocation = false;
+		let currentKey = "";
+		let blockScalarMode: "fold" | "literal" | null = null;
+		let blockLines: string[] = [];
+
+		const flushBlockScalar = () => {
+			if (!blockScalarMode || !currentKey) {
+				blockScalarMode = null;
+				blockLines = [];
+				return;
+			}
+			const joined =
+				blockScalarMode === "fold"
+					? blockLines.map((l) => l.trim()).filter(Boolean).join(" ").trim()
+					: blockLines.map((l) => l.trimEnd()).join("\n").trim();
+			if (currentKey === "name") name = joined;
+			else if (currentKey === "description") description = joined;
+			blockScalarMode = null;
+			blockLines = [];
+		};
+
+		for (let i = 0; i < fmLines.length; i++) {
+			const line = fmLines[i]!;
+			if (!line.trim()) {
+				if (blockScalarMode === "literal") blockLines.push("");
+				continue;
+			}
+			if (/^[ \t]/.test(line)) {
+				if (blockScalarMode) {
+					blockLines.push(line);
+					continue;
+				}
+				if (currentKey === "name" || currentKey === "description") {
+					// Plain folded continuation line (e.g. `description:\n  text...`)
+					blockScalarMode = "fold";
+					blockLines.push(line);
+				}
+				continue;
+			}
+			flushBlockScalar();
+			if (line.trimStart().startsWith("#")) continue;
+			const colon = line.indexOf(":");
+			if (colon <= 0) {
+				currentKey = "";
+				continue;
+			}
+			const key = line.slice(0, colon).trim();
+			currentKey = key;
+			const valRaw = line.slice(colon + 1);
+			const valTrim = valRaw.trim();
+			if (key === "name" || key === "description") {
+				if (valTrim === ">" || valTrim === ">-" || valTrim === ">+") {
+					blockScalarMode = "fold";
+					blockLines = [];
+				} else if (valTrim === "|" || valTrim === "|-" || valTrim === "|+") {
+					blockScalarMode = "literal";
+					blockLines = [];
+				} else if (valTrim === "") {
+					// May be followed by indented continuation lines
+					blockScalarMode = "fold";
+					blockLines = [];
+				} else {
+					const parsed = parseSimpleYamlScalar(valRaw);
+					if (parsed === null) return null;
+					if (key === "name") name = parsed.trim();
+					else description = parsed.trim();
+				}
+			} else if (key === "disable-model-invocation" || key === "disableModelInvocation") {
+				const parsed = parseSimpleYamlScalar(valRaw);
+				if (parsed === null) return null;
+				disableModelInvocation = parsed.toLowerCase() === "true";
+			}
+		}
+		flushBlockScalar();
+		if (!name) return null;
+		return {
+			name,
+			description: description || "Pi skill",
+			filePath,
+			disableModelInvocation,
+		};
+	} catch {
+		return null;
+	}
+}
+
+function loadSkillFileCached(
+	filePath: string,
+	cwd: string,
+	agentDir: string,
+): { skills: CachedSkillFrontmatter["skills"]; cacheHit: boolean } {
+	let st: ReturnType<typeof statSync>;
+	try {
+		st = statSync(filePath);
+	} catch {
+		return { skills: [], cacheHit: true };
+	}
+	if (!st.isFile()) {
+		const loaded = loadSkills({ cwd, agentDir, skillPaths: [filePath], includeDefaults: false });
+		return {
+			skills: loaded.skills.map((s) => ({
+				name: s.name,
+				description: s.description || "Pi skill",
+				filePath: s.filePath,
+				disableModelInvocation: Boolean(s.disableModelInvocation),
+			})),
+			cacheHit: true,
+		};
+	}
+	const cached = skillFileCache.get(filePath);
+	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+		return { skills: cached.skills, cacheHit: true };
+	}
+
+	const fast = tryReadSkillFrontmatterFast(filePath);
+	let parsedSkills: CachedSkillFrontmatter["skills"];
+	if (fast) {
+		parsedSkills = [fast];
+	} else {
+		const loaded = loadSkills({ cwd, agentDir, skillPaths: [filePath], includeDefaults: false });
+		parsedSkills = loaded.skills.map((s) => ({
+			name: s.name,
+			description: s.description || "Pi skill",
+			filePath: s.filePath,
+			disableModelInvocation: Boolean(s.disableModelInvocation),
+		}));
+	}
+	skillFileCache.set(filePath, {
+		mtimeMs: st.mtimeMs,
+		size: st.size,
+		skills: parsedSkills,
+	});
+	return { skills: parsedSkills, cacheHit: false };
+}
+
+function estimateToolTokens(tool: { description?: string; parameters?: unknown }): number {
+	const cached = toolTokenEstimateCache.get(tool);
+	if (cached !== undefined) return cached;
+	const approxChars =
+		(tool.description?.length ?? 0) + JSON.stringify(tool.parameters ?? {}).length;
+	const tokens = Math.max(80, Math.round(approxChars / 4));
+	toolTokenEstimateCache.set(tool, tokens);
+	return tokens;
+}
+
 export interface ExtensionsPersistPatch {
 	disabledSkills: string[];
 	disabledPlugins: string[];
@@ -141,6 +399,7 @@ export class ExtensionsManager {
 	private projectSkillStates = new Map<string, SkillInvocationState>();
 	private pendingChanges = 0;
 	private baselineTools: string[] | null = null;
+	private inFlightRefresh: { key: string; promise: Promise<void> } | null = null;
 	private readonly pi: ExtensionAPI;
 	private readonly onPersist: (patch: ExtensionsPersistPatch) => void;
 
@@ -309,10 +568,25 @@ export class ExtensionsManager {
 	/**
 	 * Discovers all skills and plugins using Pi's DefaultPackageManager + SettingsManager + loadSkills,
 	 * loads SuPi v2 global & project skill settings, and resolves extensible color-coded skill groups.
+	 * Deduplicates concurrent in-flight refreshes for the same (cwd, agentDir).
 	 */
 	async refresh(ctx: ExtensionContext): Promise<void> {
 		const agentDir = getAgentDir();
 		const cwd = ctx.cwd;
+		const key = `${cwd}\0${agentDir}`;
+		if (this.inFlightRefresh && this.inFlightRefresh.key === key) {
+			return this.inFlightRefresh.promise;
+		}
+		const promise = this.runRefresh(cwd, agentDir).finally(() => {
+			if (this.inFlightRefresh?.promise === promise) {
+				this.inFlightRefresh = null;
+			}
+		});
+		this.inFlightRefresh = { key, promise };
+		return promise;
+	}
+
+	private async runRefresh(cwd: string, agentDir: string): Promise<void> {
 		this.lastCwd = cwd;
 		this.lastAgentDir = agentDir;
 
@@ -343,13 +617,13 @@ export class ExtensionsManager {
 			const key = normalizePluginMatchKey(src);
 			const bucket = toolsByKey.get(key) ?? { names: [], tokens: 0 };
 			bucket.names.push(tool.name);
-			const approxChars =
-				(tool.description?.length ?? 0) + JSON.stringify(tool.parameters ?? {}).length;
-			bucket.tokens += Math.max(80, Math.round(approxChars / 4));
+			bucket.tokens += estimateToolTokens(tool);
 			toolsByKey.set(key, bucket);
 		}
 
 		// 2. Discover configured packages & resolved skill paths via DefaultPackageManager
+		ensureSkillsIndexLoaded(agentDir);
+		let skillsIndexDirty = false;
 		try {
 			const settingsManager = SettingsManager.create(cwd, agentDir);
 			const pkgManager = new DefaultPackageManager({
@@ -393,13 +667,16 @@ export class ExtensionsManager {
 			}
 
 			const resolved = await pkgManager.resolve(async () => "skip");
+			let batchStart = Date.now();
 			for (const res of resolved.skills) {
-				const loaded = loadSkills({
-					cwd,
-					agentDir,
-					skillPaths: [res.path],
-					includeDefaults: false,
-				});
+				const loaded = loadSkillFileCached(res.path, cwd, agentDir);
+				if (!loaded.cacheHit) {
+					skillsIndexDirty = true;
+					if (Date.now() - batchStart >= 12) {
+						await new Promise<void>((r) => setImmediate(r));
+						batchStart = Date.now();
+					}
+				}
 				for (const skill of loaded.skills) {
 					if (rawSkills.has(skill.name)) continue;
 					const scope: ManagedSkill["scope"] =
@@ -419,6 +696,9 @@ export class ExtensionsManager {
 						canPersistToSettings: true,
 					});
 				}
+			}
+			if (skillsIndexDirty) {
+				persistSkillsIndex(agentDir);
 			}
 		} catch {
 			// Fallback gracefully if settings/package manager throws

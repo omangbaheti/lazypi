@@ -2,6 +2,7 @@ import { basename, resolve } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import { CheckpointStore } from "./checkpoints.ts";
 import { normalizeWslPath } from "./terminal.ts";
+import { scanSessionsInDir } from "./threads.ts";
 import type { Checkpoint, ForkTreeNode } from "./types.ts";
 
 function normalizeSessionPath(p: string | undefined): string {
@@ -190,7 +191,9 @@ export async function listForkTreeForSession(options: {
 	currentSessionName?: string;
 }): Promise<ForkTreeNode[]> {
 	try {
-		const sessions = await SessionManager.list(options.cwd, options.sessionDir);
+		const sessions = options.sessionDir
+			? await scanSessionsInDir(options.sessionDir)
+			: await SessionManager.list(options.cwd, options.sessionDir);
 		return buildForkTree(sessions, {
 			currentSessionFile: options.currentSessionFile,
 			currentSessionId: options.currentSessionId,

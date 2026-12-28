@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveAgentDir } from "./persistence.ts";
 import { normalizeLineEndings, stripUtf8Bom } from "./terminal.ts";
@@ -263,6 +263,8 @@ export interface SubagentPresetStoreOptions {
 	cwd?: string;
 	agentDir?: string;
 	defaultScope?: PresetConfigScope;
+	/** Skip eager disk reads in constructor; loads lazily on first reload/access. */
+	lazy?: boolean;
 }
 
 /**
@@ -277,16 +279,31 @@ export class SubagentPresetStore {
 	private globalPresets: SubagentPreset[] = [];
 	private projectPresets: SubagentPreset[] = [];
 	private mergedPresets: SubagentPreset[] = [];
+	private loaded = false;
+	private lastGlobalSig = "";
+	private lastProjectSig = "";
 
 	constructor(options: SubagentPresetStoreOptions = {}) {
 		this.cwd = options.cwd ?? "";
 		this.agentDir = options.agentDir;
 		this.defaultScope = options.defaultScope ?? "project";
-		this.reload();
+		if (!options.lazy) {
+			this.reload();
+		}
+	}
+
+	private fileSig(filePath: string | undefined): string {
+		if (!filePath) return "none";
+		try {
+			const st = statSync(filePath);
+			return `${filePath}:${st.mtimeMs}:${st.size}`;
+		} catch {
+			return `${filePath}:missing`;
+		}
 	}
 
 	setCwd(cwd: string): void {
-		if (cwd === this.cwd) return;
+		if (cwd === this.cwd && this.loaded) return;
 		this.cwd = cwd;
 		this.reload();
 	}
@@ -303,6 +320,14 @@ export class SubagentPresetStore {
 			this.cwd = nextCwd;
 		}
 		const { globalPath, projectPath } = this.getScopePaths();
+		const gSig = this.fileSig(globalPath);
+		const pSig = this.fileSig(projectPath);
+		if (this.loaded && gSig === this.lastGlobalSig && pSig === this.lastProjectSig) {
+			return this.mergedPresets;
+		}
+		this.lastGlobalSig = gSig;
+		this.lastProjectSig = pSig;
+		this.loaded = true;
 		this.globalPresets = loadPresetsFile(globalPath, "global");
 		this.projectPresets = projectPath ? loadPresetsFile(projectPath, "project") : [];
 
@@ -320,10 +345,12 @@ export class SubagentPresetStore {
 	}
 
 	getAll(): readonly SubagentPreset[] {
+		if (!this.loaded) this.reload();
 		return this.mergedPresets;
 	}
 
 	getByName(name: string): SubagentPreset | undefined {
+		if (!this.loaded) this.reload();
 		const clean = name.trim().toLowerCase();
 		if (!clean) return undefined;
 		return this.mergedPresets.find((p) => p.name === clean);
@@ -387,11 +414,14 @@ export class SubagentPresetStore {
 			}
 		}
 
+		this.lastGlobalSig = "";
+		this.lastProjectSig = "";
 		this.reload();
 		return { ok: true, preset: this.getByName(nextPreset.name) ?? nextPreset };
 	}
 
 	deletePreset(name: string, scope?: PresetConfigScope): boolean {
+		if (!this.loaded) this.reload();
 		const clean = name.trim().toLowerCase();
 		if (!clean) return false;
 		const existing = this.getByName(clean);
@@ -403,7 +433,11 @@ export class SubagentPresetStore {
 		const filtered = list.filter((p) => p.name !== clean);
 		if (filtered.length === list.length) return false;
 		const ok = savePresetsFileAtomic(targetPath, filtered);
-		if (ok) this.reload();
+		if (ok) {
+			this.lastGlobalSig = "";
+			this.lastProjectSig = "";
+			this.reload();
+		}
 		return ok;
 	}
 }

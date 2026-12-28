@@ -73,6 +73,7 @@ import {
 	createFreshThreadSession,
 	createParallelForkSession,
 	detectSubagentContext,
+	emptyThreadStore,
 	getBulkResolvableChildThreads,
 	listWorkspaceThreadTree,
 	loadThreadStore,
@@ -260,7 +261,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let pendingSwitchSessionPath: string | undefined;
 	const herdrBridge = new HerdrBridge();
 	const threadStorePath = resolveThreadsStorePath();
-	let threadStore: PersistedThreadStore = loadThreadStore(threadStorePath);
+	let threadStore: PersistedThreadStore = emptyThreadStore();
 	const subagentContext = detectSubagentContext();
 	let threadTree: ThreadNode[] = [];
 	let threadRefreshSeq = 0;
@@ -692,7 +693,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 	};
 
-	const presetStore = new SubagentPresetStore({ cwd: process.cwd() });
+	const presetStore = new SubagentPresetStore({ cwd: process.cwd(), lazy: true });
 	let pendingPresetsModalArg: string | undefined;
 
 	const getAvailablePresetModels = () => {
@@ -2475,11 +2476,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 			});
 		}
 
-		// 3. Refresh skills, plugins, and git status asynchronously so startup never stalls
-		void refreshAll(ctx);
-
-		// 4. Defer editor capture & overlay mount by one tick so other extensions (e.g. pi-open-tui)
+		// 3. Defer editor capture & overlay mount by one tick so other extensions (e.g. pi-open-tui)
 		//    finish installing their editor/header/footer first and cannot steal focus afterwards!
+		//    Mount FIRST before kicking off background git/skills/thread refreshes so frame 1 paints
+		//    immediately with zero startup stall.
 		if (ctx.hasUI && ctx.mode === "tui") {
 			if (mountTimer) clearTimeout(mountTimer);
 			const finishMount = () => {
@@ -2500,8 +2500,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 				}
 				applyOverlayVisibility();
 				updateZenStatusBar(ctx);
+				// Kick off background refresh after first overlay mount so frame 1 is never blocked
+				setImmediate(() => {
+					void refreshAll(ctx);
+				});
 			};
 			mountTimer = setTimeout(finishMount, 0);
+		} else {
+			void refreshAll(ctx);
 		}
 		updateZenStatusBar(ctx);
 	});

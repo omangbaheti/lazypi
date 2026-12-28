@@ -195,9 +195,37 @@ interface PorcelainEntry {
 	oldGitPath?: string;
 }
 
-function parsePorcelainStatus(stdout: string): PorcelainEntry[] {
+function parseBranchFromStatusHeader(headerLine: string): string {
+	// Format examples:
+	//   "## main...origin/main [ahead 1]"
+	//   "## main"
+	//   "## No commits yet on main"
+	//   "## Initial commit on main"
+	//   "## HEAD (no branch)"
+	const body = headerLine.replace(/^##\s*/, "").trim();
+	if (!body || body.startsWith("HEAD (")) return "HEAD";
+	const unborn = /^(?:No commits yet|Initial commit) on (.+)$/.exec(body);
+	if (unborn?.[1]) return unborn[1].trim() || "HEAD";
+	const dotsIdx = body.indexOf("...");
+	if (dotsIdx > 0) return body.slice(0, dotsIdx).trim() || "HEAD";
+	const spaceIdx = body.indexOf(" ");
+	return (spaceIdx > 0 ? body.slice(0, spaceIdx) : body).trim() || "HEAD";
+}
+
+function parsePorcelainStatusWithBranch(stdout: string): {
+	branch: string;
+	entries: PorcelainEntry[];
+} {
+	const lines = normalizeLineEndings(stdout).split("\n");
+	let branch = "HEAD";
+	let startIdx = 0;
+	if (lines[0]?.startsWith("##")) {
+		branch = parseBranchFromStatusHeader(lines[0]);
+		startIdx = 1;
+	}
 	const entries: PorcelainEntry[] = [];
-	for (const line of stdout.split("\n")) {
+	for (let i = startIdx; i < lines.length; i++) {
+		const line = lines[i]!;
 		if (!line || line.length < 4) continue;
 		const xy = line.slice(0, 2);
 		const rest = line.slice(3).trimEnd();
@@ -221,7 +249,7 @@ function parsePorcelainStatus(stdout: string): PorcelainEntry[] {
 
 		entries.push({ xy, status, gitPath, oldGitPath });
 	}
-	return entries;
+	return { branch, entries };
 }
 
 async function buildUntrackedFileDiff(
@@ -335,34 +363,73 @@ async function mapWithConcurrency<T, R>(
 
 export async function readGitSummary(cwd: string): Promise<GitSummary> {
 	try {
-		const [topRes, branchRes, statusRes] = await Promise.all([
+		// Single git subprocess fast path: `--branch` gives branch + working tree status together.
+		const statusRes = await execFileAsync(
+			"git",
+			["-c", "core.quotepath=false", "status", "--porcelain=v1", "--branch", "-uall"],
+			{
+				cwd,
+				timeout: 2500,
+				maxBuffer: MAX_GIT_BUFFER,
+			},
+		);
+
+		const { branch, entries: statusEntries } = parsePorcelainStatusWithBranch(statusRes.stdout);
+
+		// Clean repo: return immediately without spawning `rev-parse` or `git diff HEAD`!
+		if (statusEntries.length === 0) {
+			return {
+				branch,
+				dirty: false,
+				added: 0,
+				removed: 0,
+				modifiedFiles: 0,
+				diffs: [],
+			};
+		}
+
+		const hasTrackedChanges = statusEntries.some((e) => e.status !== "?");
+
+		// Run `rev-parse --show-toplevel` and `git diff HEAD` in parallel when dirty.
+		// On an unborn branch (repo with 0 commits), fall back to --cached + unstaged diff.
+		const fetchTrackedDiff = async (): Promise<string> => {
+			if (!hasTrackedChanges) return "";
+			try {
+				const headDiff = await execFileAsync(
+					"git",
+					["-c", "core.quotepath=false", "diff", "--no-color", "-U3", "HEAD"],
+					{
+						cwd,
+						timeout: 3000,
+						maxBuffer: MAX_GIT_BUFFER,
+					},
+				);
+				return headDiff.stdout;
+			} catch {
+				const [stagedRes, unstagedRes] = await Promise.all([
+					execFileAsync(
+						"git",
+						["-c", "core.quotepath=false", "diff", "--no-color", "--cached", "-U3"],
+						{ cwd, timeout: 2500, maxBuffer: MAX_GIT_BUFFER },
+					).catch(() => ({ stdout: "" })),
+					execFileAsync(
+						"git",
+						["-c", "core.quotepath=false", "diff", "--no-color", "-U3"],
+						{ cwd, timeout: 2500, maxBuffer: MAX_GIT_BUFFER },
+					).catch(() => ({ stdout: "" })),
+				]);
+				return `${stagedRes.stdout}\n${unstagedRes.stdout}`;
+			}
+		};
+
+		const [topRes, diffStdout] = await Promise.all([
 			execFileAsync("git", ["rev-parse", "--show-toplevel"], {
 				cwd,
 				timeout: 2000,
 			}),
-			execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-				cwd,
-				timeout: 2000,
-			}).catch(() =>
-				execFileAsync("git", ["symbolic-ref", "--short", "HEAD"], {
-					cwd,
-					timeout: 2000,
-				}).catch(() => ({ stdout: "HEAD" })),
-			),
-			execFileAsync(
-				"git",
-				["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
-				{
-					cwd,
-					timeout: 2500,
-					maxBuffer: MAX_GIT_BUFFER,
-				},
-			),
+			fetchTrackedDiff(),
 		]);
-
 		const repoRoot = topRes.stdout.trim() || cwd;
-		const branch = branchRes.stdout.trim() || "HEAD";
-		const statusEntries = parsePorcelainStatus(statusRes.stdout);
 
 		const toDisplayPath = (gitRelPath: string): string => {
 			const abs = join(repoRoot, gitRelPath);
@@ -370,36 +437,6 @@ export async function readGitSummary(cwd: string): Promise<GitSummary> {
 			if (!rel || rel.startsWith("../..")) return gitRelPath;
 			return rel.replace(/^\.\//, "");
 		};
-
-		// Read full unified diff vs HEAD (covers staged + unstaged tracked changes).
-		// On an unborn branch (repo with 0 commits), fall back to --cached + unstaged diff.
-		let diffStdout = "";
-		try {
-			const headDiff = await execFileAsync(
-				"git",
-				["-c", "core.quotepath=false", "diff", "--no-color", "-U3", "HEAD"],
-				{
-					cwd: repoRoot,
-					timeout: 3000,
-					maxBuffer: MAX_GIT_BUFFER,
-				},
-			);
-			diffStdout = headDiff.stdout;
-		} catch {
-			const [stagedRes, unstagedRes] = await Promise.all([
-				execFileAsync(
-					"git",
-					["-c", "core.quotepath=false", "diff", "--no-color", "--cached", "-U3"],
-					{ cwd: repoRoot, timeout: 2500, maxBuffer: MAX_GIT_BUFFER },
-				).catch(() => ({ stdout: "" })),
-				execFileAsync(
-					"git",
-					["-c", "core.quotepath=false", "diff", "--no-color", "-U3"],
-					{ cwd: repoRoot, timeout: 2500, maxBuffer: MAX_GIT_BUFFER },
-				).catch(() => ({ stdout: "" })),
-			]);
-			diffStdout = `${stagedRes.stdout}\n${unstagedRes.stdout}`;
-		}
 
 		const parsedDiffs = parseMultiFileGitDiff(diffStdout, toDisplayPath);
 		const diffByPath = new Map<string, FileDiffRecord>();
