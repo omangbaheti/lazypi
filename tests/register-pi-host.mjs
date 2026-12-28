@@ -51,13 +51,17 @@ function findPiRoot() {
 		const bin = out.split(/\r?\n/)[0]?.trim();
 		if (bin && existsSync(bin)) {
 			const realBin = realpathSync(bin);
-			const prefix = dirname(dirname(realBin));
-			candidates.push(
-				join(prefix, "lib", "node_modules", "pi-monorepo"),
-				join(prefix, "lib", "node_modules", "@earendil-works", "pi-coding-agent"),
-				dirname(realBin),
-				prefix,
-			);
+			let cur = dirname(realBin);
+			for (let i = 0; i < 4; i++) {
+				candidates.push(
+					cur,
+					join(cur, "lib", "node_modules", "pi-monorepo"),
+					join(cur, "lib", "node_modules", "@earendil-works", "pi-coding-agent"),
+				);
+				const parent = dirname(cur);
+				if (parent === cur) break;
+				cur = parent;
+			}
 		}
 	} catch {
 		// ignore
