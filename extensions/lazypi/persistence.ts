@@ -50,6 +50,8 @@ export function loadLazyPiConfig(configPath = resolveConfigPath()): PersistedLaz
 				raw.mcpScope === "global" || raw.mcpScope === "project"
 					? raw.mcpScope
 					: "global",
+			autoRecallThread:
+				typeof raw.autoRecallThread === "boolean" ? raw.autoRecallThread : undefined,
 			skillSort:
 				raw.skillSort === "alpha" || raw.skillSort === "group"
 					? raw.skillSort

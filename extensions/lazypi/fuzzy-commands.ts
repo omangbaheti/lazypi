@@ -11,7 +11,18 @@ import {
 	searchSkillTagSuggestions,
 	shouldSearchSkillsForAtQuery,
 } from "./skill-tags.ts";
-import type { Checkpoint, FuzzyCommandSuggestion, ManagedSkill, SubagentPreset } from "./types.ts";
+import {
+	isExplicitThreadTagQuery,
+	searchThreadTagSuggestions,
+	shouldSearchThreadsForAtQuery,
+} from "./thread-tags.ts";
+import type {
+	Checkpoint,
+	FuzzyCommandSuggestion,
+	ManagedSkill,
+	SubagentPreset,
+	ThreadNode,
+} from "./types.ts";
 
 export interface ModelCandidate {
 	provider: string;
@@ -37,6 +48,8 @@ export interface FuzzyCommandSource {
 	getCheckpoints(): Checkpoint[];
 	getPresets?: () => readonly SubagentPreset[];
 	getSkills?: () => ManagedSkill[];
+	getThreads?: () => readonly ThreadNode[];
+	getAutoRecallThread?: () => boolean;
 	getCwd?: () => string;
 	/** Called when async sub-command discovery completes so an open popup can refresh */
 	onSuggestionsUpdated?: () => void;
@@ -98,6 +111,8 @@ const KIND_BIAS: Record<FuzzyCommandSuggestion["kind"], number> = {
 	prompt: -2,
 	checkpoint: 0,
 	preset: -8,
+	thread: -4,
+	recall: -5,
 	dir: -2,
 	file: 0,
 };
@@ -468,6 +483,7 @@ export class FuzzyCommandEngine {
 	private readonly pendingDynamicProbes = new Set<string>();
 	private readonly asyncArgCache = new Map<string, AutocompleteItem[]>();
 	private readonly pendingAsyncArgFetches = new Set<string>();
+	private autoRecallOverride: boolean | undefined;
 
 	constructor(source: FuzzyCommandSource) {
 		this.source = source;
@@ -1166,8 +1182,26 @@ export class FuzzyCommandEngine {
 	}
 
 	/**
+	 * Fuzzy-search workspace threads (Active + History across projects) for `@thread:<slug>` / `@recall:<slug>`.
+	 */
+	setAutoRecallThread(enabled: boolean): void {
+		this.autoRecallOverride = enabled;
+	}
+
+	isAutoRecallEnabled(): boolean {
+		return this.autoRecallOverride ?? this.source?.getAutoRecallThread?.() ?? false;
+	}
+
+	searchThreads(rawQuery: string, limit = 10, autoRecallOverride?: boolean): FuzzyCommandSuggestion[] {
+		const threads = this.source?.getThreads?.() ?? [];
+		if (threads.length === 0) return [];
+		const autoRecall = autoRecallOverride ?? this.isAutoRecallEnabled();
+		return searchThreadTagSuggestions(threads, rawQuery, { limit, autoRecall });
+	}
+
+	/**
 	 * Unified `@` reference fuzzy search combining subagent presets, on-the-fly skills,
-	 * workspace files/folders, and `@c05` checkpoints.
+	 * prior threads (`@thread:` / `@recall:`), workspace files/folders, and `@c05` checkpoints.
 	 */
 	searchAtReferences(rawToken: string, limit = 10): FuzzyCommandSuggestion[] {
 		const parsed = extractAtTokenBeforeCursor(rawToken);
@@ -1178,6 +1212,20 @@ export class FuzzyCommandEngine {
 		// Explicit "@skill:" or "@skill:<query>" targets skills exclusively
 		if (!isQuoted && isExplicitSkillTagQuery(query)) {
 			return this.searchSkills(query, limit);
+		}
+
+		// Explicit "@thread:", "@t:", or "@recall:" targets threads exclusively
+		if (!isQuoted && isExplicitThreadTagQuery(query)) {
+			return this.searchThreads(query, limit);
+		}
+
+		// Bare "@thread" / "@recall" (before colon) surfaces matching threads right alongside skills
+		if (!isQuoted && shouldSearchThreadsForAtQuery(query)) {
+			const threadHits = this.searchThreads(query, Math.max(4, limit - 2));
+			const skillHits = this.searchSkills(query, 3);
+			if (threadHits.length > 0 || skillHits.length > 0) {
+				return [...threadHits, ...skillHits].slice(0, limit);
+			}
 		}
 
 		const isPathScoped =
@@ -1420,6 +1468,23 @@ export class FuzzyCommandEngine {
 					}
 				}
 
+				// On-the-fly thread / recall tags `@thread:<query>` / `@recall:<query>` inside Pi's native editor
+				const threadMatch = beforeCursor.match(/(?:^|\s)(@(?:thread|t|recall):[^\s"]*)$/i);
+				if (threadMatch) {
+					const token = threadMatch[1] ?? "@thread:";
+					const hits = this.searchThreads(token.slice(1), 10);
+					if (hits.length > 0) {
+						return {
+							prefix: token,
+							items: hits.map<AutocompleteItem>((h) => ({
+								value: h.value,
+								label: h.label,
+								description: h.description,
+							})),
+						};
+					}
+				}
+
 				// Checkpoint references `@c01` (let regular `@file` / `@components` pass through to Pi's file picker)
 				const ckptMatch = beforeCursor.match(/(?:^|\s)(@c\d+[0-9a-zA-Z_-]*)$/);
 				if (ckptMatch) {
@@ -1488,7 +1553,12 @@ export class FuzzyCommandEngine {
 						cursorCol: item.value.length,
 					};
 				}
-				if (/^@skill:/i.test(prefix) || item.value.startsWith("@skill:")) {
+				if (
+					/^@(?:skill|thread|t|recall):/i.test(prefix) ||
+					item.value.startsWith("@skill:") ||
+					item.value.startsWith("@thread:") ||
+					item.value.startsWith("@recall:")
+				) {
 					const prefixStart = Math.max(0, cursorCol - prefix.length);
 					const after = line.slice(cursorCol);
 					const spacer = after.startsWith(" ") ? "" : " ";

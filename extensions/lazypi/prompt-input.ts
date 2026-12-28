@@ -411,6 +411,42 @@ export class PromptInput {
 		this.suggestionPrefix = "";
 	}
 
+	isThreadSuggestionPopupOpen(): boolean {
+		if (this.suggestions.length === 0) return false;
+		return (
+			/^@(?:thread|t|recall):/i.test(this.suggestionPrefix) ||
+			this.suggestions.some((s) => s.kind === "thread" || s.kind === "recall")
+		);
+	}
+
+	isRecallPopupActive(): boolean | undefined {
+		if (!this.isThreadSuggestionPopupOpen()) return undefined;
+		if (/^@recall:/i.test(this.suggestionPrefix)) return true;
+		if (/^@(?:thread|t):/i.test(this.suggestionPrefix)) {
+			return this.suggestions.some((s) => s.kind === "recall");
+		}
+		return this.suggestions.some((s) => s.kind === "recall");
+	}
+
+	/**
+	 * Syncs the active `@thread:` / `@recall:` prefix before the cursor when toggling
+	 * `@recall` mode and immediately refreshes autocomplete suggestions.
+	 */
+	syncThreadRecallPrefix(enableRecall: boolean): void {
+		const before = this.text.slice(0, this.cursor);
+		const after = this.text.slice(this.cursor);
+		const match = /(^|[\s(\[{])(@(?:thread|t|recall):([^\s"]*))$/i.exec(before);
+		if (match) {
+			const lead = match[1] ?? "";
+			const rest = match[3] ?? "";
+			const nextToken = `${enableRecall ? "@recall:" : "@thread:"}${rest}`;
+			const replaceStart = match.index + lead.length;
+			this.text = `${before.slice(0, replaceStart)}${nextToken}${after}`;
+			this.cursor = replaceStart + nextToken.length;
+		}
+		this.refreshSuggestions();
+	}
+
 	acceptSuggestion(index = this.suggestionIdx): boolean {
 		const item = this.suggestions[index];
 		if (!item) return false;
@@ -422,6 +458,8 @@ export class PromptInput {
 				item.kind === "checkpoint" ||
 				item.kind === "file" ||
 				item.kind === "preset" ||
+				item.kind === "thread" ||
+				item.kind === "recall" ||
 				(item.kind === "skill" && item.value.startsWith("@"))) &&
 			!after.startsWith(" ");
 		const spacer = needsTrailingSpace ? " " : "";
@@ -452,6 +490,7 @@ export class PromptInput {
 	):
 		| { action: "blur" }
 		| { action: "submit"; event: PromptSubmitEvent }
+		| { action: "toggle_recall" }
 		| { action: "handled" } {
 		// Stateful bracketed paste handling (supports ConPTY/WSL pastes split across multiple stdin chunks)
 		if (this.inBracketedPaste || data.includes("\x1b[200~")) {
@@ -499,6 +538,9 @@ export class PromptInput {
 			if (matchesKey(data, "tab")) {
 				this.acceptSuggestion(this.suggestionIdx);
 				return { action: "handled" };
+			}
+			if (this.isThreadSuggestionPopupOpen() && matchesKey(data, "ctrl+r")) {
+				return { action: "toggle_recall" };
 			}
 		}
 

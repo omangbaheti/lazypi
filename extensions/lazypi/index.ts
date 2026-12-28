@@ -69,6 +69,10 @@ import {
 	parseSkillTagMentions,
 } from "./skill-tags.ts";
 import {
+	expandThreadTagMentions,
+	parseThreadTagMentions,
+} from "./thread-tags.ts";
+import {
 	consumePendingThreadPrompt,
 	createFreshThreadSession,
 	createParallelForkSession,
@@ -733,6 +737,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 		getCheckpoints: () => checkpoints.getAll(),
 		getPresets: () => presetStore.getAll(),
 		getSkills: () => extensions.getSkills(),
+		getThreads: () => threadTree,
+		getAutoRecallThread: () => Boolean(config.autoRecallThread),
 		getCwd: () => lastCtx?.cwd ?? process.cwd(),
 		onSuggestionsUpdated: () => {
 			view?.refreshPromptSuggestions();
@@ -1491,6 +1497,44 @@ export default function lazypi(pi: ExtensionAPI): void {
 		);
 	};
 
+	const expandThreadTagsForPrompt = async (
+		raw: string,
+		ctx?: ExtensionContext,
+		notify?: (msg: string) => void,
+	) => {
+		const mentions = parseThreadTagMentions(raw);
+		if (mentions.length === 0) {
+			return { text: raw, changed: false };
+		}
+		if (threadTree.length === 0 && ctx) {
+			try {
+				await refreshThreads(ctx);
+			} catch {
+				// Continue gracefully if thread refresh fails
+			}
+		}
+		const res = expandThreadTagMentions(raw, threadTree, {
+			autoRecall: Boolean(config.autoRecallThread),
+		});
+		if (notify && res.unknownThreads.length > 0 && res.resolvedThreads.length === 0) {
+			const names = res.unknownThreads.map((n) => `@thread:${n}`).join(", ");
+			notify(`Unknown thread: ${names}`);
+		}
+		if (!res.changed) {
+			return { text: raw, changed: false };
+		}
+		let finalText = res.text;
+		if (res.shouldAttachRecall && !finalText.includes('<skill name="recall"')) {
+			const recallSkillRes = await expandSkillTagsForPrompt("@skill:recall", ctx);
+			if (recallSkillRes.changed) {
+				finalText = `${recallSkillRes.text}\n\n${finalText}`;
+			} else if (notify) {
+				notify("recall skill not found — attached <thread_ref> pointer only");
+			}
+		}
+		return { text: finalText, changed: true };
+	};
+
 	const expandSkillTagsForPrompt = async (
 		raw: string,
 		ctx?: ExtensionContext,
@@ -1664,7 +1708,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 		const skillExpanded = await expandSkillTagsForPrompt(withCheckpoints, ctx, (msg) =>
 			view?.showToast(msg),
 		);
-		const expanded = skillExpanded.text;
+		const threadExpanded = await expandThreadTagsForPrompt(skillExpanded.text, ctx, (msg) =>
+			view?.showToast(msg),
+		);
+		const expanded = threadExpanded.text;
 		if (isStreaming || event.mode === "followUp") {
 			const presetSource = formatPromptForDisplay(expanded);
 			const matchedPresets = extractReferencedPresets(presetSource, presetStore.getAll());
@@ -1709,6 +1756,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 						fuzzy: fuzzyEngine,
 						presets: presetStore,
 						zenMode,
+						autoRecallThread: Boolean(config.autoRecallThread),
 						subagentMode: subagentContext.isSubagent,
 						subagentLabel: subagentContext.subagentId,
 						extensionsCollapsed:
@@ -1731,6 +1779,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 							},
 							onToggleZen: () => {
 								setZenMode(!zenMode);
+							},
+							onToggleAutoRecallThread: (enabled) => {
+								persistConfig({ autoRecallThread: enabled });
+								fuzzyEngine.setAutoRecallThread(enabled);
 							},
 							onDisableLazyPi: () => {
 								setLazyPiEnabled(false);
@@ -2541,13 +2593,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (!event.text || event.text.startsWith("/")) {
 			return { action: "continue" as const };
 		}
-		const res = await expandSkillTagsForPrompt(
-			event.text,
-			ctx,
-			!lazyPiEnabled && ctx?.hasUI ? (msg) => ctx.ui.notify(msg, "warning") : undefined,
-		);
-		if (res.changed) {
-			return { action: "transform" as const, text: res.text, images: event.images };
+		const notify = !lazyPiEnabled && ctx?.hasUI ? (msg: string) => ctx.ui.notify(msg, "warning") : undefined;
+		const skillRes = await expandSkillTagsForPrompt(event.text, ctx, notify);
+		const threadRes = await expandThreadTagsForPrompt(skillRes.text, ctx, notify);
+		if (skillRes.changed || threadRes.changed) {
+			return { action: "transform" as const, text: threadRes.text, images: event.images };
 		}
 		return { action: "continue" as const };
 	});

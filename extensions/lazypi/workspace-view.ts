@@ -133,6 +133,7 @@ export interface WorkspaceCallbacks {
 	onSubmitPrompt(event: PromptSubmitEvent): void;
 	onSubmitPromptToThread?(node: ThreadNode, event: PromptSubmitEvent): void;
 	onToggleZen(): void;
+	onToggleAutoRecallThread?(enabled: boolean): void;
 	onDisableLazyPi?(): void;
 	onToggleExtCollapse(collapsed: boolean): void;
 	onExtensionsTabChange(tab: ExtensionsTab): void;
@@ -286,6 +287,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private readonly tui: TUI;
 	private readonly checkpoints: CheckpointStore;
 	private readonly extensions: ExtensionsManager;
+	private readonly fuzzy: FuzzyCommandEngine;
 	private readonly callbacks: WorkspaceCallbacks;
 	private readonly markdown: TranscriptMarkdownRenderer;
 	private readonly transcriptCache = new TranscriptSectionCache();
@@ -297,6 +299,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private activeFocus: InputFocus = "checkpoints";
 	private lastWorkspacePane: PaneId = "checkpoints";
 	private zenMode: boolean;
+	private autoRecallThread: boolean;
 	private readonly subagentMode: boolean;
 	private readonly subagentLabel: string | undefined;
 	private ckptFilter: CheckpointFilter = "all";
@@ -446,6 +449,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		presets?: SubagentPresetStore;
 		callbacks: WorkspaceCallbacks;
 		zenMode?: boolean;
+		autoRecallThread?: boolean;
 		subagentMode?: boolean;
 		subagentLabel?: string;
 		extensionsCollapsed?: boolean;
@@ -459,6 +463,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.tui = options.tui;
 		this.checkpoints = options.checkpoints;
 		this.extensions = options.extensions;
+		this.fuzzy = options.fuzzy;
 		this.callbacks = options.callbacks;
 		this.markdown = new TranscriptMarkdownRenderer(options.theme);
 		this.prompt = new PromptInput(options.fuzzy);
@@ -497,6 +502,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.subagentMode = options.subagentMode ?? false;
 		this.subagentLabel = options.subagentLabel?.trim() || undefined;
 		this.zenMode = options.zenMode ?? this.subagentMode;
+		this.autoRecallThread = options.autoRecallThread ?? options.fuzzy?.isAutoRecallEnabled?.() ?? false;
 		if (this.zenMode) {
 			this.activeFocus = "output";
 			this.lastWorkspacePane = "output";
@@ -980,6 +986,26 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	isZenMode(): boolean {
 		return this.zenMode;
+	}
+
+	isAutoRecallThread(): boolean {
+		return this.autoRecallThread;
+	}
+
+	toggleAutoRecallThread(): boolean {
+		const liveRecall = this.prompt.isRecallPopupActive();
+		const next = !(liveRecall ?? this.autoRecallThread);
+		this.autoRecallThread = next;
+		this.fuzzy?.setAutoRecallThread?.(next);
+		this.callbacks.onToggleAutoRecallThread?.(next);
+		this.prompt.syncThreadRecallPrefix(next);
+		this.showToast(
+			next
+				? "@recall ON — thread refs attach recall skill"
+				: "@recall off — thread refs insert @thread: pointer only",
+			2000,
+		);
+		return next;
 	}
 
 	setZenMode(zen: boolean): void {
@@ -1771,6 +1797,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const result = this.prompt.handleInput(data);
 			if (result.action === "blur") {
 				this.activeFocus = this.zenMode ? "output" : this.lastWorkspacePane;
+			} else if (result.action === "toggle_recall") {
+				this.toggleAutoRecallThread();
 			} else if (result.action === "submit") {
 				const targetThread = this.getFocusedPreviewThread();
 				if (targetThread && this.callbacks.onSubmitPromptToThread) {
@@ -3944,6 +3972,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.prompt.acceptSuggestion(action.index);
 				this.activeFocus = "prompt";
 				return;
+			case "toggle_autocomplete_recall":
+				this.toggleAutoRecallThread();
+				this.activeFocus = "prompt";
+				return;
 			case "accept_quickjump":
 				this.ckptFilter = "all";
 				this.selectCheckpointById(action.id);
@@ -4408,6 +4440,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						items: this.prompt.getSuggestions(),
 						selIdx: this.prompt.getSelectedSuggestionIndex(),
 						rawQuery: this.prompt.getSuggestionPrefix() || this.prompt.getText(),
+						autoRecall: this.autoRecallThread,
 						hitRegions: this.hitRegions,
 					});
 				}

@@ -286,6 +286,7 @@ export interface PersistedLazyPiConfig {
 	threadsWidthRatio?: number;
 	diffFilesWidthRatio?: number;
 	mcpScope?: SkillConfigScope;
+	autoRecallThread?: boolean;
 	disabledSkills: string[];
 	disabledPlugins: string[];
 	disabledMcpServers?: string[];
@@ -354,7 +355,7 @@ export interface FuzzyCommandSuggestion {
 	/** Short right-hand metadata (provider, kind, description) */
 	description: string;
 	/** Category badge */
-	kind: "command" | "model" | "thinking" | "skill" | "prompt" | "checkpoint" | "preset" | "file" | "dir";
+	kind: "command" | "model" | "thinking" | "skill" | "prompt" | "checkpoint" | "preset" | "thread" | "recall" | "file" | "dir";
 	/** Lower = better */
 	score: number;
 	/** When true, accepting with Tab appends a trailing space and immediately refreshes nested completions */
@@ -400,6 +401,7 @@ export interface HitRegion {
 		| { type: "jump_delta"; delta: -1 | 1 }
 		| { type: "snap_live" }
 		| { type: "accept_autocomplete"; index: number }
+		| { type: "toggle_autocomplete_recall" }
 		| { type: "accept_quickjump"; id: string }
 		| { type: "focus_fork_field"; field: "name" | "dir" | "mode" }
 		| { type: "set_fork_worktree"; worktree: boolean }

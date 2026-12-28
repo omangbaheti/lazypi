@@ -135,9 +135,10 @@ export function compositeAutocompletePopup(options: {
 	items: readonly FuzzyCommandSuggestion[];
 	selIdx: number;
 	rawQuery: string;
+	autoRecall?: boolean;
 	hitRegions: HitRegion[];
 }): void {
-	const { screen, totalWidth, promptStartY, items, selIdx, rawQuery, hitRegions } = options;
+	const { screen, totalWidth, promptStartY, items, selIdx, rawQuery, autoRecall, hitRegions } = options;
 	if (items.length === 0) return;
 
 	const popWidth = totalWidth;
@@ -166,13 +167,17 @@ export function compositeAutocompletePopup(options: {
 					? "skill"
 					: item.kind === "preset"
 						? "agent"
-						: item.kind === "checkpoint"
-							? "ckpt "
-							: item.kind === "dir"
-								? "dir  "
-								: item.kind === "file"
-									? "file "
-									: "cmd  ";
+						: item.kind === "recall"
+							? "recl "
+							: item.kind === "thread"
+								? "thrd "
+								: item.kind === "checkpoint"
+									? "ckpt "
+									: item.kind === "dir"
+										? "dir  "
+										: item.kind === "file"
+											? "file "
+											: "cmd  ";
 		const cleanDesc = item.description.replace(/\s+/g, " ").trim();
 
 		if (isSel) {
@@ -195,13 +200,17 @@ export function compositeAutocompletePopup(options: {
 						? paint(kindText, PALETTE.accent, PALETTE.bold)
 						: item.kind === "preset"
 							? paint(kindText, PALETTE.magenta, PALETTE.bold)
-							: item.kind === "checkpoint"
-								? paint(kindText, PALETTE.info)
-								: item.kind === "dir"
+							: item.kind === "recall"
+								? paint(kindText, PALETTE.accent, PALETTE.bold)
+								: item.kind === "thread"
 									? paint(kindText, PALETTE.info, PALETTE.bold)
-									: item.kind === "file"
-										? paint(kindText, PALETTE.success)
-										: paint(kindText, PALETTE.inkMuted);
+									: item.kind === "checkpoint"
+										? paint(kindText, PALETTE.info)
+										: item.kind === "dir"
+											? paint(kindText, PALETTE.info, PALETTE.bold)
+											: item.kind === "file"
+												? paint(kindText, PALETTE.success)
+												: paint(kindText, PALETTE.inkMuted);
 			const labelHl = highlightQueryChars(item.label, rawQuery, false);
 			const left = `  ${kindTag}  ${labelHl}`;
 			const leftW = visibleWidth(left);
@@ -223,6 +232,14 @@ export function compositeAutocompletePopup(options: {
 	}
 
 	const isAtSkillOnly = /^@skill:/i.test(rawQuery);
+	const isAtThreadPopup =
+		/^@(?:thread|t|recall):/i.test(rawQuery) ||
+		items.some((i) => i.kind === "thread" || i.kind === "recall");
+	const isRecallActive =
+		isAtThreadPopup &&
+		(/^@recall:/i.test(rawQuery) ||
+			items.some((i) => i.kind === "recall") ||
+			Boolean(autoRecall));
 	const isAtRefPopup =
 		rawQuery.startsWith("@") ||
 		items.some(
@@ -231,18 +248,51 @@ export function compositeAutocompletePopup(options: {
 				i.kind === "dir" ||
 				i.kind === "checkpoint" ||
 				i.kind === "preset" ||
+				i.kind === "thread" ||
+				i.kind === "recall" ||
 				(i.kind === "skill" && i.value.startsWith("@")),
 		);
 	const countLabel =
 		items.length > maxVisible ? `${clampedSel + 1}/${items.length}` : `${items.length}`;
+	const recallPill = isAtThreadPopup
+		? isRecallActive
+			? paint("Ctrl+R @recall:ON", PALETTE.accent, PALETTE.bold)
+			: paint("Ctrl+R @recall:off", PALETTE.inkMuted)
+		: "";
+	const metaRight = paint(`${countLabel} · Tab · Esc`, PALETTE.inkMuted);
+	const rightRich = isAtThreadPopup
+		? `${recallPill} ${paint("·", PALETTE.border)} ${metaRight}`
+		: undefined;
 	const box = renderBoxPane({
-		title: isAtSkillOnly ? "@ Skill" : isAtRefPopup ? "@ Reference" : "Commands",
-		rightLabel: `${countLabel} · Tab · Esc`,
+		title: isAtSkillOnly
+			? "@ Skill"
+			: isAtThreadPopup
+				? isRecallActive
+					? "@ Recall Thread"
+					: "@ Thread"
+				: isAtRefPopup
+					? "@ Reference"
+					: "Commands",
+		rightLabel: isAtThreadPopup ? undefined : `${countLabel} · Tab · Esc`,
+		rightRich,
 		width: popWidth,
 		height: popHeight,
 		focused: true,
 		lines: rows,
 	});
+	if (isAtThreadPopup && rightRich) {
+		// renderBoxPane wraps rightRich as ` ${rightRich} ╮`, so rightRich starts at popWidth - 2 - visibleWidth(rightRich)
+		const pillW = visibleWidth(recallPill);
+		const fullRightW = visibleWidth(rightRich);
+		const pillX = Math.max(startCol + 1, startCol + popWidth - 2 - fullRightW);
+		hitRegions.push({
+			x: pillX,
+			y: startRow,
+			width: pillW,
+			height: 1,
+			action: { type: "toggle_autocomplete_recall" },
+		});
+	}
 
 	for (let i = 0; i < box.length; i++) {
 		const r = startRow + i;
@@ -832,7 +882,7 @@ export function compositeHelpModal(
 				["Ctrl+← / →", "Skip word left / right"],
 				["Ctrl+Bksp / ^W", "Delete word · Ctrl+U clear line"],
 				["/command", "Fuzzy match commands & models (/model, /presets, /lazypi)"],
-				["@tag", "Fuzzy tag @presets, @skill:name, @c05, and @files"],
+				["@tag", "Fuzzy tag @thread:/@recall: (Ctrl+R toggle), @skill:, @presets, @c05 & @files"],
 				["!cmd / !!cmd", "Run shell command (!! excluded from context)"],
 				["Esc", "Return to NAV mode"],
 			],

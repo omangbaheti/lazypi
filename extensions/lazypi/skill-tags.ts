@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fuzzyMatch } from "@earendil-works/pi-tui";
 import { stripUtf8Bom } from "./terminal.ts";
+import { extractCondensedThreadRefs, isExplicitThreadTagQuery } from "./thread-tags.ts";
 import type { FuzzyCommandSuggestion, ManagedSkill } from "./types.ts";
 
 export const SKILL_TAG_PREFIX = "skill:";
@@ -39,6 +40,7 @@ export interface ExpandSkillTagsResult {
 }
 
 const SKILL_BLOCK_RE = /<skill\s+name="([^"]+)"\s+location="[^"]*">[\s\S]*?<\/skill>/g;
+const THREAD_REF_SKIP_RE = /<thread_ref\b[^>]*>[\s\S]*?<\/thread_ref>/g;
 const SKILL_TAG_MENTION_RE =
 	/(^|[\s(\[{])(@skill:([A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*))(?=$|[\s.,;:!?)\]}])/gi;
 
@@ -55,6 +57,7 @@ export function isExplicitSkillTagQuery(query: string): boolean {
  */
 export function shouldSearchSkillsForAtQuery(query: string): boolean {
 	if (isExplicitSkillTagQuery(query)) return true;
+	if (isExplicitThreadTagQuery(query)) return false;
 	if (!query) return true;
 	if (
 		query.startsWith("./") ||
@@ -295,6 +298,12 @@ function findExistingSkillBlockRanges(text: string): Array<{ start: number; end:
 	while ((match = SKILL_BLOCK_RE.exec(text)) !== null) {
 		ranges.push({ start: match.index, end: match.index + match[0].length });
 	}
+	if (text.includes("<thread_ref")) {
+		THREAD_REF_SKIP_RE.lastIndex = 0;
+		while ((match = THREAD_REF_SKIP_RE.exec(text)) !== null) {
+			ranges.push({ start: match.index, end: match.index + match[0].length });
+		}
+	}
 	return ranges;
 }
 
@@ -502,23 +511,31 @@ export function expandSkillTagMentions(
  * `@skill:<name>` tags for readable checkpoint titles and transcript display.
  */
 export function formatPromptForDisplay(prompt: string): string {
-	if (!prompt || !prompt.includes("<skill ")) return prompt;
+	if (!prompt || (!prompt.includes("<skill ") && !prompt.includes("<thread_ref"))) return prompt;
 	const skillNames: string[] = [];
 	const seen = new Set<string>();
 	SKILL_BLOCK_RE.lastIndex = 0;
-	const stripped = prompt.replace(SKILL_BLOCK_RE, (_full, name: string) => {
-		const trimmed = name.trim();
-		if (trimmed && !seen.has(trimmed)) {
-			seen.add(trimmed);
-			skillNames.push(trimmed);
-		}
-		return "";
-	});
+	const afterSkills = prompt.includes("<skill ")
+		? prompt.replace(SKILL_BLOCK_RE, (_full, name: string) => {
+				const trimmed = name.trim();
+				if (trimmed && !seen.has(trimmed)) {
+					seen.add(trimmed);
+					skillNames.push(trimmed);
+				}
+				return "";
+			})
+		: prompt;
 
-	if (skillNames.length === 0) return prompt;
+	const threadRes = extractCondensedThreadRefs(afterSkills);
+	if (skillNames.length === 0 && threadRes.tags.length === 0) return prompt;
 
-	const tags = skillNames.map((n) => `@skill:${n}`).join(" ");
-	const remainder = stripped.trim();
-	if (!remainder) return tags;
-	return remainder.includes("\n") ? `${tags}\n${remainder}` : `${tags} ${remainder}`;
+	// When @recall:<thread> already carries the recall skill, avoid duplicating "@skill:recall @recall:<thread>"
+	const visibleSkills = threadRes.hasRecallTag
+		? skillNames.filter((n) => n.toLowerCase() !== "recall")
+		: skillNames;
+	const allTags = [...visibleSkills.map((n) => `@skill:${n}`), ...threadRes.tags];
+	const tagsStr = allTags.join(" ");
+	const remainder = threadRes.stripped.trim();
+	if (!remainder) return tagsStr;
+	return remainder.includes("\n") ? `${tagsStr}\n${remainder}` : `${tagsStr} ${remainder}`;
 }
