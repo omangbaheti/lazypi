@@ -1945,10 +1945,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 							getSessionMeta: () => {
 								const c = lastCtx;
 								const usage = c?.getContextUsage();
+								const contextPercent =
+									usage && typeof usage.percent === "number" && Number.isFinite(usage.percent)
+										? usage.percent
+										: undefined;
 								const pct =
-									usage && typeof usage.percent === "number"
-										? `${Math.round(usage.percent)}%`
-										: "—";
+									contextPercent !== undefined ? `${Math.round(contextPercent)}%` : "—";
 								const totalCost = checkpoints.getTotalCostUsd();
 								return {
 									cwd: c?.cwd ?? process.cwd(),
@@ -1956,6 +1958,13 @@ export default function lazypi(pi: ExtensionAPI): void {
 									modelLabel: c?.model ? c.model.id : "no-model",
 									thinkingLevel: pi.getThinkingLevel(),
 									contextLabel: `ctx ${pct}`,
+									contextPercent,
+									contextTokens:
+										usage && typeof usage.tokens === "number" ? usage.tokens : undefined,
+									contextWindow:
+										usage && typeof usage.contextWindow === "number"
+											? usage.contextWindow
+											: undefined,
 									costLabel: `$${totalCost.toFixed(2)}`,
 									streaming: isStreaming || Boolean(activeUserBash),
 									agentStreaming: isStreaming,

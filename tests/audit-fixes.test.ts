@@ -210,7 +210,7 @@ test("Quick-Jump modal scrolls selection into view on short terminals and transc
 	}
 });
 
-test("Transcript tab stays clean (no completed tool call rows or diff snippets), while Tools and Diff tabs display them", () => {
+test("Transcript tab shows compact 1-line tool calls (collapsed by default, expandable inline), while Tools and Diff tabs display dedicated views", () => {
 	const store = new CheckpointStore();
 	store.onUserPrompt("Audit codebase");
 	store.onToolStart("t1", "bash", { command: "npm test" });
@@ -271,10 +271,18 @@ test("Transcript tab stays clean (no completed tool call rows or diff snippets),
 	try {
 		const transcriptPlain = stripAnsi(view.render(130).join("\n"));
 		assert.ok(transcriptPlain.includes("Audit complete and all checks pass."));
-		assert.equal(transcriptPlain.includes("▸ bash"), false, "Transcript must not list completed tool calls");
-		assert.equal(transcriptPlain.includes("▸ edit"), false, "Transcript must not list completed edit calls");
-		assert.equal(transcriptPlain.includes("@@ edit src/app.ts"), false, "Transcript must not embed diff hunks");
-		assert.equal(transcriptPlain.includes("const newVal = 2;"), false, "Transcript must not embed diff lines");
+		assert.ok(transcriptPlain.includes("▸ ✓ bash"), "Transcript should show compact collapsed bash tool row");
+		assert.ok(transcriptPlain.includes("▸ ✓ edit"), "Transcript should show compact collapsed edit tool row");
+		assert.equal(transcriptPlain.includes("@@ edit src/app.ts"), false, "Collapsed Transcript must not embed diff hunks");
+		assert.equal(transcriptPlain.includes("const newVal = 2;"), false, "Collapsed Transcript must not embed full tool args/diff lines");
+		assert.equal(transcriptPlain.includes("all 42 tests passed"), true, "Compact summary may appear on collapsed row");
+
+		// Expanding a tool call inline shows its full args & output in Transcript
+		store.toggleToolExpanded("c01", 1);
+		const expandedPlain = stripAnsi(view.render(130).join("\n"));
+		assert.ok(expandedPlain.includes("▾ ✓ edit"), "Expanded tool row should flip caret to ▾");
+		assert.ok(expandedPlain.includes("const newVal = 2;"), "Expanded tool call should show full args in Transcript");
+		store.toggleToolExpanded("c01", 1);
 
 		// Switch to Diff tab: diff IS shown there
 		view.handleInput("4");

@@ -396,7 +396,7 @@ export interface HitRegion {
 		| { type: "select_diff_scope"; scope: DiffScope }
 		| { type: "select_diff_file"; index: number }
 		| { type: "focus_diff_subpane"; subpane: "files" | "diff" }
-		| { type: "toggle_tool"; checkpointId: string; toolIndex: number }
+		| { type: "toggle_tool"; checkpointId: string; toolIndex: number; lineIndex?: number }
 		| { type: "jump_delta"; delta: -1 | 1 }
 		| { type: "snap_live" }
 		| { type: "accept_autocomplete"; index: number }

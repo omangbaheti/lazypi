@@ -9,7 +9,11 @@ import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
 import { renderContextTreemapViewport } from "../extensions/lazypi/context-treemap.ts";
 import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
 import { PromptInput } from "../extensions/lazypi/prompt-input.ts";
-import { LazyPiWorkspaceView } from "../extensions/lazypi/workspace-view.ts";
+import {
+	LazyPiWorkspaceView,
+	parseContextPercentFromMeta,
+	renderContextFillBar,
+} from "../extensions/lazypi/workspace-view.ts";
 import type { ManagedPlugin, ManagedSkill } from "../extensions/lazypi/types.ts";
 
 function stripAnsi(str: string): string {
@@ -2064,11 +2068,12 @@ test("UX audit fixes: Zen focus, narrow [3] inspector, no b/Ctrl+B, status alert
 		assert.equal(filterApplied.includes("· Esc"), false, "applied [3] filter should drop typing Esc hint");
 		view.handleInput("\x1b");
 
-		// #5: Status bar toast appears at front without being pushed off behind cwd
+		// #5: Status bar toast appears at front without being pushed off behind cwd; z Zen lives on bottom-most keybindings row
 		view.showToast("Important alert toast");
 		const narrowStatus = stripAnsi(view.render(54).slice(-2)[0] ?? "");
 		assert.ok(narrowStatus.includes("Important alert"), "toast must stay visible on narrow status bar");
-		assert.ok(narrowStatus.includes("z Zen"), "z Zen button must remain visible on narrow status bar");
+		assert.equal(narrowStatus.includes("z Zen"), false, "z Zen should no longer sit on the status strip");
+		assert.ok(narrowFooter.includes("z Zen"), "z Zen hotkey must remain visible on the bottom-most keybindings row");
 	} finally {
 		view.dispose();
 	}
@@ -2268,6 +2273,202 @@ test("UX audit items 1, 7, and 19: paintSelectedRow survives truncation, tab bar
 		const qjFrame = stripAnsi(view.render(90).join("\n"));
 		assert.ok(qjFrame.includes("1/3"), "QuickJump modal should show sel/total match counter");
 		view.handleInput("\x1b");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("Transcript tab displays compact expandable tool calls (Space/Enter/e + mouse click), context fill bar replaces ctx %, and z Zen sits on bottom-most keybindings row", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Inspect and patch threads");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Checking thread scanner now." }]);
+	checkpoints.onToolStart("tc1", "read", { path: "extensions/lazypi/threads.ts", offset: 1, limit: 80 });
+	checkpoints.onToolEnd(
+		"tc1",
+		"read",
+		{ content: [{ type: "text", text: "line 1\nline 2\nline 3\nSECRET_READ_LINE" }] },
+		false,
+	);
+	checkpoints.onToolStart("tc2", "edit", {
+		path: "extensions/lazypi/threads.ts",
+		oldText: "OLD_SENTINEL",
+		newText: "NEW_SENTINEL",
+	});
+	checkpoints.onToolEnd("tc2", "edit", { content: [{ type: "text", text: "Replaced text." }] }, false);
+	checkpoints.onAssistantEnd([{ type: "text", text: "Patched successfully." }]);
+	checkpoints.onAgentEnd();
+
+	let zenToggles = 0;
+	let ctxPct: number | undefined = 0;
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 120, rows: 32 }, requestRender: () => {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => [],
+			getPlugins: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({
+				enabledSkills: 2,
+				modelDisabledSkills: 0,
+				totalSkills: 2,
+				enabledPlugins: 1,
+				totalPlugins: 1,
+			}),
+		} as any,
+		fuzzy: new FuzzyCommandEngine({
+			getCommands: () => [],
+			getModels: () => [],
+			getCheckpoints: () => checkpoints.getAll(),
+		}),
+		callbacks: {
+			onSubmitPrompt: () => {},
+			onToggleZen: () => {
+				zenToggles++;
+			},
+			onToggleExtCollapse: () => {},
+			onExtensionsTabChange: () => {},
+			onPinCheckpoint: () => {},
+			onRefreshAll: () => {},
+			onReloadSession: () => {},
+			onAbortStreaming: () => {},
+			getSessionMeta: () => ({
+				cwdLabel: "~/Projects/lazypi",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: ctxPct !== undefined ? `ctx ${ctxPct}%` : "ctx —",
+				contextPercent: ctxPct,
+				costLabel: "$0.02",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		// 1. Context fill bar at 0% shows empty bar (░░░░░░░░ 0%) and NEVER shows "ctx 0%"
+		const frame0 = view.render(120).map(stripAnsi);
+		const statusRow0 = frame0[frame0.length - 2]!;
+		const footerRow0 = frame0[frame0.length - 1]!;
+		assert.equal(statusRow0.includes("ctx 0%"), false, "status strip must not render raw 'ctx 0%'");
+		assert.ok(statusRow0.includes("░░░░░░░░ 0%"), `expected empty context fill bar, got: ${statusRow0}`);
+		assert.equal(statusRow0.includes("z Zen"), false, "z Zen must not appear on the status strip");
+		assert.ok(footerRow0.includes("z Zen"), "z Zen must appear on the bottom-most keybindings row");
+		assert.equal(
+			(footerRow0.match(/\bz (?:Zen|zen)\b/g) ?? []).length,
+			1,
+			`z Zen should not be duplicated on bottom-most row: ${footerRow0}`,
+		);
+
+		// 2. Context fill bar scales with fill % (37% -> 3 filled cells, 90% -> 7 filled cells, 2% -> tiny sliver)
+		assert.equal(parseContextPercentFromMeta({ contextLabel: "ctx 38%" }), 38);
+		assert.equal(parseContextPercentFromMeta({ contextLabel: "50k/200k" }), 25);
+		assert.equal(stripAnsi(renderContextFillBar(2, 8)), "▏░░░░░░░ 2%");
+		assert.equal(stripAnsi(renderContextFillBar(50, 8)), "████░░░░ 50%");
+
+		ctxPct = 50;
+		const frame50 = view.render(120).map(stripAnsi);
+		const statusRow50 = frame50[frame50.length - 2]!;
+		assert.ok(statusRow50.includes("████░░░░ 50%"), `expected 50% context bar, got: ${statusRow50}`);
+
+		// 3. Clicking z Zen on the bottom-most row toggles Zen mode
+		const zenX = footerRow0.indexOf("z Zen");
+		assert.ok(zenX >= 0);
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: zenX + 1,
+			y: frame0.length - 1,
+			screenX: zenX + 1,
+			screenY: frame0.length - 1,
+			width: 120,
+			height: 32,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(zenToggles, 1, "clicking z Zen on bottom-most row must fire onToggleZen");
+
+		// 4. Clicking the context fill bar opens the Context tab
+		const barX = statusRow50.indexOf("████░░░░");
+		assert.ok(barX >= 0);
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: barX + 1,
+			y: frame50.length - 2,
+			screenX: barX + 1,
+			screenY: frame50.length - 2,
+			width: 120,
+			height: 32,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(view.getOutputTab(), "context", "clicking context fill bar should open Context tab");
+		view.setOutputTab("transcript");
+
+		// 5. Transcript shows compact collapsed tool calls (1 row each, NO full args/output)
+		const collapsedLines = view.render(120).map(stripAnsi);
+		const collapsedPlain = collapsedLines.join("\n");
+		assert.ok(collapsedPlain.includes("▸ ✓ read"), "should show compact read tool row");
+		assert.ok(collapsedPlain.includes("4 lines"), "read tool compact row should show line count");
+		assert.ok(collapsedPlain.includes("▸ ✓ edit"), "should show compact edit tool row");
+		assert.equal(collapsedPlain.includes("SECRET_READ_LINE"), false, "collapsed tool must hide full output");
+		assert.equal(collapsedPlain.includes("OLD_SENTINEL"), false, "collapsed tool must hide full args");
+
+		// 6. Click edit tool row to expand inline and show full args + output
+		const editRowY = collapsedLines.findIndex((l) => l.includes("▸ ✓ edit"));
+		assert.ok(editRowY >= 0, "edit tool row should be visible");
+		const editX = collapsedLines[editRowY]!.indexOf("▸ ✓ edit");
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: editX + 2,
+			y: editRowY,
+			screenX: editX + 2,
+			screenY: editRowY,
+			width: 120,
+			height: 32,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		const expandedLines = view.render(120).map(stripAnsi);
+		const expandedPlain = expandedLines.join("\n");
+		assert.ok(expandedPlain.includes("▾ ✓ edit"), "clicked edit tool row should expand");
+		assert.ok(expandedPlain.includes("OLD_SENTINEL") && expandedPlain.includes("NEW_SENTINEL"), "expanded tool shows full args");
+		assert.ok(expandedPlain.includes("Replaced text."), "expanded tool shows full output");
+		assert.equal(expandedPlain.includes("SECRET_READ_LINE"), false, "other tools remain compactly collapsed");
+
+		// 7. Moving cursor onto an expanded body line and pressing Space collapses it cleanly
+		view.focusPane("output");
+		view.handleInput("j"); // move into ├─ args
+		view.handleInput(" "); // Space collapses from inside body
+		const recollapsedPlain = stripAnsi(view.render(120).join("\n"));
+		assert.ok(recollapsedPlain.includes("▸ ✓ edit"), "Space inside expanded tool should collapse it");
+		assert.equal(recollapsedPlain.includes("OLD_SENTINEL"), false);
+
+		// 8. Pressing 'e' toggles all tool calls in active checkpoint open/closed
+		view.handleInput("e");
+		assert.equal(
+			checkpoints.getById("c01")!.tools.every((t) => t.expanded),
+			true,
+			"'e' should expand all tool calls in the active checkpoint",
+		);
+		const allExpandedTop = stripAnsi(view.render(120).join("\n"));
+		assert.ok(allExpandedTop.includes("SECRET_READ_LINE"), "first expanded tool output visible");
+		view.handleInput("G"); // scroll down to verify second expanded tool as well
+		const allExpandedBottom = stripAnsi(view.render(120).join("\n"));
+		assert.ok(allExpandedBottom.includes("OLD_SENTINEL"), "second expanded tool args visible");
+		view.handleInput("e");
+		assert.equal(
+			checkpoints.getById("c01")!.tools.every((t) => !t.expanded),
+			true,
+			"'e' again should collapse all tool calls",
+		);
+		const allCollapsedPlain = stripAnsi(view.render(120).join("\n"));
+		assert.equal(allCollapsedPlain.includes("SECRET_READ_LINE"), false);
+		assert.equal(allCollapsedPlain.includes("OLD_SENTINEL"), false);
 	} finally {
 		view.dispose();
 	}

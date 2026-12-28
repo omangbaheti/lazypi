@@ -179,6 +179,9 @@ export interface WorkspaceCallbacks {
 		modelLabel: string;
 		thinkingLevel: string;
 		contextLabel: string;
+		contextPercent?: number;
+		contextTokens?: number;
+		contextWindow?: number;
 		costLabel: string;
 		streaming: boolean;
 		agentStreaming?: boolean;
@@ -192,6 +195,88 @@ export interface WorkspaceCallbacks {
 }
 
 type SessionMeta = ReturnType<WorkspaceCallbacks["getSessionMeta"]>;
+
+function parseCompactUnitNumber(rawNum: string, unit: string): number {
+	const base = Number.parseFloat(rawNum);
+	if (!Number.isFinite(base)) return NaN;
+	const u = unit.toLowerCase();
+	if (u === "m") return base * 1_000_000;
+	if (u === "k") return base * 1_000;
+	return base;
+}
+
+/**
+ * Resolves context fill percentage (0..100) from structured SessionMeta fields
+ * or falls back cleanly to parsing `contextLabel` (e.g. `"ctx 38%"`, `"10k/1m"`).
+ */
+export function parseContextPercentFromMeta(meta: {
+	contextPercent?: number;
+	contextTokens?: number;
+	contextWindow?: number;
+	contextLabel?: string;
+}): number | undefined {
+	if (typeof meta.contextPercent === "number" && Number.isFinite(meta.contextPercent)) {
+		return Math.max(0, Math.min(100, meta.contextPercent));
+	}
+	if (
+		typeof meta.contextTokens === "number" &&
+		typeof meta.contextWindow === "number" &&
+		Number.isFinite(meta.contextTokens) &&
+		Number.isFinite(meta.contextWindow) &&
+		meta.contextWindow > 0
+	) {
+		return Math.max(0, Math.min(100, (meta.contextTokens / meta.contextWindow) * 100));
+	}
+	const label = meta.contextLabel?.trim() ?? "";
+	if (!label) return undefined;
+	const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(label);
+	if (pctMatch?.[1]) {
+		const v = Number.parseFloat(pctMatch[1]);
+		if (Number.isFinite(v)) return Math.max(0, Math.min(100, v));
+	}
+	const ratioMatch = /(\d+(?:\.\d+)?)\s*([km]?)\s*\/\s*(\d+(?:\.\d+)?)\s*([km]?)/i.exec(label);
+	if (ratioMatch?.[1] && ratioMatch[3]) {
+		const used = parseCompactUnitNumber(ratioMatch[1], ratioMatch[2] ?? "");
+		const total = parseCompactUnitNumber(ratioMatch[3], ratioMatch[4] ?? "");
+		if (Number.isFinite(used) && Number.isFinite(total) && total > 0) {
+			return Math.max(0, Math.min(100, (used / total) * 100));
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Renders a compact visual context fill bar (e.g. `██░░░░░░ 25%` or `░░░░░░░░ 0%`)
+ * color-coded green (<60%), amber (60–84%), red (>=85%), adapting cleanly to Unicode / WT / ASCII.
+ */
+export function renderContextFillBar(percent: number | undefined, barWidth = 8): string {
+	const g = getGlyphs();
+	const isAscii = g.waveOn === "#";
+	const fillChar = isAscii ? "#" : "█";
+	const emptyChar = isAscii ? "-" : "░";
+	const tinyChar = g.barTiny;
+	const w = Math.max(4, barWidth);
+
+	if (percent === undefined || !Number.isFinite(percent)) {
+		return `${paint(emptyChar.repeat(w), PALETTE.border)} ${paint("—", PALETTE.inkMuted)}`;
+	}
+	const clamped = Math.max(0, Math.min(100, percent));
+	const fillColor =
+		clamped >= 85 ? PALETTE.danger : clamped >= 60 ? PALETTE.accent : PALETTE.success;
+	const filledCells = Math.round((clamped / 100) * w);
+	let bar: string;
+	if (filledCells > 0) {
+		const n = Math.min(w, filledCells);
+		bar = `${paint(fillChar.repeat(n), fillColor)}${n < w ? paint(emptyChar.repeat(w - n), PALETTE.border) : ""}`;
+	} else if (clamped > 0 && w >= 2) {
+		bar = `${paint(tinyChar, fillColor)}${paint(emptyChar.repeat(w - 1), PALETTE.border)}`;
+	} else {
+		bar = paint(emptyChar.repeat(w), PALETTE.border);
+	}
+	const pctColor =
+		clamped >= 85 ? PALETTE.danger : clamped >= 60 ? PALETTE.accent : PALETTE.inkMuted;
+	return `${bar} ${paint(`${Math.round(clamped)}%`, pctColor)}`;
+}
 
 const THREAD_FILTERS: readonly ThreadFilter[] = ["global", "project", "history"];
 
@@ -239,6 +324,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private lastOutputTotalLines = 0;
 	private lastOutputViewportHeight = 20;
 	private transcriptAnchors: TranscriptAnchor[] = [];
+	private lastTranscriptLines: TranscriptLine[] = [];
+	private lastPreviewCheckpoints: readonly Checkpoint[] | undefined;
 	private pendingJumpToCheckpointId: string | undefined;
 	private diffScope: DiffScope = "checkpoint";
 	private diffSubFocus: "files" | "diff" = "files";
@@ -2927,6 +3014,63 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (
+			this.outputTab === "transcript" &&
+			(ch === " " || matchesKey(data, "space") || matchesKey(data, "enter"))
+		) {
+			const curLine = this.lastTranscriptLines[this.transcriptCursor];
+			if (curLine?.checkpointId && curLine.toolIndex !== undefined) {
+				const ckptId = curLine.checkpointId;
+				const toolIdx = curLine.toolIndex;
+				const headerIdx = this.findToolHeaderLine(ckptId, toolIdx);
+				if (this.toggleToolExpandedById(ckptId, toolIdx)) {
+					this.followLive = false;
+					if (headerIdx >= 0 && this.transcriptCursor > headerIdx) {
+						this.transcriptCursor = headerIdx;
+						if (this.transcriptCursor < this.outputScroll) {
+							this.outputScroll = this.transcriptCursor;
+						}
+					}
+					this.tui.requestRender();
+				}
+				return;
+			}
+			// If cursor is on a non-tool line inside a checkpoint that has tools, jump straight to its next tool row
+			const activeId = curLine?.checkpointId ?? this.selectedCheckpointId;
+			if (activeId) {
+				const nextToolIdx = this.findNearestToolLine(activeId, this.transcriptCursor);
+				if (nextToolIdx >= 0) {
+					this.followLive = false;
+					this.transcriptCursor = nextToolIdx;
+					const vh = Math.max(1, this.lastOutputViewportHeight);
+					if (this.transcriptCursor < this.outputScroll) {
+						this.outputScroll = this.transcriptCursor;
+					} else if (this.transcriptCursor >= this.outputScroll + vh) {
+						this.outputScroll = Math.max(0, this.transcriptCursor - vh + 1);
+					}
+					this.tui.requestRender();
+				}
+			}
+			return;
+		}
+		if (this.outputTab === "transcript" && ch === "e") {
+			const curLine = this.lastTranscriptLines[this.transcriptCursor];
+			const activeId = curLine?.checkpointId ?? this.selectedCheckpointId;
+			const targetCkpt = this.findCheckpointForToolToggle(activeId);
+			if (targetCkpt && targetCkpt.tools.length > 0 && !targetCkpt.userBash) {
+				const anyCollapsed = targetCkpt.tools.some((t) => !t.expanded);
+				for (const t of targetCkpt.tools) t.expanded = anyCollapsed;
+				this.followLive = false;
+				this.showToast(
+					anyCollapsed
+						? `Expanded ${targetCkpt.tools.length} tool ${targetCkpt.tools.length === 1 ? "call" : "calls"} in ${targetCkpt.id}`
+						: `Collapsed tool calls in ${targetCkpt.id}`,
+					1600,
+				);
+				this.tui.requestRender();
+			}
+			return;
+		}
+		if (
 			this.outputTab === "tools" &&
 			(ch === " " || matchesKey(data, "space") || matchesKey(data, "enter"))
 		) {
@@ -2937,6 +3081,54 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.tui.requestRender();
 			}
 		}
+	}
+
+	private findCheckpointForToolToggle(checkpointId: string | undefined): Checkpoint | undefined {
+		if (!checkpointId) return this.syncSelectedCheckpoint();
+		if (this.lastPreviewCheckpoints) {
+			const prev = this.lastPreviewCheckpoints.find((c) => c.id === checkpointId);
+			if (prev) return prev;
+		}
+		return this.checkpoints.getById(checkpointId);
+	}
+
+	private toggleToolExpandedById(checkpointId: string, toolIndex: number): boolean {
+		if (this.lastPreviewCheckpoints) {
+			const prev = this.lastPreviewCheckpoints.find((c) => c.id === checkpointId);
+			const tool = prev?.tools[toolIndex];
+			if (tool) {
+				tool.expanded = !tool.expanded;
+				return true;
+			}
+		}
+		return this.checkpoints.toggleToolExpanded(checkpointId, toolIndex);
+	}
+
+	private findToolHeaderLine(checkpointId: string, toolIndex: number): number {
+		for (let i = 0; i < this.lastTranscriptLines.length; i++) {
+			const line = this.lastTranscriptLines[i]!;
+			if (
+				line.checkpointId === checkpointId &&
+				line.toolIndex === toolIndex &&
+				line.toolToggleRow !== false
+			) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	private findNearestToolLine(checkpointId: string, fromLine: number): number {
+		let firstInCkpt = -1;
+		for (let i = 0; i < this.lastTranscriptLines.length; i++) {
+			const line = this.lastTranscriptLines[i]!;
+			if (line.checkpointId !== checkpointId || line.toolIndex === undefined || line.toolToggleRow === false) {
+				continue;
+			}
+			if (firstInCkpt < 0) firstInCkpt = i;
+			if (i >= fromLine) return i;
+		}
+		return firstInCkpt;
 	}
 
 	private handleForkModalInput(data: string, ch: string | undefined): void {
@@ -3714,9 +3906,31 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.focusPane("output");
 				this.diffSubFocus = action.subpane;
 				return;
-			case "toggle_tool":
-				this.checkpoints.toggleToolExpanded(action.checkpointId, action.toolIndex);
+			case "toggle_tool": {
+				const headerIdx =
+					this.outputTab === "transcript"
+						? this.findToolHeaderLine(action.checkpointId, action.toolIndex)
+						: -1;
+				this.toggleToolExpandedById(action.checkpointId, action.toolIndex);
+				if (this.outputTab === "transcript") {
+					this.focusPane("output");
+					this.pendingJumpToCheckpointId = undefined;
+					this.followLive = false;
+					const targetLine =
+						headerIdx >= 0 && action.lineIndex !== undefined && action.lineIndex > headerIdx
+							? headerIdx
+							: (action.lineIndex ?? headerIdx);
+					if (targetLine >= 0) {
+						const maxIdx = Math.max(0, this.lastOutputTotalLines - 1);
+						this.transcriptCursor = Math.max(0, Math.min(maxIdx, targetLine));
+						if (this.transcriptCursor < this.outputScroll) {
+							this.outputScroll = this.transcriptCursor;
+						}
+					}
+					this.syncCheckpointFromTranscriptScroll();
+				}
 				return;
+			}
 			case "jump_delta":
 				this.jumpCheckpointDelta(action.delta);
 				return;
@@ -4075,11 +4289,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								: safeWidth < 96
 									? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${mcpCompact}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
 									: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${mcpWide}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
-			const zenBtn = paint(
-				this.zenMode ? (this.subagentMode ? "z Full" : "z Sidebar") : "z Zen",
-				PALETTE.accent,
-				PALETTE.bold,
-			);
 			const dockedRight =
 				`${paint("scroll above", PALETTE.inkMuted)}${paint(" · ", PALETTE.border)}` +
 				`${paint("Ctrl+]", PALETTE.ink, PALETTE.bold)} ${paint("collapse", PALETTE.inkMuted)}${paint(" · ", PALETTE.border)}` +
@@ -4101,29 +4310,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					cacheBadge = paint(`${pct}% cache`, col);
 				}
 			}
-			const cacheSep = cacheBadge ? ` ${paint("·", PALETTE.border)} ${cacheBadge}` : "";
+			const ctxPercent = parseContextPercentFromMeta(meta);
+			const ctxBar = renderContextFillBar(ctxPercent, safeWidth < 76 ? 6 : 8);
+			const dotSep = paint(" · ", PALETTE.border);
+			const cacheSep = cacheBadge ? `${dotSep}${cacheBadge}` : "";
 			const rightMeta = dockedAboveOverlay
 				? dockedRight
 				: safeWidth < 56
-					? `${cacheBadge ? `${cacheBadge}  ` : ""}${zenBtn}`
+					? `${ctxBar}${cacheBadge ? ` ${cacheBadge}` : ""}`
 					: safeWidth < 76
-						? `${paint(meta.contextLabel, PALETTE.ink)}${cacheSep}  ${zenBtn}`
+						? `${ctxBar}${cacheSep}`
 						: safeWidth < 96
-							? `${paint(`${meta.modelLabel} · ${meta.contextLabel}`, PALETTE.ink)}${cacheSep}  ${zenBtn}`
-							: `${paint(`${meta.modelLabel} (${meta.thinkingLevel}) · ${meta.contextLabel} · ${meta.costLabel}`, PALETTE.ink)}${cacheSep}  ${zenBtn}`;
+							? `${paint(meta.modelLabel, PALETTE.ink)}${dotSep}${ctxBar}${cacheSep}`
+							: `${paint(`${meta.modelLabel} (${meta.thinkingLevel})`, PALETTE.ink)}${dotSep}${ctxBar}${dotSep}${paint(meta.costLabel, PALETTE.ink)}${cacheSep}`;
 			if (!dockedAboveOverlay && visibleWidth(rightMeta) + 1 <= safeWidth) {
-				const zenW = visibleWidth(zenBtn);
-				const zenX = Math.max(0, safeWidth - zenW - 1);
-				this.hitRegions.push({
-					x: zenX,
-					y: statusY,
-					width: zenW,
-					height: 1,
-					action: { type: "toggle_zen" },
-				});
+				const rightEndX = safeWidth - 1;
+				// Make cache badge clickable -> Context tab
 				if (cacheBadge) {
 					const badgeW = visibleWidth(cacheBadge);
-					const badgeX = zenX - 2 - badgeW;
+					const badgeX = rightEndX - badgeW;
 					if (badgeX >= 0) {
 						this.hitRegions.push({
 							x: badgeX,
@@ -4133,6 +4338,26 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							action: { type: "select_output_tab", tab: "context" },
 						});
 					}
+				}
+				// Make context fill bar clickable -> Context tab
+				const barW = visibleWidth(ctxBar);
+				const trailingW =
+					safeWidth < 56
+						? cacheBadge
+							? 1 + visibleWidth(cacheBadge)
+							: 0
+						: safeWidth < 96
+							? visibleWidth(cacheSep)
+							: visibleWidth(`${dotSep}${paint(meta.costLabel, PALETTE.ink)}${cacheSep}`);
+				const barX = rightEndX - trailingW - barW;
+				if (barX >= 0) {
+					this.hitRegions.push({
+						x: barX,
+						y: statusY,
+						width: barW,
+						height: 1,
+						action: { type: "select_output_tab", tab: "context" },
+					});
 				}
 			}
 			bottomMetaLines.push(fillRow(` ${leftMeta}`, `${rightMeta} `, safeWidth));
@@ -5756,6 +5981,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		const isTranscript = this.isTranscriptView();
+		this.lastTranscriptLines = this.outputTab === "transcript" ? rawContentLines : [];
+		this.lastPreviewCheckpoints = forkPreview?.checkpoints;
 		this.lastOutputTotalLines = allCheckpoints.length > 0 ? rawContentLines.length : 0;
 		const maxLineIdx = Math.max(0, rawContentLines.length - 1);
 		const maxScroll = Math.max(0, rawContentLines.length - height);
@@ -5795,7 +6022,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				? this.applyTranscriptCursorMarker(entry.line, width, cursorFocused)
 				: padRight(entry?.line ?? "", width);
 			out.push(renderedLine);
-			if (entry?.toolIndex !== undefined) {
+			if (entry?.toolIndex !== undefined && entry.toolToggleRow !== false) {
 				const ownerId = entry.checkpointId ?? selectedCkpt?.id;
 				if (ownerId) {
 					this.hitRegions.push({
@@ -5807,6 +6034,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							type: "toggle_tool",
 							checkpointId: ownerId,
 							toolIndex: entry.toolIndex,
+							lineIndex: lineIdx,
 						},
 					});
 				}
@@ -5926,7 +6154,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 									k("a/n", "all/none"),
 									k("[/]", "tab"),
 									k("/", "filter"),
-									k("z", "zen"),
 								];
 		} else if (this.activeFocus === "session" && this.hasThreadTree()) {
 			items =
@@ -5972,7 +6199,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("n/N", "fork/wt", true),
 								k("m", "pin"),
 								k("[/]", "filter"),
-								k("z", "zen"),
 							];
 		} else if (this.activeFocus === "output" && this.outputTab === "context") {
 			items =
@@ -5991,10 +6217,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							...(this.contextDrillPath.length > 0 ? [k("Esc", "back", true)] : []),
 							k("f", this.contextShowWindowFree ? "used view" : "window view"),
 							k("[/]", "tab"),
-							k("z", this.zenMode ? (this.subagentMode ? "full" : "sidebar") : "zen"),
 						];
 		} else if (this.activeFocus === "output" && this.outputTab === "diff") {
-			const zenLabel = this.zenMode ? (this.subagentMode ? "full" : "sidebar") : "zen";
 			items =
 				this.diffSubFocus === "diff"
 					? width < 76
@@ -6006,7 +6230,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("s", "scope"),
 								k("[/]", "tab"),
 								k("{/}", "width"),
-								k("z", zenLabel),
 							]
 					: width < 76
 						? [k("j/k", "file"), k("Enter", "diff", true), k("[/]", "tab"), k("{/}", "width")]
@@ -6017,7 +6240,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								k("s", "scope"),
 								k("[/]", "tab"),
 								k("{/}", "width"),
-								k("z", zenLabel),
 							];
 		} else if (this.zenMode) {
 			items = this.subagentMode
@@ -6026,16 +6248,15 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							k("i", "steer", true),
 							k("[/]", "tab"),
 							k("1", "threads"),
-							k("z", "full"),
 						]
 					: [
 							k("i", "steer", true),
 							k("j/k", "scroll"),
 							k("Shift+J/K", "page"),
+							...(this.outputTab === "transcript" ? [k("Space", "tool")] : []),
 							k("[/]", "tab"),
 							k("1", "threads"),
 							k("Ctrl+T", "picker"),
-							k("z", "full"),
 						]
 				: width < 76
 					? [
@@ -6043,50 +6264,76 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							k("/", "cmd"),
 							k("j/k", "cursor"),
 							k("J/K", "page"),
-							k("z", "sidebar"),
 						]
 					: [
 							k("i", "prompt", true),
 							k("/", "cmd"),
 							k("j/k", "cursor"),
 							k("Shift+J/K", "page"),
+							...(this.outputTab === "transcript" ? [k("Space", "tool")] : []),
 							k("[/]", "tab"),
 							k("r", "raw"),
-							k("z", "sidebar"),
 						];
 		} else {
 			items =
 				width < 76
-					? [k("i", "prompt", true), k("/", "cmd"), k("1-4", "pane"), k("j/k", "move"), k("z", "zen")]
+					? [k("i", "prompt", true), k("/", "cmd"), k("1-4", "pane"), k("j/k", "move")]
 					: [
 							k("i", "prompt", true),
 							k("/", "cmd"),
 							k("1-4", "pane"),
 							k("j/k", "move"),
+							...(this.activeFocus === "output" && this.outputTab === "transcript"
+								? [k("Space", "tool")]
+								: []),
 							k("[/]", "tab"),
-							k("z", "zen"),
 							k("Q", "pi tui"),
 						];
 		}
 
-		const left = items.join(paint(" · ", PALETTE.border));
-		const right =
-			width < 64
-				? k("?", "help")
-				: `${k("Ctrl+P", "jump")}${paint(" · ", PALETTE.border)}${k("?", "help")}`;
-		if (width >= 64) {
+		const sep = paint(" · ", PALETTE.border);
+		const left = items.join(sep);
+		const zenBtn = paint(
+			this.zenMode ? (this.subagentMode ? "z Full" : "z Sidebar") : "z Zen",
+			PALETTE.accent,
+			PALETTE.bold,
+		);
+		const jumpBtn = k("Ctrl+P", "jump");
+		const helpBtn = k("?", "help");
+		const showJump = width >= 64;
+		const right = showJump
+			? `${zenBtn}${sep}${jumpBtn}${sep}${helpBtn}`
+			: `${zenBtn}${sep}${helpBtn}`;
+
+		const rightEndX = width - 1;
+		const rightW = visibleWidth(right);
+		const rightStartX = Math.max(0, rightEndX - rightW);
+		const zenW = visibleWidth(zenBtn);
+		const sepW = visibleWidth(sep);
+		const helpW = visibleWidth(helpBtn);
+
+		this.hitRegions.push({
+			x: rightStartX,
+			y: rowY,
+			width: zenW,
+			height: 1,
+			action: { type: "toggle_zen" },
+		});
+		if (showJump) {
+			const jumpX = rightStartX + zenW + sepW;
+			const jumpW = visibleWidth(jumpBtn);
 			this.hitRegions.push({
-				x: Math.max(0, width - visibleWidth(right) - 2),
+				x: jumpX,
 				y: rowY,
-				width: 12,
+				width: jumpW,
 				height: 1,
 				action: { type: "open_quickjump" },
 			});
 		}
 		this.hitRegions.push({
-			x: Math.max(0, width - 9),
+			x: Math.max(0, rightEndX - helpW),
 			y: rowY,
-			width: 8,
+			width: helpW,
 			height: 1,
 			action: { type: "open_help" },
 		});

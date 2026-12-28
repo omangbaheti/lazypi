@@ -853,7 +853,14 @@ export function compositeHelpModal(
 				["Shift+J / K", "Scroll full page down / up (Ctrl+D / Ctrl+U half)"],
 				["h / l · [ / ]", "Switch tab (Transcript / Diff / Tools / Thinking / Context / Raw)"],
 				["r / d / c", "Toggle Raw / Diff / Context tab"],
-				...(outputTab === "tools" ? ([["Space / Enter", "Expand or collapse tool outputs"]] as Array<[string, string]>) : []),
+				...(outputTab === "transcript"
+					? ([
+							["Space / Enter", "Expand or collapse focused tool call (or jump to tool)"],
+							["e", "Expand or collapse all tool calls in checkpoint"],
+						] as Array<[string, string]>)
+					: outputTab === "tools"
+						? ([["Space / Enter", "Expand or collapse tool outputs"]] as Array<[string, string]>)
+						: []),
 				["y", "Copy active output or mouse selection"],
 			],
 		};
