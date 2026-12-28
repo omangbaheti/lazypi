@@ -1440,8 +1440,8 @@ test("pressing n in [2] Checkpoints opens fork name modal and submits onForkChec
 		view.handleInput("n");
 		assert.equal(view.isForkModalOpen(), true);
 		const modalPlain = stripAnsi(view.render(120).join("\n"));
-		assert.ok(modalPlain.includes("Fork Checkpoint c01 (n)"));
-		assert.ok(modalPlain.includes("From") && modalPlain.includes("Name"));
+		assert.ok(modalPlain.includes("Fork Checkpoint c01"));
+		assert.ok(modalPlain.includes("Name") && !modalPlain.includes("From"));
 
 		// Esc cancels without forking
 		view.handleInput("\x1b");
@@ -1901,7 +1901,8 @@ test("UI audit regressions: arrowRight badge, border clipping, Context focus/100
 	assert.equal(unfocusedPlain.includes("100.%"), false, "100% must not render with stray decimal point");
 	assert.ok(unfocusedPlain.includes(" 100%"), `expected ' 100%', got:\n${unfocusedPlain}`);
 	assert.equal(unfocusedRaw.includes("\x1b[7m"), false, "unfocused Context viewport must not emit inverse highlight");
-	assert.ok(unfocusedPlain.includes("▌"), "unfocused Context selected row should show ▌ marker");
+	assert.equal(unfocusedPlain.includes("▌"), false, "unfocused Context selected row should not show redundant ▌ marker");
+	assert.ok(unfocusedRaw.includes("\x1b[33m\x1b[1m"), "unfocused Context selected row should stay highlighted with accent+bold");
 
 	// 4. [3] auto-minimizes when unfocused, expands when focused with column stability between list & inspector focus, Help modal key spacing, Fork modal click-inside, and 'a' enable-all in [3]
 	const { view, skills } = makeHarness(140, 36);
@@ -2070,7 +2071,9 @@ test("UX audit fixes: Zen focus, narrow [3] inspector, no b/Ctrl+B, status alert
 
 		// #5: Status bar toast appears at front without being pushed off behind cwd; z Zen lives on bottom-most keybindings row
 		view.showToast("Important alert toast");
-		const narrowStatus = stripAnsi(view.render(54).slice(-2)[0] ?? "");
+		const narrowRows = view.render(54);
+		const narrowStatus = stripAnsi(narrowRows.slice(-2)[0] ?? "");
+		const narrowFooter = stripAnsi(narrowRows.slice(-1)[0] ?? "");
 		assert.ok(narrowStatus.includes("Important alert"), "toast must stay visible on narrow status bar");
 		assert.equal(narrowStatus.includes("z Zen"), false, "z Zen should no longer sit on the status strip");
 		assert.ok(narrowFooter.includes("z Zen"), "z Zen hotkey must remain visible on the bottom-most keybindings row");

@@ -1187,6 +1187,7 @@ test("PresetsModalController skills picker renders full adjacent SKILL.md panel 
 
 		modal.open();
 		modal.handleInput("n");
+		assert.equal(renderAt(118, 26).plain.includes("▶"), false, "Presets form should omit redundant ▶ arrows alongside accent+bold");
 		for (let i = 0; i < 4; i++) modal.handleInput("\t");
 		assert.equal(modal.getFormField(), "skills");
 		modal.handleInput("\r");
@@ -1220,12 +1221,13 @@ test("PresetsModalController skills picker renders full adjacent SKILL.md panel 
 		modal.handleInput("\x1b[1;2B"); // Shift+Down
 		assert.ok(modal.getSkillPreviewScroll() > afterPgDn, "Shift+Down should peek-scroll preview");
 
-		// 4. Tab focuses preview pane; left row switches to unfocused ▌ marker; G scrolls to very end of file
+		// 4. Tab focuses preview pane; left row switches to accent+bold without redundant ▌ marker; G scrolls to very end of file
 		modal.handleInput("\t");
 		assert.equal(modal.getPickerFocus(), "preview");
 		modal.handleInput("G");
 		snap = renderAt(118, 26);
-		assert.ok(snap.plain.includes("▌"), "left list should show unfocused ▌ marker while preview is focused");
+		assert.equal(snap.plain.includes("▌"), false, "left list should omit redundant ▌ marker while preview is focused");
+		assert.ok(snap.raw.join("\n").includes("\x1b[33m\x1b[1m"), "left list should keep accent+bold highlight while preview is focused");
 		assert.ok(
 			snap.plain.includes("END_OF_FULL_SKILL_CONTENT_MARKER"),
 			"scrolling to bottom should reach the very end of SKILL.md",

@@ -1638,8 +1638,8 @@ export class PresetsModalController {
 				focusEndRow = rowIdx;
 			}
 			const prefix = isFocused
-				? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ${paint(label.padEnd(11), PALETTE.accent, PALETTE.bold)} `
-				: `   ${paint(label.padEnd(11), PALETTE.inkMuted)} `;
+				? ` ${paint(label.padEnd(11), PALETTE.accent, PALETTE.bold)}  `
+				: ` ${paint(label.padEnd(11), PALETTE.inkMuted)}  `;
 			const hintStr = hint && innerW >= 50 ? `${paint(hint, PALETTE.inkMuted)} ` : "";
 			const line = fillRow(`${prefix}${valueRendered}`, hintStr, innerW);
 			rows.push(line);
@@ -1711,8 +1711,8 @@ export class PresetsModalController {
 			focusEndRow = thinkingRowIdx;
 		}
 		const thinkingPrefix = isThinkingFocused
-			? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ${paint("Thinking".padEnd(11), PALETTE.accent, PALETTE.bold)} `
-			: `   ${paint("Thinking".padEnd(11), PALETTE.inkMuted)} `;
+			? ` ${paint("Thinking".padEnd(11), PALETTE.accent, PALETTE.bold)}  `
+			: ` ${paint("Thinking".padEnd(11), PALETTE.inkMuted)}  `;
 		const prefixW = visibleWidth(thinkingPrefix);
 		const visibleLevels = supportedThinking.includes(this.draft.thinking)
 			? supportedThinking
@@ -1822,7 +1822,7 @@ export class PresetsModalController {
 			});
 		}
 		const promptBox = renderBoxPane({
-			title: isPromptFocused ? `${g.play} System Prompt` : "System Prompt",
+			title: "System Prompt",
 			rightLabel: isPromptFocused ? "Enter newline · Tab next" : undefined,
 			width: promptBoxW,
 			height: promptBoxH,
@@ -1915,7 +1915,7 @@ export class PresetsModalController {
 					? `${PALETTE.inverse}${PALETTE.bold}${label}${PALETTE.reset}`
 					: paint(label, baseColor, PALETTE.bold);
 
-			const btnLead = isActionsFocused ? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ` : "   ";
+			const btnLead = " ";
 			let btnX = originX + visibleWidth(btnLead);
 			let btnLine = `${btnLead}${styleBtn(saveLabel, 0, PALETTE.success)}`;
 			deferredHits.push({
@@ -2303,9 +2303,7 @@ export class PresetsModalController {
 							: isChecked
 								? paint(item.label, PALETTE.ink, PALETTE.bold)
 								: paint(item.label, PALETTE.ink);
-					const rowLead = isSel
-						? `${paint("▌", PALETTE.accent)}${indent.slice(1)}`
-						: indent;
+					const rowLead = indent;
 					const left = `${rowLead}${markStyled} ${dotStyled} ${lblStyled}`;
 					const budget = Math.max(8, innerW - visibleWidth(left) - 3);
 					let right = "";

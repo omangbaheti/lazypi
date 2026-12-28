@@ -172,12 +172,12 @@ export function renderDiffViewport(options: {
 	const sepRaw = " · ";
 	const ckptStyled = ckptRaw
 		? effectiveScope === "checkpoint"
-			? paint(ckptRaw, PALETTE.accent, PALETTE.bold, PALETTE.underline)
+			? paint(ckptRaw, PALETTE.accent, PALETTE.bold)
 			: paint(ckptRaw, PALETTE.inkMuted)
 		: "";
 	const allStyled =
 		effectiveScope === "all"
-			? paint(allRaw, PALETTE.accent, PALETTE.bold, PALETTE.underline)
+			? paint(allRaw, PALETTE.accent, PALETTE.bold)
 			: paint(allRaw, PALETTE.inkMuted);
 
 	let totalAdd = 0;
@@ -336,7 +336,7 @@ export function renderDiffViewport(options: {
 					: padRight(truncateToWidth(leftText, filesInnerW, "…"), filesInnerW);
 				fileLines.push(paintSelectedRow(row));
 			} else if (isSel) {
-				const leftStyled = `${paint("▌", PALETTE.accent)}${paintDiffStatus(st)} ${paint(f.path, PALETTE.accent, PALETTE.bold)}`;
+				const leftStyled = ` ${paintDiffStatus(st)} ${paint(f.path, PALETTE.accent, PALETTE.bold)}`;
 				const rightStyled = showStats
 					? `${paint(`+${f.added}`, PALETTE.success)}/${paint(`-${f.removed}`, PALETTE.danger)} `
 					: "";
@@ -447,7 +447,7 @@ export function renderDiffViewport(options: {
 		} else if (isSel) {
 			out.push(
 				fillRow(
-					`${paint("▌", PALETTE.accent)}${paintDiffStatus(st)} ${paint(f.path, PALETTE.accent, PALETTE.bold)}`,
+					` ${paintDiffStatus(st)} ${paint(f.path, PALETTE.accent, PALETTE.bold)}`,
 					`${paint(`+${f.added}`, PALETTE.success)} ${paint(`-${f.removed}`, PALETTE.danger)} `,
 					width,
 				),

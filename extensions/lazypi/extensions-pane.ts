@@ -296,7 +296,7 @@ export function renderExtensionsPane(options: {
 
 	const mkExtTab = (label: string, active: boolean) =>
 		active
-			? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
+			? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)
 			: paint(label, PALETTE.inkMuted);
 	const prefix = "[3]";
 	const sepRaw = compactTabs ? "·" : " · ";
@@ -575,15 +575,16 @@ export function renderExtensionsPane(options: {
 							: paint(glyphPlain, PALETTE.danger);
 				const nameStyled =
 					state === "disabled"
-						? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
-						: state === "model-disabled"
-							? paint(item.name, PALETTE.inkMuted)
-							: isSelRow
-								? paint(item.name, PALETTE.accent, PALETTE.bold)
+						? isSelRow
+							? paint(item.name, PALETTE.accent, PALETTE.bold, PALETTE.strike)
+							: paint(item.name, PALETTE.inkMuted, PALETTE.strike)
+						: isSelRow
+							? paint(item.name, PALETTE.accent, PALETTE.bold)
+							: state === "model-disabled"
+								? paint(item.name, PALETTE.inkMuted)
 								: paint(item.name, PALETTE.ink);
-				const lead = isSelRow ? paint("▌", PALETTE.accent) : " ";
 				const groupDot = sortMode === "alpha" ? `${paint("▪", grpColor)} ` : "";
-				const leftStyled = `${lead}${glyphStyled} ${groupDot}${nameStyled}`;
+				const leftStyled = ` ${glyphStyled} ${groupDot}${nameStyled}`;
 				const rightStyled = showGroupTag
 					? `${paint(grpLabel, grpColor)}${srcBadge ? paint(`·${srcBadge}`, PALETTE.inkMuted) : ""} `
 					: srcBadge
@@ -647,12 +648,13 @@ export function renderExtensionsPane(options: {
 						? paint(glyphPlain, PALETTE.success, PALETTE.bold)
 						: paint(glyphPlain, PALETTE.accent);
 				const nameStyled = !item.enabled
-					? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
+					? isSelRow
+						? paint(item.name, PALETTE.accent, PALETTE.bold, PALETTE.strike)
+						: paint(item.name, PALETTE.inkMuted, PALETTE.strike)
 					: isSelRow
 						? paint(item.name, PALETTE.accent, PALETTE.bold)
 						: paint(item.name, PALETTE.ink);
-				const lead = isSelRow ? paint("▌", PALETTE.accent) : " ";
-				const leftStyled = `${lead}${glyphStyled} ${nameStyled}`;
+				const leftStyled = ` ${glyphStyled} ${nameStyled}`;
 				const rightStyled =
 					extInnerW >= 22
 						? paint(rightPlain, !item.enabled ? PALETTE.inkMuted : PALETTE.info)
@@ -703,12 +705,13 @@ export function renderExtensionsPane(options: {
 					? paint(glyphPlain, PALETTE.success, PALETTE.bold)
 					: paint(glyphPlain, PALETTE.danger);
 				const nameStyled = !item.enabled
-					? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
+					? isSelRow
+						? paint(item.name, PALETTE.accent, PALETTE.bold, PALETTE.strike)
+						: paint(item.name, PALETTE.inkMuted, PALETTE.strike)
 					: isSelRow
 						? paint(item.name, PALETTE.accent, PALETTE.bold)
 						: paint(item.name, PALETTE.ink);
-				const lead = isSelRow ? paint("▌", PALETTE.accent) : " ";
-				extBody.push(padRight(truncateToWidth(`${lead}${glyphStyled} ${nameStyled}`, extInnerW, "…"), extInnerW));
+				extBody.push(padRight(truncateToWidth(` ${glyphStyled} ${nameStyled}`, extInnerW, "…"), extInnerW));
 			}
 
 			const rowY = startY + rowOffsetY + i;

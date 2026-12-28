@@ -928,18 +928,20 @@ function renderNcduRow(options: {
 		: paint(barRaw, color);
 	const bracketL = paint("[", PALETTE.border);
 	const bracketR = paint("]", PALETTE.border);
-	const labelPainted = isFree
-		? paint(displayLabel, PALETTE.inkMuted)
-		: selected
-			? paint(displayLabel, PALETTE.accent, PALETTE.bold)
+	const labelPainted = selected
+		? paint(displayLabel, PALETTE.accent, PALETTE.bold)
+		: isFree
+			? paint(displayLabel, PALETTE.inkMuted)
 			: isDir
 				? paint(displayLabel, color, PALETTE.bold)
 				: paint(displayLabel, PALETTE.ink);
-	const tokPainted = isFree
-		? paint(tokStr, PALETTE.inkMuted)
-		: paint(tokStr, selected ? PALETTE.accent : PALETTE.ink, PALETTE.bold);
+	const tokPainted = selected
+		? paint(tokStr, PALETTE.accent, PALETTE.bold)
+		: isFree
+			? paint(tokStr, PALETTE.inkMuted)
+			: paint(tokStr, PALETTE.ink, PALETTE.bold);
 	const pctPainted = paint(pctStr, PALETTE.inkMuted);
-	const lead = selected ? `${paint("▌", PALETTE.accent)} ` : "  ";
+	const lead = "  ";
 	const left = `${lead}${tokPainted} ${pctPainted} ${bracketL}${barPainted}${bracketR}  ${labelPainted}`;
 	const right = fittedDetail ? paint(rightRaw, PALETTE.inkMuted) : " ";
 	return fillRow(left, right, width);
@@ -1175,7 +1177,7 @@ export function renderContextTreemapViewport(
 					? paintSelectedRow(fillRow(`  ${padPrefix}/..`, " Esc back ", width))
 					: isSel
 						? fillRow(
-								`${paint("▌", PALETTE.accent)} ${padPrefix}${paint("/..", PALETTE.accent, PALETTE.bold)}`,
+								`  ${padPrefix}${paint("/..", PALETTE.accent, PALETTE.bold)}`,
 								paint(" Esc back ", PALETTE.inkMuted),
 								width,
 							)

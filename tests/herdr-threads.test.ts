@@ -772,7 +772,8 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	assert.equal(view.isForkModalOpen(), false, "f in Checkpoints must no longer open fork modal");
 	view.handleInput("N");
 	const wtModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(wtModal.includes("Worktree Fork c01 (N)"));
+	assert.ok(wtModal.includes("Worktree Fork c01"));
+	assert.equal(wtModal.includes("(N)"), false, "Fork modal title should omit redundant hotkey suffix");
 	assert.ok(wtModal.includes("Worktree"));
 	for (const ch of "wt-exp") view.handleInput(ch);
 	view.handleInput("\r");
@@ -781,17 +782,23 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	// n opens regular parallel fork modal, Tab toggles it to worktree!
 	view.handleInput("n");
 	const regModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(regModal.includes("Fork Checkpoint c01 (n)"));
+	assert.ok(regModal.includes("Fork Checkpoint c01"));
+	assert.equal(regModal.includes("(n)"), false, "Fork modal title should omit redundant hotkey suffix");
+	assert.equal(regModal.includes("From"), false, "Fork modal should omit redundant From source row and separator");
+	assert.equal(regModal.includes("Fork of"), false, "Fork modal should omit grey placeholder text beside Name");
 	view.handleInput("\t");
 	const toggledModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(toggledModal.includes("Worktree Fork c01 (N)"));
+	assert.ok(toggledModal.includes("Worktree Fork c01"));
 	view.handleInput("\x1b"); // Esc
 
 	// 9. n/N create fresh parallel threads with selectable base DIR & worktree MODE
 	view.handleInput("1"); // focus [1] Threads
 	view.handleInput("n");
 	const newModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(newModal.includes("New Thread (n)"));
+	assert.ok(newModal.includes("New Thread"));
+	assert.equal(newModal.includes("(n)"), false, "New Thread modal title should omit redundant hotkey suffix");
+	assert.equal(newModal.includes("▶"), false, "New Thread modal should not show redundant ▶ arrow alongside accent highlight");
+	assert.equal(newModal.includes("New thread"), false, "New Thread modal should omit grey placeholder text beside Name");
 	assert.ok(newModal.includes("Dir"));
 	assert.ok(newModal.includes("/repo"));
 	assert.ok(newModal.includes("Same dir"));
@@ -822,7 +829,7 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	// N opens fresh worktree thread modal
 	view.handleInput("N");
 	const newWtModal = stripAnsi(view.render(140).join("\n"));
-	assert.ok(newWtModal.includes("New Worktree Thread (N)"));
+	assert.ok(newWtModal.includes("New Worktree Thread"));
 	for (const ch of "wt-clean") view.handleInput(ch);
 	view.handleInput("\r");
 	assert.deepEqual(newThreads.at(-1), { name: "wt-clean", worktree: true, cwd: "/repo" });
@@ -836,7 +843,7 @@ test("LazyPiWorkspaceView [1] Threads supports Style B Vim chords, Ctrl+T switch
 	view.handleInput("4");
 	view.handleInput("g");
 	view.handleInput("n");
-	assert.ok(stripAnsi(view.render(140).join("\n")).includes("New Thread (n)"));
+	assert.ok(stripAnsi(view.render(140).join("\n")).includes("New Thread"));
 	view.handleInput("\x1b");
 
 	// Context-sensitive hotkey cheatsheet adapts to active pane with Title Case headings
@@ -1506,7 +1513,7 @@ test("Cross-project Global/Project/History tree, 3-column layout, full scrolling
 		assert.equal(view.isForkModalOpen(), false);
 		view.handleInput("n");
 		assert.equal(view.isForkModalOpen(), true);
-		assert.ok(stripAnsi(view.render(150).join("\n")).includes("Fork Checkpoint c02 (n)"));
+		assert.ok(stripAnsi(view.render(150).join("\n")).includes("Fork Checkpoint c02"));
 		view.handleInput("\r");
 		assert.equal(createdForks.length, 1);
 
@@ -1526,7 +1533,7 @@ test("Cross-project Global/Project/History tree, 3-column layout, full scrolling
 		view.handleInput("G"); // jump to Personal app root (under /personal/app)
 		view.handleInput("n");
 		const crossProjModal = stripAnsi(view.render(150).join("\n"));
-		assert.ok(crossProjModal.includes("New Thread (n)"));
+		assert.ok(crossProjModal.includes("New Thread"));
 		assert.ok(crossProjModal.includes("/personal/app"), "n on another project thread should prefill that project's directory");
 		view.handleInput("\x1b");
 	} finally {
@@ -2096,7 +2103,9 @@ test("UX audit fixes: single-Enter thread activation focuses Transcript, Rename 
 		);
 		view.handleInput("r");
 		const renameFrame = stripAnsi(view.render(120).join("\n"));
-		assert.ok(renameFrame.includes("Rename Thread (r)"), "thread rename modal must say Rename Thread (r)");
+		assert.ok(renameFrame.includes("Rename Thread"), "thread rename modal must say Rename Thread");
+		assert.equal(renameFrame.includes("Rename Thread (r)"), false, "title should omit redundant (r)");
+		assert.equal(renameFrame.includes("▶ Name"), false, "single-input rename modal should omit redundant Name field label");
 		view.handleInput("\x1b");
 
 		// #12: Kitty CSI-u Shift+J (\x1b[74;2u) pages down in [1] Threads

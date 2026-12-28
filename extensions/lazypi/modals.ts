@@ -540,7 +540,6 @@ export function compositeForkModal(options: {
 		isThread = false,
 		worktree = false,
 		checkpoint,
-		targetLabel,
 		forkName,
 		baseDir = "",
 		activeField = "name",
@@ -549,25 +548,15 @@ export function compositeForkModal(options: {
 		cursorVisible = true,
 		hitRegions,
 	} = options;
-	const modalW = Math.min(totalWidth - 4, 72);
-	const innerW = modalW - 2;
 	const isRename = mode === "rename";
+	const modalW = Math.min(totalWidth - 4, isRename ? 56 : 72);
+	const innerW = modalW - 2;
 	const isNewThread = mode === "new-thread";
 	const g = getGlyphs();
-	const defaultName = isRename
-		? targetLabel || (isThread ? "Renamed thread" : "Renamed fork")
-		: isNewThread
-			? worktree
-				? "Worktree thread"
-				: "New thread"
-			: checkpoint
-				? `Fork of ${checkpoint.title}`
-				: "Forked conversation";
-
 	const fieldPrefix = (label: string, focused: boolean) =>
 		focused
-			? ` ${paint(g.play, PALETTE.accent, PALETTE.bold)} ${paint(label.padEnd(5), PALETTE.accent, PALETTE.bold)} `
-			: `   ${paint(label.padEnd(5), PALETTE.inkMuted)} `;
+			? ` ${paint(label.padEnd(5), PALETTE.accent, PALETTE.bold)}  `
+			: ` ${paint(label.padEnd(5), PALETTE.inkMuted)}  `;
 
 	const rows: string[] = [];
 	const deferredHits: Array<{
@@ -577,23 +566,6 @@ export function compositeForkModal(options: {
 		action: HitRegion["action"];
 	}> = [];
 
-	if (!isNewThread) {
-		const sourceLabel = isRename
-			? targetLabel || (isThread ? "Selected thread" : "Selected fork")
-			: checkpoint
-				? `${checkpoint.id} · ${checkpoint.title}`
-				: "Current conversation";
-		const renameFieldLabel = isThread ? "Thread" : "Fork";
-		rows.push(
-			fillRow(
-				`   ${paint((isRename ? renameFieldLabel : "From").padEnd(6), PALETTE.inkMuted)} ${paint(sourceLabel, PALETTE.inkMuted)}`,
-				"",
-				innerW,
-			),
-		);
-		rows.push(paint("─".repeat(innerW), PALETTE.border));
-	}
-
 	const nameFocused = isRename || activeField === "name";
 	deferredHits.push({
 		rowOffset: rows.length,
@@ -601,7 +573,9 @@ export function compositeForkModal(options: {
 	});
 	rows.push(
 		fillRow(
-			`${fieldPrefix("Name", nameFocused)}${renderInputText(forkName, defaultName, nameFocused, cursorVisible)}`,
+			isRename
+				? ` ${paint(g.promptChevron, PALETTE.accent, PALETTE.bold)} ${renderInputText(forkName, "", true, cursorVisible)}`
+				: `${fieldPrefix("Name", nameFocused)}${renderInputText(forkName, "", nameFocused, cursorVisible)}`,
 			"",
 			innerW,
 		),
@@ -634,10 +608,10 @@ export function compositeForkModal(options: {
 					action: { type: "select_fork_dir", index: realIdx },
 				});
 				if (isSel) {
-					const line = fillRow(`         ${item}`, "", innerW);
+					const line = fillRow(`        ${item}`, "", innerW);
 					rows.push(paintSelectedRow(line));
 				} else {
-					rows.push(fillRow(`         ${paint(item, PALETTE.inkMuted)}`, "", innerW));
+					rows.push(fillRow(`        ${paint(item, PALETTE.inkMuted)}`, "", innerW));
 				}
 			}
 		}
@@ -661,13 +635,13 @@ export function compositeForkModal(options: {
 			},
 			{
 				rowOffset: modeRowOffset,
-				colOffset: 9,
+				colOffset: 8,
 				width: sameRaw.length,
 				action: { type: "set_fork_worktree", worktree: false },
 			},
 			{
 				rowOffset: modeRowOffset,
-				colOffset: 9 + sameRaw.length + 1,
+				colOffset: 8 + sameRaw.length + 1,
 				width: wtRaw.length,
 				action: { type: "set_fork_worktree", worktree: true },
 			},
@@ -688,19 +662,19 @@ export function compositeForkModal(options: {
 	const box = renderBoxPane({
 		title: isRename
 			? isThread
-				? "Rename Thread (r)"
-				: "Rename Fork (r)"
+				? "Rename Thread"
+				: "Rename Fork"
 			: isNewThread
 				? worktree
-					? "New Worktree Thread (N)"
-					: "New Thread (n)"
+					? "New Worktree Thread"
+					: "New Thread"
 				: worktree
 					? checkpoint
-						? `Worktree Fork ${checkpoint.id} (N)`
-						: "Worktree Fork (N)"
+						? `Worktree Fork ${checkpoint.id}`
+						: "Worktree Fork"
 					: checkpoint
-						? `Fork Checkpoint ${checkpoint.id} (n)`
-						: "Fork Session (n)",
+						? `Fork Checkpoint ${checkpoint.id}`
+						: "Fork Session",
 		rightLabel: isRename
 			? "Enter · Esc"
 			: isNewThread

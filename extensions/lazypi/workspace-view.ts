@@ -4805,7 +4805,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const tabStr = tabLabels
 			.map(([lbl, tab]) =>
 				this.outputTab === tab
-					? paint(lbl, PALETTE.accent, PALETTE.bold, PALETTE.underline)
+					? paint(lbl, PALETTE.accent, PALETTE.bold)
 					: paint(lbl, PALETTE.inkMuted),
 			)
 			.join(paint(tabSepRaw, PALETTE.border));
@@ -4926,7 +4926,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const isActive = activePane === t.pane;
 			tabParts.push(
 				isActive
-					? paint(t.label, PALETTE.accent, PALETTE.bold, PALETTE.underline)
+					? paint(t.label, PALETTE.accent, PALETTE.bold)
 					: paint(t.label, PALETTE.inkMuted),
 			);
 			if (tx < width) {
@@ -5159,7 +5159,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			tabItems
 				.map(([lbl, f]) =>
 					this.threadFilter === f
-						? paint(lbl, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
+						? paint(lbl, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)
 						: paint(lbl, PALETTE.inkMuted),
 				)
 				.join(paint(sepRaw, PALETTE.border));
@@ -5239,7 +5239,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					const right = `${rightTag} `;
 					rows.push(paintSelectedRow(fillRow(left, right, innerW)));
 				} else {
-					const lead = isCurrentProj ? paint("▌", PALETTE.info) : " ";
+					const lead = " ";
 					const caretPainted = paint(caret, isCurrentProj ? PALETTE.accent : PALETTE.inkMuted);
 					const namePainted = paint(
 						t.name,
@@ -5298,10 +5298,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 			if (isSel && isFocused) {
 				const left = ` ${treePre}${kindGlyph} ${collapseTag}${t.name}${wtTag}`;
-				const right = `${t.isCurrent ? "● " : ""}${statusRaw} `;
+				const right = `${statusRaw} `;
 				rows.push(paintSelectedRow(fillRow(left, right, innerW)));
 			} else {
-				const lead = t.isCurrent ? paint("▌", PALETTE.accent) : " ";
+				const lead = " ";
 				const kindPainted = paint(
 					kindGlyph,
 					t.isCurrent
@@ -5404,7 +5404,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const isFocused = this.activeFocus === "checkpoints";
 		const mkTab = (label: string, active: boolean) =>
 			active
-				? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
+				? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)
 				: paint(label, PALETTE.inkMuted);
 		const prefix = "[2]";
 		const previewTag = threadPreview ? paint("preview", PALETTE.accent) : undefined;
@@ -5532,7 +5532,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						ckptBody.push(paintSelectedRow(row));
 					} else if (isSel) {
 						const dotColored = node.isCurrent ? paint("●", PALETTE.success, PALETTE.bold) : " ";
-						const left = `${paint("▌", PALETTE.accent)}${dotColored} ${paint(forkPrefix, PALETTE.border)}${paint(node.name, PALETTE.accent, PALETTE.bold)}`;
+						const left = ` ${dotColored} ${paint(forkPrefix, PALETTE.border)}${paint(node.name, PALETTE.accent, PALETTE.bold)}`;
 						ckptBody.push(metaRight ? fillRow(left, paint(`${metaRight} `, PALETTE.inkMuted), ckptInnerW) : padRight(truncateToWidth(left, ckptInnerW, "…"), ckptInnerW));
 					} else {
 						const dotColored = node.isCurrent ? paint("●", PALETTE.success, PALETTE.bold) : " ";
@@ -5587,7 +5587,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					ckptBody.push(paintSelectedRow(fitted));
 				} else if (isSel) {
 					const markColored = colorMark();
-					const row = `${paint("▌", PALETTE.accent)}${markColored}${paint(ckpt.id, PALETTE.accent, PALETTE.bold)}  ${paint(ckpt.title, PALETTE.ink, PALETTE.bold)}`;
+					const row = ` ${markColored}${paint(ckpt.id, PALETTE.accent, PALETTE.bold)}  ${paint(ckpt.title, PALETTE.ink, PALETTE.bold)}`;
 					ckptBody.push(padRight(truncateToWidth(row, ckptInnerW, "…"), ckptInnerW));
 				} else {
 					const markColored = colorMark();
@@ -5841,7 +5841,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const isFocused = this.activeFocus === "output";
 		const mkTab = (label: string, active: boolean) =>
 			active
-				? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold, PALETTE.underline)
+				? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)
 				: paint(label, PALETTE.inkMuted);
 
 		const forkPreview = this.getActiveForkPreview();
