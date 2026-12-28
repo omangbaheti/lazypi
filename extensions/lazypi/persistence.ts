@@ -56,6 +56,9 @@ export function loadLazyPiConfig(configPath = resolveConfigPath()): PersistedLaz
 				raw.skillSort === "alpha" || raw.skillSort === "group"
 					? raw.skillSort
 					: "group",
+			collapsedSkillGroups: Array.isArray(raw.collapsedSkillGroups)
+				? raw.collapsedSkillGroups.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+				: undefined,
 			skillGroups:
 				raw.skillGroups && typeof raw.skillGroups === "object" && !Array.isArray(raw.skillGroups)
 					? Object.fromEntries(

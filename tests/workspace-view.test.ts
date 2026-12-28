@@ -2473,3 +2473,198 @@ test("Transcript tab displays compact expandable tool calls (Space/Enter/e + mou
 		view.dispose();
 	}
 });
+
+test("[3] Skills supports collapsing individual skill groups via c, Space/Enter on header, mouse click, C fold-all, and auto-expands during / filter", () => {
+	const checkpoints = new CheckpointStore();
+	const skills = [
+		{
+			name: "aws-s3",
+			path: "/skills/aws-s3/SKILL.md",
+			description: "Amazon S3 storage helper",
+			source: "global" as const,
+			enabled: true,
+			state: "enabled" as const,
+			stateSource: "default" as const,
+			group: "aws",
+			groupColor: "\x1b[36m",
+			groupOrder: 0,
+		},
+		{
+			name: "aws-iam",
+			path: "/skills/aws-iam/SKILL.md",
+			description: "Amazon IAM policy helper",
+			source: "global" as const,
+			enabled: false,
+			state: "disabled" as const,
+			stateSource: "global" as const,
+			group: "aws",
+			groupColor: "\x1b[36m",
+			groupOrder: 0,
+		},
+		{
+			name: "impeccable",
+			path: "/skills/impeccable/SKILL.md",
+			description: "Frontend design craft",
+			source: "global" as const,
+			enabled: true,
+			state: "enabled" as const,
+			stateSource: "default" as const,
+			group: "design",
+			groupColor: "\x1b[35m",
+			groupOrder: 1,
+		},
+	];
+	const persisted: string[][] = [];
+
+	const view = new LazyPiWorkspaceView({
+		tui: { terminal: { columns: 132, rows: 34 }, requestRender() {} } as any,
+		checkpoints,
+		extensions: {
+			getSkills: () => skills,
+			getPlugins: () => [],
+			getMcpServers: () => [],
+			getPendingChangeCount: () => 0,
+			getCounts: () => ({
+				enabledSkills: 2,
+				modelDisabledSkills: 0,
+				totalSkills: 3,
+				enabledPlugins: 0,
+				totalPlugins: 0,
+				enabledMcp: 0,
+				totalMcp: 0,
+			}),
+			getSkillScope: () => "global" as const,
+			getSkillSort: () => "group" as const,
+			getMcpScope: () => "global" as const,
+			toggleSkill: () => ({ ok: true, enabled: true, message: "" }),
+			cycleSkillState: () => ({ ok: true, state: "enabled" as const, message: "" }),
+			clearSkillOverride: () => ({ ok: true, state: "enabled" as const, message: "" }),
+			togglePlugin: () => ({ ok: true, enabled: true, message: "" }),
+			setAllSkills() {},
+			setAllPlugins() {},
+		} as any,
+		fuzzy: new FuzzyCommandEngine({ getCommands: () => [], getModels: () => [], getCheckpoints: () => [] }),
+		extensionsCollapsed: false,
+		extensionsTab: "skills",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onCollapsedSkillGroupsChange(groups) {
+				persisted.push([...groups]);
+			},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getSessionMeta: () => ({
+				cwd: "/repo",
+				cwdLabel: "~/repo",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "high",
+				contextLabel: "ctx 10%",
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		view.focusPane("extensions");
+		const initialPlain = stripAnsi(view.render(132).join("\n"));
+		assert.ok(initialPlain.includes("▾ ● aws (2)"), "expanded aws group header should render with down caret");
+		assert.ok(initialPlain.includes("aws-s3"), "aws skills visible initially");
+		assert.ok(initialPlain.includes("aws-iam"), "second aws skill visible initially");
+		assert.ok(initialPlain.includes("▾ ● design (1)"), "expanded design group header should render");
+		assert.ok(initialPlain.includes("impeccable"), "design skill visible initially");
+
+		// 1. Pressing 'c' on a skill collapses its group, focuses the header, hides children, shows group inspector, and persists
+		view.handleInput("c");
+		assert.equal(view.isSkillGroupCollapsed("aws"), true);
+		assert.equal(view.getSelectedSkillGroup(), "aws");
+		assert.deepEqual(persisted.at(-1), ["aws"]);
+		const leftPaneText = () =>
+			view
+				.render(132)
+				.map((line) => stripAnsi(line).slice(0, 42))
+				.join("\n");
+		const collapsedLines = view.render(132).map(stripAnsi);
+		const collapsedLeft = collapsedLines.map((l) => l.slice(0, 42)).join("\n");
+		const collapsedAll = collapsedLines.join("\n");
+		assert.ok(collapsedLeft.includes("▸ ● aws (2)"), "collapsed aws header shows right caret");
+		assert.equal(collapsedLeft.includes("aws-s3"), false, "collapsed group hides its skills from left pane");
+		assert.ok(collapsedAll.includes("Skill Group · aws"), "right inspector renders group summary card");
+		assert.ok(collapsedLeft.includes("impeccable"), "other groups stay expanded");
+
+		// 2. Active '/' filter auto-expands collapsed groups temporarily so matches are visible
+		view.handleInput("/");
+		view.handleInput("s");
+		view.handleInput("3");
+		assert.ok(leftPaneText().includes("aws-s3"), "active / filter reveals matching skill inside collapsed group");
+		view.handleInput("\x1b"); // Esc clears filter -> aws returns to collapsed state
+		const afterEscLeft = leftPaneText();
+		assert.ok(afterEscLeft.includes("▸ ● aws (2)"));
+		assert.equal(afterEscLeft.includes("aws-s3"), false);
+
+		// 3. Space on focused group header expands it back, and Enter toggles it collapsed/expanded too
+		assert.equal(view.getSelectedSkillGroup(), "aws");
+		view.handleInput(" ");
+		assert.equal(view.isSkillGroupCollapsed("aws"), false);
+		assert.deepEqual(persisted.at(-1), []);
+		const expandedLeft = leftPaneText();
+		assert.ok(expandedLeft.includes("▾ ● aws (2)"));
+		assert.ok(expandedLeft.includes("aws-s3"));
+		view.handleInput("\r");
+		assert.equal(view.isSkillGroupCollapsed("aws"), true);
+		view.handleInput("\r");
+		assert.equal(view.isSkillGroupCollapsed("aws"), false);
+
+		// 4. Clicking a group header row toggles collapse/expand via mouse
+		const lines = view.render(132).map(stripAnsi);
+		const designRowY = lines.findIndex((line) => line.includes("▾ ● design (1)"));
+		assert.ok(designRowY >= 0, "design group header row should be rendered");
+		const clickX = lines[designRowY]!.indexOf("design");
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: clickX,
+			y: designRowY,
+			width: 132,
+			height: 34,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(view.isSkillGroupCollapsed("design"), true);
+		const afterClickLeft = leftPaneText();
+		assert.ok(afterClickLeft.includes("▸ ● design (1)"));
+		assert.equal(afterClickLeft.includes("impeccable"), false);
+
+		// 4b. Mouse wheel up from design header moves onto aws-iam skill (navigating through display rows cleanly)
+		view.handleMouse({
+			type: "wheel",
+			button: "none",
+			x: clickX,
+			y: designRowY,
+			width: 132,
+			height: 34,
+			direction: "up",
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(view.getSelectedSkillGroup(), undefined, "wheel up off design header lands on previous visible skill");
+
+		// 5. Shift+C ('C') collapses all groups, and 'C' again expands all groups
+		view.handleInput("C");
+		assert.deepEqual(view.getCollapsedSkillGroups(), ["aws", "design"]);
+		assert.deepEqual(persisted.at(-1), ["aws", "design"]);
+		view.handleInput("C");
+		assert.deepEqual(view.getCollapsedSkillGroups(), []);
+		assert.deepEqual(persisted.at(-1), []);
+	} finally {
+		view.dispose();
+	}
+});

@@ -1762,6 +1762,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 						extensionsCollapsed:
 							restoredUi?.extensionsCollapsed ?? config.extensionsCollapsed,
 						extensionsTab: restoredUi?.extensionsTab ?? config.extensionsTab,
+						collapsedSkillGroups: config.collapsedSkillGroups,
 						selectedCheckpointId: restoredUi?.selectedCheckpointId,
 						outputTab: restoredUi?.outputTab,
 						sidebarWidthRatio:
@@ -1794,6 +1795,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 							onExtensionsTabChange: (tab: ExtensionsTab) => {
 								persistConfig({ extensionsTab: tab });
 								appendUiEntry({ extensionsTab: tab });
+							},
+							onCollapsedSkillGroupsChange: (groups: string[]) => {
+								persistConfig({ collapsedSkillGroups: groups });
 							},
 							onOutputTabChange: (tab) => {
 								if (tab === "diff") {

@@ -143,10 +143,75 @@ export function readSkillMarkdownBody(
 	return content;
 }
 
+export type SkillDisplayRow =
+	| {
+			kind: "header";
+			group: string;
+			color: string;
+			count: number;
+			enabledCount: number;
+			collapsed: boolean;
+		}
+	| { kind: "item"; itemIdx: number; item: FilteredExtensionItem };
+
+/**
+ * Builds the visible row list for the `[3] Skills` tab, emitting collapsible group
+ * headers in `group` sort mode (auto-expanding matching groups while a `/` filter is active).
+ */
+export function buildSkillDisplayRows(
+	extItems: readonly FilteredExtensionItem[],
+	sortMode: SkillSortMode,
+	collapsedGroups?: ReadonlySet<string>,
+	filterQuery = "",
+): SkillDisplayRow[] {
+	const rows: SkillDisplayRow[] = [];
+	if (sortMode !== "group") {
+		for (let idx = 0; idx < extItems.length; idx++) {
+			rows.push({ kind: "item", itemIdx: idx, item: extItems[idx]! });
+		}
+		return rows;
+	}
+	const hasActiveFilter = filterQuery.trim().length > 0;
+	const groupCounts = new Map<string, { total: number; enabled: number }>();
+	for (const it of extItems) {
+		const g = it.group ?? "local";
+		const st = it.state ?? (it.enabled ? "enabled" : "disabled");
+		const bucket = groupCounts.get(g) ?? { total: 0, enabled: 0 };
+		bucket.total++;
+		if (st === "enabled") bucket.enabled++;
+		groupCounts.set(g, bucket);
+	}
+	let lastGroup: string | undefined;
+	let lastCollapsed = false;
+	for (let idx = 0; idx < extItems.length; idx++) {
+		const it = extItems[idx]!;
+		const g = it.group ?? "local";
+		if (g !== lastGroup) {
+			const stats = groupCounts.get(g) ?? { total: 1, enabled: 0 };
+			const collapsed = !hasActiveFilter && Boolean(collapsedGroups?.has(g));
+			rows.push({
+				kind: "header",
+				group: g,
+				color: it.groupColor ?? PALETTE.info,
+				count: stats.total,
+				enabledCount: stats.enabled,
+				collapsed,
+			});
+			lastGroup = g;
+			lastCollapsed = collapsed;
+		}
+		if (!lastCollapsed) {
+			rows.push({ kind: "item", itemIdx: idx, item: it });
+		}
+	}
+	return rows;
+}
+
 export interface RenderExtensionsPaneResult {
 	lines: string[];
 	extCursor: number;
 	extScroll: number;
+	selectedSkillGroup?: string;
 }
 
 export function renderExtensionsPane(options: {
@@ -169,6 +234,8 @@ export function renderExtensionsPane(options: {
 	scopeMode: SkillConfigScope;
 	sortMode: SkillSortMode;
 	mcpScopeMode?: SkillConfigScope;
+	collapsedSkillGroups?: ReadonlySet<string>;
+	selectedSkillGroup?: string;
 	hitRegions: HitRegion[];
 }): RenderExtensionsPaneResult {
 	const ox = options.startX ?? 0;
@@ -269,6 +336,7 @@ export function renderExtensionsPane(options: {
 	const extBody: string[] = [];
 	const extCursor = Math.max(0, Math.min(options.extCursor, Math.max(0, extItems.length - 1)));
 	let extScroll = options.extScroll;
+	let selectedSkillGroupOut: string | undefined = options.selectedSkillGroup;
 
 	let rowOffsetY = 1;
 
@@ -389,46 +457,47 @@ export function renderExtensionsPane(options: {
 			),
 		);
 	} else if (extensionsTab === "skills") {
-		type SkillDisplayRow =
-			| { kind: "header"; group: string; color: string; count: number }
-			| { kind: "item"; itemIdx: number; item: FilteredExtensionItem };
-
-		const displayRows: SkillDisplayRow[] = [];
-		if (sortMode === "group") {
-			const groupCounts = new Map<string, number>();
-			for (const it of extItems) {
-				const g = it.group ?? "local";
-				groupCounts.set(g, (groupCounts.get(g) ?? 0) + 1);
-			}
-			let lastGroup: string | undefined;
-			for (let idx = 0; idx < extItems.length; idx++) {
-				const it = extItems[idx]!;
-				const g = it.group ?? "local";
-				if (g !== lastGroup) {
-					displayRows.push({
-						kind: "header",
-						group: g,
-						color: it.groupColor ?? PALETTE.info,
-						count: groupCounts.get(g) ?? 1,
-					});
-					lastGroup = g;
-				}
-				displayRows.push({ kind: "item", itemIdx: idx, item: it });
-			}
-		} else {
-			for (let idx = 0; idx < extItems.length; idx++) {
-				displayRows.push({ kind: "item", itemIdx: idx, item: extItems[idx]! });
-			}
-		}
-
-		// Keep selected skill row (and its group header if right above it) in view
-		let cursorDisplayIdx = displayRows.findIndex(
-			(r) => r.kind === "item" && r.itemIdx === extCursor,
+		const displayRows = buildSkillDisplayRows(
+			extItems,
+			sortMode,
+			options.collapsedSkillGroups,
+			extFilterQuery,
 		);
-		if (cursorDisplayIdx < 0) cursorDisplayIdx = 0;
+
+		// Resolve cursor position (either a group header or an expanded skill row)
+		let resolvedSelectedGroup = sortMode === "group" ? options.selectedSkillGroup : undefined;
+		let cursorDisplayIdx = -1;
+		if (resolvedSelectedGroup !== undefined) {
+			cursorDisplayIdx = displayRows.findIndex(
+				(r) => r.kind === "header" && r.group === resolvedSelectedGroup,
+			);
+			if (cursorDisplayIdx < 0) resolvedSelectedGroup = undefined;
+		}
+		if (cursorDisplayIdx < 0) {
+			cursorDisplayIdx = displayRows.findIndex(
+				(r) => r.kind === "item" && r.itemIdx === extCursor,
+			);
+		}
+		if (cursorDisplayIdx < 0 && extItems[extCursor]) {
+			// Selected skill's group is collapsed -> land cursor cleanly on its group header
+			const parentGroup = extItems[extCursor]!.group ?? "local";
+			cursorDisplayIdx = displayRows.findIndex(
+				(r) => r.kind === "header" && r.group === parentGroup,
+			);
+			if (cursorDisplayIdx >= 0) resolvedSelectedGroup = parentGroup;
+		}
+		if (cursorDisplayIdx < 0) {
+			cursorDisplayIdx = 0;
+			const first = displayRows[0];
+			if (first?.kind === "header") resolvedSelectedGroup = first.group;
+		}
+		selectedSkillGroupOut = resolvedSelectedGroup;
+
 		if (cursorDisplayIdx < extScroll) {
 			extScroll =
-				cursorDisplayIdx > 0 && displayRows[cursorDisplayIdx - 1]?.kind === "header"
+				resolvedSelectedGroup === undefined &&
+				cursorDisplayIdx > 0 &&
+				displayRows[cursorDisplayIdx - 1]?.kind === "header"
 					? cursorDisplayIdx - 1
 					: cursorDisplayIdx;
 		}
@@ -437,17 +506,45 @@ export function renderExtensionsPane(options: {
 		}
 		extScroll = Math.max(0, Math.min(extScroll, Math.max(0, displayRows.length - listSpace)));
 
+		const glyphs = getGlyphs();
 		for (let i = 0; i < listSpace; i++) {
 			const row = displayRows[extScroll + i];
 			if (!row) break;
+			const rowY = startY + rowOffsetY + i;
 			if (row.kind === "header") {
-				const hdr = ` ${paint("●", row.color, PALETTE.bold)} ${paint(row.group, row.color, PALETTE.bold)} ${paint(`(${row.count})`, PALETTE.inkMuted)}`;
-				extBody.push(padRight(truncateToWidth(hdr, extInnerW, "…"), extInnerW));
+				const caret = row.collapsed ? glyphs.caretRight : glyphs.caretDown;
+				const isSelHdr = resolvedSelectedGroup === row.group;
+				const isCurHdr = isFocused && isSelHdr;
+				const showRatio = extInnerW >= 24 && row.count > 0;
+				const ratioPlain = showRatio ? `${row.enabledCount}/${row.count} ` : "";
+				if (isCurHdr) {
+					const leftPlain = ` ${caret} ● ${row.group} (${row.count})`;
+					const fitted = ratioPlain
+						? fillRow(leftPlain, ratioPlain, extInnerW)
+						: padRight(truncateToWidth(leftPlain, extInnerW, "…"), extInnerW);
+					extBody.push(paintSelectedRow(fitted));
+				} else {
+					const caretStyled = paint(caret, row.collapsed || isSelHdr ? PALETTE.accent : PALETTE.inkMuted);
+					const leftStyled = ` ${caretStyled} ${paint("●", row.color, PALETTE.bold)} ${paint(row.group, isSelHdr ? PALETTE.accent : row.color, PALETTE.bold)} ${paint(`(${row.count})`, PALETTE.inkMuted)}`;
+					const rightStyled = ratioPlain ? paint(ratioPlain, PALETTE.inkMuted) : "";
+					extBody.push(
+						rightStyled
+							? fillRow(leftStyled, rightStyled, extInnerW)
+							: padRight(truncateToWidth(leftStyled, extInnerW, "…"), extInnerW),
+					);
+				}
+				hitRegions.push({
+					x: ox + 1,
+					y: rowY,
+					width: extInnerW,
+					height: 1,
+					action: { type: "toggle_skill_group", group: row.group },
+				});
 				continue;
 			}
 
 			const { item, itemIdx } = row;
-			const isSelRow = itemIdx === extCursor;
+			const isSelRow = resolvedSelectedGroup === undefined && itemIdx === extCursor;
 			const isCur = isFocused && isSelRow;
 			const state = item.state ?? (item.enabled ? "enabled" : "disabled");
 			const glyphPlain = state === "enabled" ? "●" : state === "model-disabled" ? getGlyphs().modelOff : "○";
@@ -499,8 +596,7 @@ export function renderExtensionsPane(options: {
 				);
 			}
 
-			const rowY = startY + rowOffsetY + i;
-			hitRegions.push({
+					hitRegions.push({
 				x: ox + 1,
 				y: rowY,
 				width: extInnerW,
@@ -646,6 +742,7 @@ export function renderExtensionsPane(options: {
 		}),
 		extCursor,
 		extScroll,
+		selectedSkillGroup: extensionsTab === "skills" && sortMode === "group" ? selectedSkillGroupOut : undefined,
 	};
 }
 
@@ -674,6 +771,8 @@ export function renderExtensionInspector(options: {
 	activeScope: SkillConfigScope;
 	mcpScope: SkillConfigScope;
 	sortMode: SkillSortMode;
+	selectedSkillGroup?: string;
+	collapsedSkillGroups?: ReadonlySet<string>;
 	markdown: TranscriptMarkdownRenderer;
 	skillContentCache: Map<string, string>;
 	hitRegions: HitRegion[];
@@ -698,6 +797,54 @@ export function renderExtensionInspector(options: {
 	const innerW = width - 2;
 	const viewportH = Math.max(1, height - 2);
 	const lines: string[] = [];
+
+	if (extensionsTab === "skills" && sortMode === "group" && options.selectedSkillGroup) {
+		const grpName = options.selectedSkillGroup;
+		const grpItems = filteredItems.filter((it) => (it.group ?? "local") === grpName);
+		const grpColor = grpItems[0]?.groupColor ?? PALETTE.info;
+		const isCollapsed = Boolean(options.collapsedSkillGroups?.has(grpName));
+		const g = getGlyphs();
+		let enabledN = 0;
+		let modelOffN = 0;
+		let disabledN = 0;
+		for (const it of grpItems) {
+			const st = it.state ?? (it.enabled ? "enabled" : "disabled");
+			if (st === "enabled") enabledN++;
+			else if (st === "model-disabled") modelOffN++;
+			else disabledN++;
+		}
+		lines.push(
+			`  ${paint("●", grpColor, PALETTE.bold)} ${paint(grpName, grpColor, PALETTE.bold)} ${paint(`(${grpItems.length} ${grpItems.length === 1 ? "skill" : "skills"})`, PALETTE.inkMuted)}  ${paint(isCollapsed ? `${g.caretRight} collapsed` : `${g.caretDown} expanded`, isCollapsed ? PALETTE.accent : PALETTE.inkMuted)}`,
+			`  ${paint(`● ${enabledN} enabled`, PALETTE.success)} · ${paint(`${g.modelOff} ${modelOffN} model-off`, PALETTE.accent)} · ${paint(`○ ${disabledN} disabled`, PALETTE.inkMuted)}`,
+			`  ${paint("Space / Enter / c", PALETTE.ink, PALETTE.bold)} ${paint("toggle group", PALETTE.inkMuted)} · ${paint("C", PALETTE.ink, PALETTE.bold)} ${paint("collapse/expand all", PALETTE.inkMuted)}`,
+			`  ${paint("─".repeat(Math.max(4, innerW - 4)), PALETTE.border)}`,
+		);
+		for (const it of grpItems) {
+			const st = it.state ?? (it.enabled ? "enabled" : "disabled");
+			const glyph = st === "enabled" ? paint("●", PALETTE.success, PALETTE.bold) : st === "model-disabled" ? paint(g.modelOff, PALETTE.accent) : paint("○", PALETTE.danger);
+			const namePaint = st === "disabled" ? paint(it.name, PALETTE.inkMuted, PALETTE.strike) : st === "model-disabled" ? paint(it.name, PALETTE.inkMuted) : paint(it.name, PALETTE.ink, PALETTE.bold);
+			const desc = it.description.replace(/\s+/g, " ").trim();
+			lines.push(`  ${glyph} ${namePaint}${desc ? `  ${paint(desc, PALETTE.inkMuted)}` : ""}`);
+		}
+		const maxScroll = Math.max(0, lines.length - viewportH);
+		const scroll = Math.max(0, Math.min(options.extInspectorScroll, maxScroll));
+		const visible = lines.slice(scroll, scroll + viewportH).map((l) => padRight(l, innerW));
+		return {
+			lines: renderBoxPane({
+				title: `Skill Group · ${grpName}`,
+				rightLabel: isCollapsed ? "collapsed" : "expanded",
+				width,
+				height,
+				focused: extInspectorFocused,
+				lines: visible,
+			}),
+			extInspectorScroll: scroll,
+			lastExtInspectorMaxScroll: maxScroll,
+			lastExtInspectorViewportHeight: viewportH,
+			lastExtInspectorSkillKey: `group:${grpName}`,
+			mcpToolCursor: options.mcpToolCursor,
+		};
+	}
 
 	if (extensionsTab === "skills") {
 		const skills = extensions.getSkills();

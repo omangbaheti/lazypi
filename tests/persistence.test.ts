@@ -24,6 +24,7 @@ test("saveLazyPiConfig and loadLazyPiConfig round-trip cleanly", () => {
 				extensionsTab: "plugins",
 				disabledSkills: ["unity-cli", "tdd-local"],
 				disabledPlugins: ["npm:pi-open-tui"],
+				collapsedSkillGroups: ["aws", "design"],
 			},
 			path,
 		);
@@ -35,6 +36,7 @@ test("saveLazyPiConfig and loadLazyPiConfig round-trip cleanly", () => {
 		assert.equal(reloaded.extensionsTab, "plugins");
 		assert.deepEqual(reloaded.disabledSkills, ["unity-cli", "tdd-local"]);
 		assert.deepEqual(reloaded.disabledPlugins, ["npm:pi-open-tui"]);
+		assert.deepEqual(reloaded.collapsedSkillGroups, ["aws", "design"]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

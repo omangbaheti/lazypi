@@ -825,6 +825,7 @@ export function compositeHelpModal(
 				? [
 						["Space", "Cycle skill state (enabled / model-off / disabled)"],
 						["Enter", "Read SKILL.md inspector (j/k scroll · Esc back)"],
+						["c / C", "Collapse/expand skill group (or Space/Enter on header) · fold all"],
 						["A · a / n", "Toggle all skills off/on · enable all / disable all"],
 						["s / t / u", "Sort (Group / A-Z) · scope (Global / Project) · unset override"],
 					]

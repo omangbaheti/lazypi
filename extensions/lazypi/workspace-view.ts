@@ -39,6 +39,7 @@ import {
 } from "./diff-view.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
 import {
+	buildSkillDisplayRows,
 	type FilteredExtensionItem,
 	getFilteredExtensions,
 	renderExtensionInspector,
@@ -137,6 +138,7 @@ export interface WorkspaceCallbacks {
 	onDisableLazyPi?(): void;
 	onToggleExtCollapse(collapsed: boolean): void;
 	onExtensionsTabChange(tab: ExtensionsTab): void;
+	onCollapsedSkillGroupsChange?(groups: string[]): void;
 	onOutputTabChange?(tab: OutputTab): void;
 	onLayoutResize?(ratios: {
 		sidebarWidthRatio: number;
@@ -310,6 +312,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private extensionsTab: ExtensionsTab;
 	private extCursor = 0;
 	private extScroll = 0;
+	private collapsedSkillGroups: Set<string>;
+	private selectedSkillGroup: string | undefined;
 	private extFilterMode = false;
 	private extFilterQuery = "";
 	private extInspectorFocused = false;
@@ -454,6 +458,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		subagentLabel?: string;
 		extensionsCollapsed?: boolean;
 		extensionsTab?: ExtensionsTab;
+		collapsedSkillGroups?: readonly string[];
 		selectedCheckpointId?: string;
 		outputTab?: OutputTab;
 		sidebarWidthRatio?: number;
@@ -509,6 +514,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 		this.extensionsCollapsed = options.extensionsCollapsed ?? false;
 		this.extensionsTab = options.extensionsTab ?? "skills";
+		this.collapsedSkillGroups = new Set(options.collapsedSkillGroups ?? []);
 		this.selectedCheckpointId = options.selectedCheckpointId;
 		this.outputTab = options.outputTab ?? "transcript";
 		this.sidebarWidthRatio =
@@ -1052,10 +1058,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
+	getCollapsedSkillGroups(): string[] {
+		return Array.from(this.collapsedSkillGroups).sort();
+	}
+
+	isSkillGroupCollapsed(group: string): boolean {
+		return this.collapsedSkillGroups.has(group);
+	}
+
+	getSelectedSkillGroup(): string | undefined {
+		return this.selectedSkillGroup;
+	}
+
 	selectExtensionsTab(tab: ExtensionsTab): void {
 		this.extensionsTab = tab;
 		this.extCursor = 0;
 		this.extScroll = 0;
+		this.selectedSkillGroup = undefined;
 		this.callbacks.onExtensionsTabChange(tab);
 		if (this.extensionsCollapsed) {
 			this.setExtensionsCollapsed(false);
@@ -1598,7 +1617,105 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.extensions.setSkillSort?.(next);
 		this.extCursor = 0;
 		this.extScroll = 0;
+		this.selectedSkillGroup = undefined;
 		this.showToast(`Skills sort ${getGlyphs().arrowRight} ${next === "group" ? "By Group" : "Alphabetical (A-Z)"}`);
+	}
+
+	private persistCollapsedSkillGroups(): void {
+		this.callbacks.onCollapsedSkillGroupsChange?.(this.getCollapsedSkillGroups());
+	}
+
+	private toggleSkillGroupCollapse(group: string, focusHeader = true): void {
+		if (!group) return;
+		if (this.collapsedSkillGroups.has(group)) {
+			this.collapsedSkillGroups.delete(group);
+		} else {
+			this.collapsedSkillGroups.add(group);
+		}
+		if (focusHeader) {
+			this.selectedSkillGroup = group;
+		}
+		this.persistCollapsedSkillGroups();
+		this.tui.requestRender();
+	}
+
+	private toggleAllSkillGroupsCollapse(items: readonly FilteredExtensionItem[]): void {
+		const groups: string[] = [];
+		const seen = new Set<string>();
+		for (const it of items) {
+			const g = it.group ?? "local";
+			if (!seen.has(g)) {
+				seen.add(g);
+				groups.push(g);
+			}
+		}
+		if (groups.length === 0) return;
+		const anyExpanded = groups.some((g) => !this.collapsedSkillGroups.has(g));
+		if (anyExpanded) {
+			for (const g of groups) this.collapsedSkillGroups.add(g);
+			const activeGroup =
+				this.selectedSkillGroup ?? items[this.extCursor]?.group ?? groups[0];
+			this.selectedSkillGroup = activeGroup;
+			this.showToast(`Collapsed ${groups.length} skill ${groups.length === 1 ? "group" : "groups"}`, 1600);
+		} else {
+			for (const g of groups) this.collapsedSkillGroups.delete(g);
+			this.showToast("Expanded all skill groups", 1600);
+		}
+		this.persistCollapsedSkillGroups();
+		this.tui.requestRender();
+	}
+
+	private moveExtensionsCursor(
+		items: readonly FilteredExtensionItem[],
+		delta: number,
+		targetEdge?: "top" | "bottom",
+	): void {
+		if (this.extensionsTab === "skills" && this.getSkillSort() === "group") {
+			const rows = buildSkillDisplayRows(
+				items,
+				"group",
+				this.collapsedSkillGroups,
+				this.extFilterQuery,
+			);
+			if (rows.length === 0) return;
+			let curIdx = -1;
+			if (this.selectedSkillGroup !== undefined) {
+				curIdx = rows.findIndex(
+					(r) => r.kind === "header" && r.group === this.selectedSkillGroup,
+				);
+			}
+			if (curIdx < 0) {
+				curIdx = rows.findIndex((r) => r.kind === "item" && r.itemIdx === this.extCursor);
+			}
+			if (curIdx < 0 && items[this.extCursor]) {
+				const parentGroup = items[this.extCursor]!.group ?? "local";
+				curIdx = rows.findIndex((r) => r.kind === "header" && r.group === parentGroup);
+			}
+			if (curIdx < 0) curIdx = 0;
+			const nextIdx =
+				targetEdge === "top"
+					? 0
+					: targetEdge === "bottom"
+						? rows.length - 1
+						: Math.max(0, Math.min(rows.length - 1, curIdx + delta));
+			const nextRow = rows[nextIdx]!;
+			if (nextRow.kind === "header") {
+				this.selectedSkillGroup = nextRow.group;
+			} else {
+				this.selectedSkillGroup = undefined;
+				this.extCursor = nextRow.itemIdx;
+			}
+			return;
+		}
+		this.selectedSkillGroup = undefined;
+		if (items.length === 0) return;
+		if (targetEdge === "top") {
+			this.extCursor = 0;
+		} else if (targetEdge === "bottom") {
+			this.extCursor = items.length - 1;
+		} else {
+			this.extCursor = Math.max(0, Math.min(items.length - 1, this.extCursor + delta));
+		}
 	}
 
 	private notifyPrefixMutation(toastMessage: string, mutationReason: string): void {
@@ -1824,6 +1941,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				if (clean) {
 					this.extFilterQuery += clean;
 					this.extCursor = 0;
+					this.selectedSkillGroup = undefined;
 					this.tui.requestRender();
 				}
 				return;
@@ -1833,6 +1951,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				if (matchesKey(data, "escape")) {
 					this.extFilterQuery = "";
 					this.extCursor = 0;
+					this.selectedSkillGroup = undefined;
 				}
 				this.tui.requestRender();
 				return;
@@ -1841,24 +1960,28 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const cut = findPrevWordBoundary(this.extFilterQuery, this.extFilterQuery.length);
 				this.extFilterQuery = this.extFilterQuery.slice(0, cut);
 				this.extCursor = 0;
+				this.selectedSkillGroup = undefined;
 				this.tui.requestRender();
 				return;
 			}
 			if (matchesKey(data, "backspace") || data === "\x7f") {
 				this.extFilterQuery = this.extFilterQuery.slice(0, prevCodePointIndex(this.extFilterQuery, this.extFilterQuery.length));
 				this.extCursor = 0;
+				this.selectedSkillGroup = undefined;
 				this.tui.requestRender();
 				return;
 			}
 			if (matchesKey(data, "ctrl+u")) {
 				this.extFilterQuery = "";
 				this.extCursor = 0;
+				this.selectedSkillGroup = undefined;
 				this.tui.requestRender();
 				return;
 			}
 			if (ch !== undefined) {
 				this.extFilterQuery += ch;
 				this.extCursor = 0;
+				this.selectedSkillGroup = undefined;
 				this.tui.requestRender();
 			}
 			return;
@@ -2560,7 +2683,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return;
 			}
 			if (ch === " " || matchesKey(data, "space")) {
-				this.toggleExtensionAt(this.extCursor);
+				if (this.selectedSkillGroup !== undefined && this.getSkillSort() === "group") {
+					this.toggleSkillGroupCollapse(this.selectedSkillGroup, true);
+				} else {
+					this.toggleExtensionAt(this.extCursor);
+				}
 				this.tui.requestRender();
 				return;
 			}
@@ -2666,24 +2793,22 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 		const items = this.getFilteredExtensions();
 		if (lowerJCount > 0) {
-			if (items.length > 0) {
-				this.extCursor = Math.min(items.length - 1, this.extCursor + lowerJCount);
-			}
+			this.moveExtensionsCursor(items, lowerJCount);
 			this.tui.requestRender();
 			return;
 		}
 		if (lowerKCount > 0) {
-			this.extCursor = Math.max(0, this.extCursor - lowerKCount);
+			this.moveExtensionsCursor(items, -lowerKCount);
 			this.tui.requestRender();
 			return;
 		}
 		if (ch === "g") {
-			this.extCursor = 0;
+			this.moveExtensionsCursor(items, 0, "top");
 			this.tui.requestRender();
 			return;
 		}
 		if (ch === "G") {
-			this.extCursor = Math.max(0, items.length - 1);
+			this.moveExtensionsCursor(items, 0, "bottom");
 			this.tui.requestRender();
 			return;
 		}
@@ -2695,6 +2820,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (matchesKey(data, "enter")) {
+			if (
+				this.extensionsTab === "skills" &&
+				this.getSkillSort() === "group" &&
+				this.selectedSkillGroup !== undefined
+			) {
+				this.toggleSkillGroupCollapse(this.selectedSkillGroup, true);
+				return;
+			}
 			if (this.extensionsTab === "skills" || this.extensionsTab === "mcp") {
 				this.extInspectorFocused = true;
 				this.tui.requestRender();
@@ -2705,11 +2838,30 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (ch === " " || matchesKey(data, "space")) {
+			if (
+				this.extensionsTab === "skills" &&
+				this.getSkillSort() === "group" &&
+				this.selectedSkillGroup !== undefined
+			) {
+				this.toggleSkillGroupCollapse(this.selectedSkillGroup, true);
+				return;
+			}
 			this.toggleExtensionAt(this.extCursor);
 			this.tui.requestRender();
 			return;
 		}
 		if (this.extensionsTab === "skills") {
+			if (ch === "c" && this.getSkillSort() === "group") {
+				const targetGroup = this.selectedSkillGroup ?? items[this.extCursor]?.group ?? "local";
+				if (items.length > 0) {
+					this.toggleSkillGroupCollapse(targetGroup, true);
+				}
+				return;
+			}
+			if (ch === "C" && this.getSkillSort() === "group") {
+				this.toggleAllSkillGroupsCollapse(items);
+				return;
+			}
 			if (ch === "t") {
 				this.toggleSkillScope();
 				return;
@@ -2723,6 +2875,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				return;
 			}
 			if (ch === "u") {
+				if (this.selectedSkillGroup !== undefined) return;
 				const target = items[this.extCursor];
 				if (target && this.extensions.unsetSkillOverride) {
 					const res = this.extensions.unsetSkillOverride(target.id);
@@ -3617,7 +3770,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					}
 					const items = this.getFilteredExtensions();
 					if (items.length > 0) {
-						this.extCursor = Math.max(0, Math.min(items.length - 1, this.extCursor + delta));
+						this.moveExtensionsCursor(items, delta);
 					}
 					return { handled: true, render: true };
 				}
@@ -3653,7 +3806,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				) {
 					const items = this.getFilteredExtensions();
 					if (items.length > 0) {
-						this.extCursor = Math.max(0, Math.min(items.length - 1, this.extCursor + delta));
+						this.moveExtensionsCursor(items, delta);
 					}
 					return { handled: true, render: true };
 				}
@@ -3831,15 +3984,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			case "select_ext_tab":
 				this.selectExtensionsTab(action.tab);
 				return;
-			case "select_ext_row":
+			case "select_ext_row": {
+				const wasOnHeader = this.selectedSkillGroup !== undefined;
 				this.focusPane("extensions");
 				this.extInspectorFocused = false;
-				if (action.toggle || this.extCursor === action.index) {
+				this.selectedSkillGroup = undefined;
+				if (action.toggle || (!wasOnHeader && this.extCursor === action.index)) {
 					this.extCursor = action.index;
 					this.toggleExtensionAt(action.index);
 				} else {
 					this.extCursor = action.index;
 				}
+				return;
+			}
+			case "toggle_skill_group":
+				this.focusPane("extensions");
+				this.extInspectorFocused = false;
+				this.toggleSkillGroupCollapse(action.group, true);
 				return;
 			case "focus_ext_inspector":
 				this.focusPane("extensions");
@@ -5499,10 +5660,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			scopeMode: this.getSkillScope(),
 			sortMode: this.getSkillSort(),
 			mcpScopeMode: this.getMcpScope(),
+			collapsedSkillGroups: this.collapsedSkillGroups,
+			selectedSkillGroup: this.selectedSkillGroup,
 			hitRegions: this.hitRegions,
 		});
 		this.extCursor = res.extCursor;
 		this.extScroll = res.extScroll;
+		this.selectedSkillGroup = res.selectedSkillGroup;
 		return res.lines;
 	}
 
@@ -5642,6 +5806,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				activeScope: this.getSkillScope(),
 				mcpScope: this.getMcpScope(),
 				sortMode: this.getSkillSort(),
+				selectedSkillGroup: this.selectedSkillGroup,
+				collapsedSkillGroups: this.collapsedSkillGroups,
 				markdown: this.markdown,
 				skillContentCache: this.skillContentCache,
 				hitRegions: this.hitRegions,
@@ -6139,24 +6305,41 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 									k("Space", "cycle state"),
 									k("t", "scope"),
 								]
-						: width < 76
-							? [
-									k("Space", "cycle", true),
-									k("Enter", "read"),
-									k("t", "scope"),
-									k("s", "sort"),
-									k("[/]", "tab"),
-								]
-							: [
-									k("Space", "cycle state", true),
-									k("Enter", "read skill"),
-									k("t", "scope"),
-									k("s", "sort"),
-									k("A", "all off/on"),
-									k("u", "unset"),
-									k("/", "filter"),
-									k("[/]", "tab"),
-								]
+						: this.selectedSkillGroup !== undefined && this.getSkillSort() === "group"
+							? width < 76
+								? [
+										k("Space/Enter", "fold", true),
+										k("C", "fold all"),
+										k("s", "sort"),
+										k("[/]", "tab"),
+									]
+								: [
+										k("Space/Enter", "fold group", true),
+										k("C", "fold all"),
+										k("t", "scope"),
+										k("s", "sort"),
+										k("/", "filter"),
+										k("[/]", "tab"),
+									]
+							: width < 76
+								? [
+										k("Space", "cycle", true),
+										k("Enter", "read"),
+										...(this.getSkillSort() === "group" ? [k("c/C", "fold")] : []),
+										k("s", "sort"),
+										k("[/]", "tab"),
+									]
+								: [
+										k("Space", "cycle state", true),
+										k("Enter", "read skill"),
+										...(this.getSkillSort() === "group" ? [k("c/C", "fold")] : []),
+										k("t", "scope"),
+										k("s", "sort"),
+										k("A", "all off/on"),
+										k("u", "unset"),
+										k("/", "filter"),
+										k("[/]", "tab"),
+									]
 					: this.extensionsTab === "mcp"
 						? this.extInspectorFocused
 							? width < 76

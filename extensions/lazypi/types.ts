@@ -282,6 +282,7 @@ export interface PersistedLazyPiConfig {
 	skillScope?: SkillConfigScope;
 	skillSort?: SkillSortMode;
 	skillGroups?: Record<string, string>;
+	collapsedSkillGroups?: string[];
 	sidebarWidthRatio?: number;
 	threadsWidthRatio?: number;
 	diffFilesWidthRatio?: number;
@@ -385,6 +386,7 @@ export interface HitRegion {
 		| { type: "select_ext_row"; index: number; toggle: boolean }
 		| { type: "toggle_skill_scope" }
 		| { type: "toggle_skill_sort" }
+		| { type: "toggle_skill_group"; group: string }
 		| { type: "toggle_all_skills" }
 		| { type: "toggle_mcp_scope" }
 		| { type: "select_mcp_tool"; serverName: string; toolIndex: number; toggle: boolean }
