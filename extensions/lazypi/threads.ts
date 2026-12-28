@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
@@ -115,13 +115,13 @@ export function normalizeCollapseKey(p: string | undefined): string {
 }
 
 const projectRootCache = new Map<string, string>();
-const HERDR_WORKTREES_RE = /[\\/]\.herdr-worktrees[\\/]/;
+const HERDR_WORKTREES_RE = /[\\/]\.herdr(?:-worktrees|[\\/]worktrees)[\\/]/;
 
 /**
  * Resolves a thread's working directory to its canonical project root.
- * Git worktrees (both `.worktrees/<branch>` and `.herdr-worktrees/<repo>/<branch>`
- * or any directory whose `.git` file points to `<repo>/.git/worktrees/...`)
- * are grouped back under their main repository root.
+ * Git worktrees (`.worktrees/<branch>`, `.herdr-worktrees/<repo>/<branch>`,
+ * `.herdr/worktrees/<repo>/<branch>`, or any directory whose `.git` file points
+ * to `<repo>/.git/worktrees/...`) are grouped back under their main repository root.
  */
 export function resolveProjectRoot(
 	cwd: string | undefined,
@@ -162,8 +162,8 @@ export function resolveProjectRoot(
 		if (resolvedRoot !== norm) return resolvedRoot;
 	}
 
-	// Fallback for deleted Herdr worktrees: .../.herdr-worktrees/<repoName>/<branch>
-	const herdrWtMatch = /^(.*[\\/]\.herdr-worktrees[\\/]([^\\/]+))(?:[\\/].*)?$/.exec(norm);
+	// Fallback for deleted Herdr worktrees: .../.herdr/worktrees/<repoName>/<branch> or .../.herdr-worktrees/<repoName>/<branch>
+	const herdrWtMatch = /^(.*[\\/]\.herdr(?:-worktrees|[\\/]worktrees)[\\/]([^\\/]+))(?:[\\/].*)?$/.exec(norm);
 	if (herdrWtMatch) {
 		const repoName = herdrWtMatch[2]!;
 		if (knownRoots) {
@@ -187,7 +187,7 @@ export function buildProjectDisplayNames(
 	const byBase = new Map<string, string[]>();
 	const baseLabelFor = (root: string): string => {
 		if (normHome && root === normHome) return "~";
-		const herdrMatch = /[\\/]\.herdr-worktrees[\\/]([^\\/]+)$/.exec(root);
+		const herdrMatch = /[\\/]\.herdr(?:-worktrees|[\\/]worktrees)[\\/]([^\\/]+)$/.exec(root);
 		if (herdrMatch?.[1]) return herdrMatch[1];
 		return basename(root) || root;
 	};
@@ -445,20 +445,31 @@ export function extractSubagentLinksFromEntries(
 				for (const block of msg.content) {
 					if (!block || typeof block !== "object") continue;
 					const b = block as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
-					if (b.type === "toolCall" && b.name === "subagent" && typeof b.id === "string") {
+					if (
+						b.type === "toolCall" &&
+						(b.name === "subagent" || b.name === "subagent_resume") &&
+						typeof b.id === "string"
+					) {
 						const args = b.arguments as { worktree?: { branch?: unknown } } | undefined;
 						if (typeof args?.worktree?.branch === "string" && args.worktree.branch.trim()) {
 							worktreeByCallId.set(b.id, args.worktree.branch.trim());
 						}
 					}
 				}
-			} else if (msg.role === "toolResult" && msg.toolName === "subagent") {
+			} else if (
+				msg.role === "toolResult" &&
+				(msg.toolName === "subagent" || msg.toolName === "subagent_resume")
+			) {
 				const details = msg.details as Record<string, unknown> | undefined;
 				const rawSessionFile =
 					typeof details?.sessionFile === "string" ? details.sessionFile : undefined;
-				const name = typeof details?.name === "string" ? details.name.trim() : "";
-				if (!rawSessionFile || !name) continue;
+				if (!rawSessionFile) continue;
 				const childNorm = normalizeThreadPath(rawSessionFile);
+				if (!childNorm) continue;
+				const name =
+					(typeof details?.name === "string" && details.name.trim()) ||
+					basename(childNorm, ".jsonl") ||
+					"subagent";
 				const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
 				const model =
 					typeof details?.model === "string"
@@ -504,8 +515,10 @@ export function extractSubagentLinksFromEntries(
 			const details = entry.details as Record<string, unknown> | undefined;
 			const rawSessionFile =
 				typeof details?.sessionFile === "string" ? details.sessionFile : undefined;
-			const name = typeof details?.name === "string" ? details.name.trim() : "";
 			const childNorm = rawSessionFile ? normalizeThreadPath(rawSessionFile) : "";
+			const name =
+				(typeof details?.name === "string" && details.name.trim()) ||
+				(childNorm ? basename(childNorm, ".jsonl") : "");
 			const target =
 				(childNorm ? byChildPath.get(childNorm) : undefined) ??
 				(name ? byName.get(name) : undefined);
@@ -549,44 +562,8 @@ export function extractSubagentLinksFromEntries(
 	return Array.from(byChildPath.values());
 }
 
-const subagentScanCache = new Map<string, { mtimeMs: number; size: number; links: DiscoveredSubagentLink[] }>();
-
 export function extractSubagentLinksFromSessionFile(sessionPath: string): DiscoveredSubagentLink[] {
-	const norm = normalizeThreadPath(sessionPath);
-	if (!norm || !existsSync(norm)) return [];
-	try {
-		const st = statSync(norm);
-		const cached = subagentScanCache.get(norm);
-		if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-			return cached.links;
-		}
-		// Fast check before JSON parsing every line
-		const raw = readFileSync(norm, "utf8");
-		if (!raw.includes('"subagent"') && !raw.includes('"subagent_result"')) {
-			subagentScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, links: [] });
-			return [];
-		}
-		const entries: Record<string, unknown>[] = [];
-		for (const line of raw.split("\n")) {
-			if (!line) continue;
-			if (!line.includes('"subagent"') && !line.includes('"subagent_result"')) continue;
-			try {
-				const parsed = JSON.parse(line);
-				if (parsed && typeof parsed === "object") entries.push(parsed as Record<string, unknown>);
-			} catch {
-				// ignore malformed line
-			}
-		}
-		const links = extractSubagentLinksFromEntries(norm, entries);
-		if (subagentScanCache.size >= 80) {
-			const first = subagentScanCache.keys().next().value;
-			if (first !== undefined) subagentScanCache.delete(first);
-		}
-		subagentScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, links });
-		return links;
-	} catch {
-		return [];
-	}
+	return scanSessionFileFast(sessionPath).subagentLinks;
 }
 
 function mapHerdrStatus(raw: string | undefined): ThreadStatus {
@@ -753,15 +730,17 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 			(!currentPath && Boolean(currentId) && s.id === currentId);
 
 		const parentNorm = normalizeThreadPath(
-			sub?.parentSessionPath ?? meta?.parentSessionPath ?? s.parentSessionPath,
+			sub?.parentSessionPath ?? meta?.parentSessionPath ?? s.parentSessionPath ?? resRec?.parentSessionPath,
 		);
 		const kind: ThreadKind = sub
 			? "subagent"
 			: meta?.kind
 				? meta.kind
-				: parentNorm
-					? "fork"
-					: "main";
+				: resRec?.kind
+					? resRec.kind
+					: parentNorm
+						? "fork"
+						: "main";
 
 		let status: ThreadStatus;
 		if (isCurrent) {
@@ -821,53 +800,67 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 	// 4. Include discovered subagent links whose .jsonl wasn't in SessionManager.list (e.g. just spawned or in worktree)
 	for (const [childNorm, sub] of subagentByPath.entries()) {
 		if (byPath.has(childNorm)) continue;
-		const resRec = persisted.resolved[childNorm];
+		const meta = metadataByPath.get(childNorm);
+		const resRec = resolvedByPath.get(childNorm);
 		const livePane = paneBySession.get(childNorm);
 		const fileTimes = statSessionTimes(childNorm);
-		const status: ThreadStatus = livePane
-			? mapHerdrStatus(livePane.agent_status)
-			: sub.status === "working"
-				? "working"
-				: sub.status;
+		const isCurrent = Boolean(currentPath) && childNorm === currentPath;
+		const status: ThreadStatus = isCurrent
+			? options.currentBlocked
+				? "blocked"
+				: options.currentStreaming
+					? "working"
+					: livePane
+						? mapHerdrStatus(livePane.agent_status)
+						: "idle"
+			: livePane
+				? mapHerdrStatus(livePane.agent_status)
+				: sub.status === "working"
+					? "working"
+					: sub.status;
+		const parentRec = sub.parentSessionPath ? byPath.get(sub.parentSessionPath) : undefined;
 		byPath.set(childNorm, {
 			sessionPath: childNorm,
 			id: childNorm,
 			parentSessionPath: sub.parentSessionPath || undefined,
 			kind: "subagent",
-			name: sub.name,
-			explicitName: sub.name,
-			model: sub.model,
+			name: sub.name || meta?.name || resRec?.name || basename(childNorm, ".jsonl"),
+			explicitName: sub.name || meta?.name,
+			model: sub.model ?? meta?.model,
 			status,
-			resolved: Boolean(resRec),
+			resolved: isCurrent ? false : Boolean(resRec),
 			resolvedAt: resRec?.resolvedAt,
-			cwd: normalizeThreadPath(livePane?.cwd ?? sub.worktreePath) || currentCwd,
-			worktreeBranch: sub.worktreeBranch,
-			worktreePath: sub.worktreePath,
+			cwd:
+				normalizeThreadPath(
+					livePane?.cwd ?? sub.worktreePath ?? meta?.worktreePath ?? parentRec?.cwd,
+				) || currentCwd,
+			worktreeBranch: sub.worktreeBranch ?? meta?.worktreeBranch ?? resRec?.worktreeBranch,
+			worktreePath: sub.worktreePath ?? meta?.worktreePath ?? resRec?.worktreePath,
 			paneId: livePane?.pane_id,
 			tabId: livePane?.tab_id,
 			workspaceId: livePane?.workspace_id,
-			isCurrent: Boolean(currentPath) && childNorm === currentPath,
+			isCurrent,
 			messageCount: 0,
 			createdMs: sub.createdMs || fileTimes.createdMs || Date.now(),
 			modifiedMs: Math.max(sub.modifiedMs, fileTimes.modifiedMs ?? 0),
-			summary: sub.summary,
+			summary: sub.summary ?? resRec?.summary,
 		});
 	}
 
 	// 5. Include live Herdr panes pointing to a session not in SessionManager.list (e.g. worktree fork in another cwd)
 	for (const [norm, livePane] of paneBySession.entries()) {
 		if (byPath.has(norm)) continue;
-		const meta = persisted.metadata[norm];
-		const resRec = persisted.resolved[norm];
+		const meta = metadataByPath.get(norm);
+		const resRec = resolvedByPath.get(norm);
 		const isCurrent = Boolean(currentPath) && norm === currentPath;
-		const parentNorm = normalizeThreadPath(meta?.parentSessionPath);
+		const parentNorm = normalizeThreadPath(meta?.parentSessionPath ?? resRec?.parentSessionPath);
 		const fileTimes = statSessionTimes(norm);
 		byPath.set(norm, {
 			sessionPath: norm,
 			id: norm,
 			parentSessionPath: parentNorm || undefined,
-			kind: meta?.kind ?? (parentNorm ? "fork" : "main"),
-			name: meta?.name ?? (livePane.terminal_title_stripped || basename(norm, ".jsonl")),
+			kind: meta?.kind ?? resRec?.kind ?? (parentNorm ? "fork" : "main"),
+			name: meta?.name ?? resRec?.name ?? (livePane.terminal_title_stripped || basename(norm, ".jsonl")),
 			explicitName: meta?.name,
 			model: meta?.model,
 			status: isCurrent && options.currentBlocked
@@ -878,8 +871,8 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 			resolved: isCurrent ? false : Boolean(resRec),
 			resolvedAt: resRec?.resolvedAt,
 			cwd: normalizeThreadPath(livePane.cwd) || currentCwd,
-			worktreeBranch: meta?.worktreeBranch,
-			worktreePath: meta?.worktreePath,
+			worktreeBranch: meta?.worktreeBranch ?? resRec?.worktreeBranch,
+			worktreePath: meta?.worktreePath ?? resRec?.worktreePath,
 			paneId: livePane.pane_id,
 			tabId: livePane.tab_id,
 			workspaceId: livePane.workspace_id,
@@ -1024,9 +1017,10 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 	// Keep ALL active and resolved roots so users can scroll through every thread across projects
 	const orderedRoots = [...activeRoots, ...resolvedRoots];
 
-	// Collect non-worktree project roots first so deleted .herdr-worktrees/<repo> roots match back to their repo
+	// Collect non-worktree project roots first so deleted .herdr/worktrees/<repo> roots match back to their repo
 	const knownRoots = new Set<string>();
-	if (currentCwd) knownRoots.add(resolveProjectRoot(currentCwd));
+	const curProjRaw = currentCwd ? resolveProjectRoot(currentCwd) : "";
+	if (curProjRaw && !HERDR_WORKTREES_RE.test(curProjRaw)) knownRoots.add(curProjRaw);
 	for (const r of orderedRoots) {
 		const raw = resolveProjectRoot(r.cwd);
 		if (raw && !HERDR_WORKTREES_RE.test(raw)) knownRoots.add(raw);
@@ -1126,7 +1120,135 @@ interface FastSessionScanCacheEntry {
 	subagentLinks: DiscoveredSubagentLink[];
 }
 
+interface SerializedSessionInfo {
+	path: string;
+	id: string;
+	cwd: string;
+	name?: string;
+	parentSessionPath?: string;
+	createdMs: number;
+	modifiedMs: number;
+	messageCount: number;
+	firstMessage: string;
+}
+
+interface SerializedSessionIndexEntry {
+	mtimeMs: number;
+	size: number;
+	info: SerializedSessionInfo | null;
+	subagentLinks: DiscoveredSubagentLink[];
+}
+
+interface DiskSessionIndexFile {
+	version: 1;
+	entries: Record<string, SerializedSessionIndexEntry>;
+}
+
 const fastSessionScanCache = new Map<string, FastSessionScanCacheEntry>();
+const loadedDiskIndexDirs = new Set<string>();
+const SESSION_INDEX_VERSION = 1;
+const CHUNK_SCAN_THRESHOLD_BYTES = 512 * 1024;
+const CHUNK_SCAN_BUFFER_BYTES = 256 * 1024;
+const MAX_SINGLE_LINE_BYTES = 16 * 1024 * 1024;
+
+const BUF_SESSION_INFO = Buffer.from('"session_info"');
+const BUF_TYPE_MSG_1 = Buffer.from('"type":"message"');
+const BUF_TYPE_MSG_2 = Buffer.from('"type": "message"');
+const BUF_ROLE_USER_1 = Buffer.from('"role":"user"');
+const BUF_ROLE_USER_2 = Buffer.from('"role": "user"');
+const BUF_SUBAGENT = Buffer.from('"subagent"');
+const BUF_SUBAGENT_RESUME = Buffer.from('"subagent_resume"');
+const BUF_SUBAGENT_RESULT = Buffer.from('"subagent_result"');
+
+function resolveSessionIndexPath(agentDir: string): string {
+	return join(agentDir, ".lazy-cache", "lazypi-session-index-v1.json");
+}
+
+function hydrateSessionInfo(s: SerializedSessionInfo): SessionInfo {
+	return {
+		path: s.path,
+		id: s.id,
+		cwd: s.cwd,
+		name: s.name,
+		parentSessionPath: s.parentSessionPath,
+		created: new Date(s.createdMs),
+		modified: new Date(s.modifiedMs),
+		messageCount: s.messageCount,
+		firstMessage: s.firstMessage,
+		allMessagesText: "",
+	};
+}
+
+function serializeSessionInfo(info: SessionInfo): SerializedSessionInfo {
+	return {
+		path: info.path,
+		id: info.id,
+		cwd: info.cwd,
+		...(info.name ? { name: info.name } : {}),
+		...(info.parentSessionPath ? { parentSessionPath: info.parentSessionPath } : {}),
+		createdMs: info.created instanceof Date ? info.created.getTime() : Number(info.created) || 0,
+		modifiedMs: info.modified instanceof Date ? info.modified.getTime() : Number(info.modified) || 0,
+		messageCount: info.messageCount,
+		firstMessage: info.firstMessage,
+	};
+}
+
+function ensureDiskSessionIndexLoaded(agentDir: string): void {
+	const normAgent = normalizeThreadPath(agentDir);
+	if (!normAgent || loadedDiskIndexDirs.has(normAgent)) return;
+	loadedDiskIndexDirs.add(normAgent);
+	const indexPath = resolveSessionIndexPath(normAgent);
+	if (!existsSync(indexPath)) return;
+	try {
+		const raw = JSON.parse(stripUtf8Bom(readFileSync(indexPath, "utf8"))) as Partial<DiskSessionIndexFile>;
+		if (raw?.version !== SESSION_INDEX_VERSION || !raw.entries || typeof raw.entries !== "object") {
+			return;
+		}
+		for (const [rawKey, entry] of Object.entries(raw.entries)) {
+			if (!entry || typeof entry.mtimeMs !== "number" || typeof entry.size !== "number") continue;
+			const key = normalizeThreadPath(rawKey);
+			if (!key || fastSessionScanCache.has(key)) continue;
+			fastSessionScanCache.set(key, {
+				mtimeMs: entry.mtimeMs,
+				size: entry.size,
+				info: entry.info ? hydrateSessionInfo(entry.info) : null,
+				subagentLinks: Array.isArray(entry.subagentLinks) ? entry.subagentLinks : [],
+			});
+		}
+	} catch {
+		// ignore corrupt disk cache — will rebuild cleanly
+	}
+}
+
+function persistDiskSessionIndex(agentDir: string, activeFiles?: ReadonlySet<string>): void {
+	const normAgent = normalizeThreadPath(agentDir);
+	if (!normAgent) return;
+	const indexPath = resolveSessionIndexPath(normAgent);
+	const sessionsPrefix = `${normalizeThreadPath(join(normAgent, "sessions"))}${sep}`;
+	const entries: Record<string, SerializedSessionIndexEntry> = {};
+	for (const [key, entry] of fastSessionScanCache.entries()) {
+		if (activeFiles) {
+			if (!activeFiles.has(key)) continue;
+		} else if (!key.startsWith(sessionsPrefix)) {
+			continue;
+		}
+		entries[key] = {
+			mtimeMs: entry.mtimeMs,
+			size: entry.size,
+			info: entry.info ? serializeSessionInfo(entry.info) : null,
+			subagentLinks: entry.subagentLinks,
+		};
+	}
+	try {
+		mkdirSync(dirname(indexPath), { recursive: true });
+		const payload: DiskSessionIndexFile = { version: SESSION_INDEX_VERSION, entries };
+		const tmpPath = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
+		writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
+		renameSync(tmpPath, indexPath);
+	} catch {
+		// ignore write errors (e.g. read-only agentDir)
+	}
+}
 
 function extractUserTextFromMessage(message: Record<string, unknown>): string {
 	const content = message.content;
@@ -1143,49 +1265,236 @@ function extractUserTextFromMessage(message: Record<string, unknown>): string {
 	return parts.join(" ").trim();
 }
 
+function parseTimestampFromMessageLine(lastMessageLine: string): number {
+	if (!lastMessageLine) return NaN;
+	try {
+		const parsed = JSON.parse(lastMessageLine) as {
+			timestamp?: unknown;
+			message?: { timestamp?: unknown };
+		};
+		return typeof parsed.message?.timestamp === "number"
+			? parsed.message.timestamp
+			: typeof parsed.timestamp === "string"
+				? Date.parse(parsed.timestamp)
+				: typeof parsed.timestamp === "number"
+					? parsed.timestamp
+					: NaN;
+	} catch {
+		return NaN;
+	}
+}
+
+/**
+ * Streams a large `.jsonl` session file in 256KB Buffer chunks so we NEVER allocate a
+ * multi-megabyte string and NEVER miss subagent links anywhere in the file.
+ * Fast native Buffer.includes() filters out 99% of lines without UTF-8 decoding.
+ */
+function scanLargeSessionFileChunked(
+	norm: string,
+	st: ReturnType<typeof statSync>,
+): { info: SessionInfo | null; subagentLinks: DiscoveredSubagentLink[] } {
+	let header: Record<string, unknown> | null = null;
+	let name: string | undefined;
+	let firstMessage = "";
+	let messageCount = 0;
+	let lastMessageLine = "";
+	const subagentEntries: Record<string, unknown>[] = [];
+	let invalidHeader = false;
+
+	const processLineBuffer = (lineBuf: Buffer) => {
+		if (invalidHeader || lineBuf.length === 0) return;
+		const trimmedLen = lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
+		if (trimmedLen <= 0) return;
+		const slice = trimmedLen === lineBuf.length ? lineBuf : lineBuf.subarray(0, trimmedLen);
+
+		if (!header) {
+			try {
+				const parsed = JSON.parse(stripUtf8Bom(slice.toString("utf8"))) as Record<string, unknown>;
+				if (parsed?.type !== "session") {
+					invalidHeader = true;
+					return;
+				}
+				header = parsed;
+			} catch {
+				invalidHeader = true;
+			}
+			return;
+		}
+
+		let decoded: string | undefined;
+		const getStr = () => {
+			if (decoded === undefined) decoded = slice.toString("utf8");
+			return decoded;
+		};
+
+		if (slice.includes(BUF_SESSION_INFO)) {
+			try {
+				const parsed = JSON.parse(getStr()) as { type?: unknown; name?: unknown };
+				if (parsed.type === "session_info") {
+					name = typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : undefined;
+				}
+			} catch {
+				// ignore malformed line
+			}
+		}
+
+		const isMsg = slice.includes(BUF_TYPE_MSG_1) || slice.includes(BUF_TYPE_MSG_2);
+		if (isMsg) {
+			messageCount++;
+			// Only keep lastMessageLine when reasonably bounded (timestamp is near top of entry anyway)
+			if (slice.length <= 512 * 1024) {
+				lastMessageLine = getStr();
+			} else {
+				const headTs = slice.subarray(0, 512).toString("utf8");
+				const tsMatch = /"timestamp"\s*:\s*("[^"]+"|\d+)/.exec(headTs);
+				if (tsMatch?.[1]) {
+					lastMessageLine = `{"timestamp":${tsMatch[1]}}`;
+				}
+			}
+			if (!firstMessage && (slice.includes(BUF_ROLE_USER_1) || slice.includes(BUF_ROLE_USER_2))) {
+				try {
+					const parsed = JSON.parse(getStr()) as { type?: unknown; message?: Record<string, unknown> };
+					if (parsed.type === "message" && parsed.message?.role === "user") {
+						const text = extractUserTextFromMessage(parsed.message);
+						if (text) firstMessage = text;
+					}
+				} catch {
+					// ignore malformed line
+				}
+			}
+		}
+
+		if (
+			slice.includes(BUF_SUBAGENT) ||
+			slice.includes(BUF_SUBAGENT_RESULT) ||
+			slice.includes(BUF_SUBAGENT_RESUME)
+		) {
+			try {
+				const parsed = JSON.parse(getStr()) as Record<string, unknown>;
+				if (parsed && typeof parsed === "object") subagentEntries.push(parsed);
+			} catch {
+				// ignore malformed line
+			}
+		}
+	};
+
+	const fd = openSync(norm, "r");
+	try {
+		const chunk = Buffer.allocUnsafe(CHUNK_SCAN_BUFFER_BYTES);
+		let carry: Buffer | null = null;
+		let skipOversizedLine = false;
+		let pos = 0;
+
+		while (pos < st.size && !invalidHeader) {
+			const bytesRead = readSync(fd, chunk, 0, CHUNK_SCAN_BUFFER_BYTES, pos);
+			if (bytesRead <= 0) break;
+			pos += bytesRead;
+
+			let start = 0;
+			while (start < bytesRead && !invalidHeader) {
+				const nl = chunk.indexOf(0x0a, start);
+				if (nl === -1 || nl >= bytesRead) {
+					if (!skipOversizedLine) {
+						const tail = chunk.subarray(start, bytesRead);
+						const nextLen = (carry?.length ?? 0) + tail.length;
+						if (nextLen > MAX_SINGLE_LINE_BYTES) {
+							carry = null;
+							skipOversizedLine = true;
+						} else {
+							carry = carry ? Buffer.concat([carry, tail]) : Buffer.from(tail);
+						}
+					}
+					break;
+				}
+
+				if (skipOversizedLine) {
+					skipOversizedLine = false;
+					carry = null;
+				} else if (carry) {
+					const piece = chunk.subarray(start, nl);
+					if (carry.length + piece.length <= MAX_SINGLE_LINE_BYTES) {
+						processLineBuffer(Buffer.concat([carry, piece]));
+					}
+					carry = null;
+				} else {
+					processLineBuffer(chunk.subarray(start, nl));
+				}
+				start = nl + 1;
+			}
+		}
+
+		if (carry && !skipOversizedLine && !invalidHeader) {
+			processLineBuffer(carry);
+		}
+	} finally {
+		closeSync(fd);
+	}
+
+	if (!header || invalidHeader) {
+		return { info: null, subagentLinks: [] };
+	}
+
+	const headerTime = typeof (header as Record<string, unknown>).timestamp === "string"
+		? Date.parse(String((header as Record<string, unknown>).timestamp))
+		: NaN;
+	let lastActivityMs = Number.isNaN(headerTime) ? st.mtimeMs : headerTime;
+	const msgTs = parseTimestampFromMessageLine(lastMessageLine);
+	if (Number.isFinite(msgTs) && msgTs > 0) {
+		lastActivityMs = Math.max(lastActivityMs, msgTs);
+	}
+
+	const h = header as Record<string, unknown>;
+	const created = new Date(Number.isNaN(headerTime) ? st.birthtimeMs || st.mtimeMs : headerTime);
+	const modified = new Date(Math.max(lastActivityMs, st.mtimeMs));
+	const info: SessionInfo = {
+		path: norm,
+		id: typeof h.id === "string" && h.id ? h.id : basename(norm, ".jsonl"),
+		cwd: typeof h.cwd === "string" ? h.cwd : "",
+		name,
+		parentSessionPath: typeof h.parentSession === "string" ? h.parentSession : undefined,
+		created,
+		modified,
+		messageCount,
+		firstMessage: firstMessage || "(no messages)",
+		allMessagesText: "",
+	};
+	const subagentLinks =
+		subagentEntries.length > 0 ? extractSubagentLinksFromEntries(norm, subagentEntries) : [];
+	return { info, subagentLinks };
+}
+
 function scanSessionFileFast(filePath: string): {
 	info: SessionInfo | null;
 	subagentLinks: DiscoveredSubagentLink[];
+	cacheHit: boolean;
 } {
 	const norm = normalizeThreadPath(filePath);
-	if (!norm) return { info: null, subagentLinks: [] };
+	if (!norm) return { info: null, subagentLinks: [], cacheHit: true };
 	let st: ReturnType<typeof statSync>;
 	try {
 		st = statSync(norm);
 	} catch {
 		fastSessionScanCache.delete(norm);
-		return { info: null, subagentLinks: [] };
+		return { info: null, subagentLinks: [], cacheHit: false };
 	}
 	const cached = fastSessionScanCache.get(norm);
 	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-		return { info: cached.info, subagentLinks: cached.subagentLinks };
+		return { info: cached.info, subagentLinks: cached.subagentLinks, cacheHit: true };
 	}
 
 	try {
-		const LARGE_FILE_BYTES = 1024 * 1024;
-		const CHUNK_BYTES = 128 * 1024;
-		let raw: string;
-		let approxMessageCount = 0;
-		if (st.size > LARGE_FILE_BYTES) {
-			const fd = openSync(norm, "r");
-			try {
-				const headBuf = Buffer.allocUnsafe(CHUNK_BYTES);
-				const headRead = readSync(fd, headBuf, 0, CHUNK_BYTES, 0);
-				const tailBuf = Buffer.allocUnsafe(CHUNK_BYTES);
-				const tailStart = Math.max(0, st.size - CHUNK_BYTES);
-				const tailRead = readSync(fd, tailBuf, 0, CHUNK_BYTES, tailStart);
-				const headStr = headBuf.subarray(0, headRead).toString("utf8");
-				const tailRaw = tailBuf.subarray(0, tailRead).toString("utf8");
-				const tailNl = tailRaw.indexOf("\n");
-				const tailStr = tailNl >= 0 ? tailRaw.slice(tailNl + 1) : "";
-				raw = `${headStr}\n${tailStr}`;
-				approxMessageCount = Math.max(1, Math.round(st.size / 12000));
-			} finally {
-				closeSync(fd);
-			}
-		} else {
-			raw = readFileSync(norm, "utf8");
+		if (st.size > CHUNK_SCAN_THRESHOLD_BYTES) {
+			const scanned = scanLargeSessionFileChunked(norm, st);
+			fastSessionScanCache.set(norm, {
+				mtimeMs: st.mtimeMs,
+				size: st.size,
+				info: scanned.info,
+				subagentLinks: scanned.subagentLinks,
+			});
+			return { ...scanned, cacheHit: false };
 		}
+
+		const raw = readFileSync(norm, "utf8");
 		const lines = raw.split("\n");
 		let header: Record<string, unknown> | null = null;
 		let name: string | undefined;
@@ -1193,7 +1502,10 @@ function scanSessionFileFast(filePath: string): {
 		let messageCount = 0;
 		let lastMessageLine = "";
 		const subagentEntries: Record<string, unknown>[] = [];
-		const hasSubagent = raw.includes('"subagent"') || raw.includes('"subagent_result"');
+		const hasSubagent =
+			raw.includes('"subagent"') ||
+			raw.includes('"subagent_result"') ||
+			raw.includes('"subagent_resume"');
 
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i]!;
@@ -1203,12 +1515,12 @@ function scanSessionFileFast(filePath: string): {
 					const parsed = JSON.parse(stripUtf8Bom(line)) as Record<string, unknown>;
 					if (parsed?.type !== "session") {
 						fastSessionScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, info: null, subagentLinks: [] });
-						return { info: null, subagentLinks: [] };
+						return { info: null, subagentLinks: [], cacheHit: false };
 					}
 					header = parsed;
 				} catch {
 					fastSessionScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, info: null, subagentLinks: [] });
-					return { info: null, subagentLinks: [] };
+					return { info: null, subagentLinks: [], cacheHit: false };
 				}
 				continue;
 			}
@@ -1241,7 +1553,12 @@ function scanSessionFileFast(filePath: string): {
 				}
 			}
 
-			if (hasSubagent && (line.includes('"subagent"') || line.includes('"subagent_result"'))) {
+			if (
+				hasSubagent &&
+				(line.includes('"subagent"') ||
+					line.includes('"subagent_result"') ||
+					line.includes('"subagent_resume"'))
+			) {
 				try {
 					const parsed = JSON.parse(line) as Record<string, unknown>;
 					if (parsed && typeof parsed === "object") subagentEntries.push(parsed);
@@ -1253,31 +1570,14 @@ function scanSessionFileFast(filePath: string): {
 
 		if (!header) {
 			fastSessionScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, info: null, subagentLinks: [] });
-			return { info: null, subagentLinks: [] };
+			return { info: null, subagentLinks: [], cacheHit: false };
 		}
 
 		const headerTime = typeof header.timestamp === "string" ? Date.parse(header.timestamp) : NaN;
 		let lastActivityMs = Number.isNaN(headerTime) ? st.mtimeMs : headerTime;
-		if (lastMessageLine) {
-			try {
-				const parsed = JSON.parse(lastMessageLine) as {
-					timestamp?: unknown;
-					message?: { timestamp?: unknown };
-				};
-				const msgTs =
-					typeof parsed.message?.timestamp === "number"
-						? parsed.message.timestamp
-						: typeof parsed.timestamp === "string"
-							? Date.parse(parsed.timestamp)
-							: typeof parsed.timestamp === "number"
-								? parsed.timestamp
-								: NaN;
-				if (Number.isFinite(msgTs) && msgTs > 0) {
-					lastActivityMs = Math.max(lastActivityMs, msgTs);
-				}
-			} catch {
-				// fallback to mtime/headerTime
-			}
+		const msgTs = parseTimestampFromMessageLine(lastMessageLine);
+		if (Number.isFinite(msgTs) && msgTs > 0) {
+			lastActivityMs = Math.max(lastActivityMs, msgTs);
 		}
 
 		const created = new Date(Number.isNaN(headerTime) ? st.birthtimeMs || st.mtimeMs : headerTime);
@@ -1290,7 +1590,7 @@ function scanSessionFileFast(filePath: string): {
 			parentSessionPath: typeof header.parentSession === "string" ? header.parentSession : undefined,
 			created,
 			modified,
-			messageCount: Math.max(messageCount, approxMessageCount),
+			messageCount,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: "",
 		};
@@ -1298,19 +1598,28 @@ function scanSessionFileFast(filePath: string): {
 			subagentEntries.length > 0 ? extractSubagentLinksFromEntries(norm, subagentEntries) : [];
 
 		fastSessionScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, info, subagentLinks });
-		return { info, subagentLinks };
+		return { info, subagentLinks, cacheHit: false };
 	} catch {
-		return { info: null, subagentLinks: [] };
+		return { info: null, subagentLinks: [], cacheHit: false };
 	}
 }
 
-function scanSessionsFromDirs(dirs: readonly string[]): {
+async function scanSessionsFromDirsAsync(
+	dirs: readonly string[],
+	agentDir?: string,
+	pruneMissing = false,
+): Promise<{
 	sessions: SessionInfo[];
 	subagentLinks: DiscoveredSubagentLink[];
-} {
+}> {
+	if (agentDir) {
+		ensureDiskSessionIndexLoaded(agentDir);
+	}
 	const sessions: SessionInfo[] = [];
 	const subagentLinks: DiscoveredSubagentLink[] = [];
 	const seenFiles = new Set<string>();
+	let dirty = false;
+	let batchStart = Date.now();
 
 	for (const dir of dirs) {
 		if (!dir || !existsSync(dir)) continue;
@@ -1326,19 +1635,44 @@ function scanSessionsFromDirs(dirs: readonly string[]): {
 			if (!full || seenFiles.has(full)) continue;
 			seenFiles.add(full);
 			const scanned = scanSessionFileFast(full);
+			if (!scanned.cacheHit) {
+				dirty = true;
+				// Yield periodically during cold scans so the TUI stays 100% responsive
+				if (Date.now() - batchStart >= 12) {
+					await new Promise<void>((resolveYield) => setImmediate(resolveYield));
+					batchStart = Date.now();
+				}
+			}
 			if (scanned.info) sessions.push(scanned.info);
 			if (scanned.subagentLinks.length > 0) subagentLinks.push(...scanned.subagentLinks);
 		}
+	}
+
+	if (agentDir && dirty) {
+		persistDiskSessionIndex(agentDir, pruneMissing ? seenFiles : undefined);
 	}
 
 	return { sessions, subagentLinks };
 }
 
 /**
+ * Fast stat + disk-index cached session scanner for a single session directory.
+ * Shared with `forks.ts` so `refreshForks` avoids redundantly re-parsing `.jsonl` files.
+ */
+export async function scanSessionsInDir(
+	dir: string,
+	agentDir = resolveAgentDir(),
+): Promise<SessionInfo[]> {
+	if (!dir || !existsSync(dir)) return [];
+	const { sessions } = await scanSessionsFromDirsAsync([dir], agentDir, false);
+	return sessions;
+}
+
+/**
  * Discovers the unified cross-project Thread Tree by combining:
- * - Fast stat-cached scanning across ALL Pi project session directories (under `<agentDir>/sessions/`)
+ * - Fast stat-cached + disk-indexed scanning across ALL Pi project session directories (under `<agentDir>/sessions/`)
  * - Current workspace session dir (including custom `--session-dir` overrides)
- * - Subagent links parsed from session entries & live Herdr panes
+ * - Subagent links parsed from full session files (chunked for >512KB files) & live Herdr panes
  * - Live Herdr snapshot (if inside Herdr)
  * - Persisted resolve/metadata store
  */
@@ -1357,7 +1691,8 @@ export async function listWorkspaceThreadTree(options: {
 	herdrSnapshot?: HerdrSnapshot | null;
 	persisted?: PersistedThreadStore;
 }): Promise<ThreadNode[]> {
-	const sessionsRoot = normalizeThreadPath(join(options.agentDir ?? resolveAgentDir(), "sessions"));
+	const resolvedAgentDir = options.agentDir ?? resolveAgentDir();
+	const sessionsRoot = normalizeThreadPath(join(resolvedAgentDir, "sessions"));
 	const normSessionDir = options.sessionDir ? normalizeThreadPath(options.sessionDir) : "";
 	const sessionsRootWithSep = sessionsRoot
 		? sessionsRoot.endsWith(sep)
@@ -1393,7 +1728,7 @@ export async function listWorkspaceThreadTree(options: {
 		if (normSessionDir && !dirsToScan.includes(normSessionDir)) {
 			dirsToScan.push(normSessionDir);
 		}
-		const scanned = scanSessionsFromDirs(dirsToScan);
+		const scanned = await scanSessionsFromDirsAsync(dirsToScan, resolvedAgentDir, true);
 		for (const s of scanned.sessions) {
 			const norm = normalizeThreadPath(s.path);
 			if (norm) {
@@ -1404,10 +1739,20 @@ export async function listWorkspaceThreadTree(options: {
 		subagentLinks.push(...scanned.subagentLinks);
 	} else {
 		let localSessions: SessionInfo[] = [];
-		try {
-			localSessions = await SessionManager.list(options.cwd, options.sessionDir);
-		} catch {
-			localSessions = [];
+		if (normSessionDir && existsSync(normSessionDir)) {
+			const scanned = await scanSessionsFromDirsAsync([normSessionDir], resolvedAgentDir, false);
+			localSessions = scanned.sessions;
+			subagentLinks.push(...scanned.subagentLinks);
+			for (const s of scanned.sessions) {
+				const norm = normalizeThreadPath(s.path);
+				if (norm) scannedParents.add(norm);
+			}
+		} else {
+			try {
+				localSessions = await SessionManager.list(options.cwd, options.sessionDir);
+			} catch {
+				localSessions = [];
+			}
 		}
 		for (const s of localSessions) {
 			const norm = normalizeThreadPath(s.path);
@@ -1702,7 +2047,8 @@ export function getVisibleThreadNodes(
 
 		// Collect non-worktree roots across ALL threads so deleted worktree history still maps back to its project
 		const knownRoots = new Set<string>();
-		if (currentCwd) knownRoots.add(resolveProjectRoot(currentCwd));
+		const curProjRaw = currentCwd ? resolveProjectRoot(currentCwd) : "";
+		if (curProjRaw && !HERDR_WORKTREES_RE.test(curProjRaw)) knownRoots.add(curProjRaw);
 		for (const n of realNodes) {
 			const pr = n.projectRoot || resolveProjectRoot(n.cwd);
 			if (pr && !HERDR_WORKTREES_RE.test(pr)) knownRoots.add(pr);
@@ -1842,10 +2188,32 @@ export function getVisibleThreadNodes(
 		return histOut;
 	}
 
-	const activeNodes = realNodes.filter((n) => !n.resolved);
+	const allByPath = new Map<string, ThreadNode>();
+	for (const n of realNodes) {
+		allByPath.set(n.sessionPath, n);
+	}
+	const activeSet = new Set<string>();
+	for (const n of realNodes) {
+		if (!n.resolved || n.isCurrent) activeSet.add(n.sessionPath);
+	}
+	// If the currently open thread is a child/subagent whose parent was previously resolved,
+	// keep its ancestor chain visible in Active view so the parent -> child hierarchy never breaks.
+	for (const n of realNodes) {
+		if (!n.isCurrent) continue;
+		let parentKey = n.parentSessionPath;
+		const guard = new Set<string>([n.sessionPath]);
+		while (parentKey && !guard.has(parentKey)) {
+			guard.add(parentKey);
+			const parentNode = allByPath.get(parentKey);
+			if (!parentNode) break;
+			activeSet.add(parentNode.sessionPath);
+			parentKey = parentNode.parentSessionPath;
+		}
+	}
+	const activeNodes = realNodes.filter((n) => activeSet.has(n.sessionPath));
 	if (activeNodes.length === 0) return [];
 
-	// Build parent -> children map over unresolved real threads
+	// Build parent -> children map over active real threads
 	const activeByPath = new Map<string, ThreadNode>();
 	for (const n of activeNodes) {
 		activeByPath.set(n.sessionPath, n);

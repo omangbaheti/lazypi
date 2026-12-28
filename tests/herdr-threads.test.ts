@@ -35,6 +35,7 @@ import {
 	getBulkResolvableChildThreads,
 	getVisibleThreadNodes,
 	listDirectoryCompletions,
+	listWorkspaceThreadTree,
 	loadThreadStore,
 	markThreadResolved,
 	markThreadUnresolved,
@@ -2299,5 +2300,248 @@ test("Herdr bridge resolves config paths, named-pipe endpoints, CRLF TOML, and s
 		wtRoot.endsWith("repo") && !wtRoot.includes(".worktrees"),
 		`expected worktree root to strip .worktrees, got ${wtRoot}`,
 	);
+});
+
+test("large parent session (>1MB) preserves subagent hierarchy identically from parent, another project, and subagent worktree (.herdr/worktrees/)", async () => {
+	const tempAgentDir = mkdtempSync(join(tmpdir(), "lazypi-hierarchy-"));
+	try {
+		const projADir = join(tempAgentDir, "sessions", "--home-user-Projects-Alpha--");
+		const projBDir = join(tempAgentDir, "sessions", "--home-user-Projects-Beta--");
+		const wtSessionDir = join(
+			tempAgentDir,
+			"sessions",
+			"--home-user-.herdr-worktrees-Alpha-feat-ui--",
+		);
+		mkdirSync(projADir, { recursive: true });
+		mkdirSync(projBDir, { recursive: true });
+		mkdirSync(wtSessionDir, { recursive: true });
+
+		const parentFile = join(projADir, "2026-12-26T08-00-00-000Z_parent.jsonl");
+		const subFile = join(wtSessionDir, "2026-12-26T08-05-00-000Z_sub-ui.jsonl");
+		const otherFile = join(projBDir, "2026-12-27T10-00-00-000Z_beta.jsonl");
+
+		const alphaCwd = "/home/user/Projects/Alpha";
+		const betaCwd = "/home/user/Projects/Beta";
+		const subWorktreeCwd = "/home/user/.herdr/worktrees/Alpha/feat-ui";
+
+		// Build a >1.2MB parent session with the subagent toolResult + subagent_result buried in the MIDDLE
+		// (well past the old 128KB head and well before the old 128KB tail!).
+		const padChunk = "x".repeat(40_000);
+		const parentLines: string[] = [
+			JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "parent-id",
+				timestamp: "2026-12-26T08:00:00.000Z",
+				cwd: alphaCwd,
+			}),
+			JSON.stringify({
+				type: "session_info",
+				id: "si1",
+				timestamp: "2026-12-26T08:00:01.000Z",
+				name: "Alpha Coordinator",
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "u1",
+				timestamp: "2026-12-26T08:00:02.000Z",
+				message: { role: "user", content: "Coordinate Alpha release" },
+			}),
+		];
+		for (let i = 0; i < 16; i++) {
+			parentLines.push(
+				JSON.stringify({
+					type: "message",
+					id: `pad-head-${i}`,
+					timestamp: "2026-12-26T08:01:00.000Z",
+					message: { role: "assistant", content: [{ type: "text", text: padChunk }] },
+				}),
+			);
+		}
+		// Middle of file (~640KB offset): subagent launch + completion
+		parentLines.push(
+			JSON.stringify({
+				type: "message",
+				id: "tr-sub",
+				timestamp: "2026-12-26T08:05:00.000Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "tc-sub-1",
+					toolName: "subagent",
+					details: {
+						name: "alpha-ui-1",
+						sessionFile: subFile,
+						model: "gemini-4-neon",
+						worktree: { branch: "feat-ui", path: subWorktreeCwd },
+					},
+					content: [{ type: "text", text: "Launched alpha-ui-1" }],
+				},
+			}),
+			JSON.stringify({
+				type: "custom_message",
+				id: "cm-sub",
+				customType: "subagent_result",
+				timestamp: "2026-12-26T08:06:00.000Z",
+				details: {
+					name: "alpha-ui-1",
+					sessionFile: subFile,
+					exitCode: 0,
+				},
+				content: "Done",
+			}),
+		);
+		for (let i = 0; i < 16; i++) {
+			parentLines.push(
+				JSON.stringify({
+					type: "message",
+					id: `pad-tail-${i}`,
+					timestamp: "2026-12-26T08:10:00.000Z",
+					message: { role: "assistant", content: [{ type: "text", text: padChunk }] },
+				}),
+			);
+		}
+		writeFileSync(parentFile, `${parentLines.join("\n")}\n`, "utf8");
+
+		// Subagent session has NO parentSession header and lives in .herdr/worktrees/Alpha/feat-ui
+		writeFileSync(
+			subFile,
+			[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "sub-id",
+					timestamp: "2026-12-26T08:05:01.000Z",
+					cwd: subWorktreeCwd,
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "su1",
+					timestamp: "2026-12-26T08:05:02.000Z",
+					message: { role: "user", content: "Build dashboard UI" },
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		writeFileSync(
+			otherFile,
+			[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "beta-id",
+					timestamp: "2026-12-27T10:00:00.000Z",
+					cwd: betaCwd,
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "bu1",
+					timestamp: "2026-12-27T10:00:01.000Z",
+					message: { role: "user", content: "Work on Beta" },
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		// Helper that verifies the exact parent -> child relationship under project "Alpha"
+		const assertConsistentHierarchy = (tree: ThreadNode[], label: string, cwd: string) => {
+			const parentNode = tree.find((n) => n.sessionPath === normalizeThreadPath(parentFile));
+			const subNode = tree.find((n) => n.sessionPath === normalizeThreadPath(subFile));
+			assert.ok(parentNode, `${label}: parent must exist`);
+			assert.ok(subNode, `${label}: subagent must exist`);
+			assert.equal(parentNode.kind, "main", `${label}: parent kind`);
+			assert.equal(parentNode.depth, 0, `${label}: parent depth`);
+			assert.equal(parentNode.childCount, 1, `${label}: parent must have 1 child`);
+			assert.equal(subNode.kind, "subagent", `${label}: subagent kind must stay subagent`);
+			assert.equal(subNode.name, "alpha-ui-1", `${label}: subagent keeps launched name`);
+			assert.equal(subNode.depth, 1, `${label}: subagent depth must stay 1`);
+			assert.equal(
+				subNode.parentSessionPath,
+				normalizeThreadPath(parentFile),
+				`${label}: subagent parentSessionPath must point to parent`,
+			);
+			assert.equal(subNode.projectName, "Alpha", `${label}: subagent projectName must be Alpha`);
+
+			const vis = getVisibleThreadNodes(tree, "global", undefined, cwd);
+			const projHeaders = vis.filter((n) => n.kind === "project").map((n) => n.name);
+			assert.equal(
+				projHeaders.includes("feat-ui"),
+				false,
+				`${label}: deleted .herdr/worktrees subagent must never spawn fake project`,
+			);
+			const visSub = vis.find((n) => n.sessionPath === normalizeThreadPath(subFile));
+			assert.equal(visSub?.depth, 2, `${label}: visible subagent sits at depth 2 under Alpha -> Parent`);
+		};
+
+		// Scenario 1: Viewed from the parent thread
+		const fromParent = await listWorkspaceThreadTree({
+			cwd: alphaCwd,
+			agentDir: tempAgentDir,
+			currentSessionFile: parentFile,
+			includeAllProjects: true,
+		});
+		assertConsistentHierarchy(fromParent, "from parent", alphaCwd);
+
+		// Scenario 2: Viewed from another project (Beta) — must NOT pass parent's branch entries!
+		const fromOtherProject = await listWorkspaceThreadTree({
+			cwd: betaCwd,
+			agentDir: tempAgentDir,
+			currentSessionFile: otherFile,
+			includeAllProjects: true,
+		});
+		assertConsistentHierarchy(fromOtherProject, "from another project", betaCwd);
+
+		// Scenario 3: Viewed from the subagent thread itself (inside .herdr/worktrees/Alpha/feat-ui)
+		const fromSubagent = await listWorkspaceThreadTree({
+			cwd: subWorktreeCwd,
+			agentDir: tempAgentDir,
+			currentSessionFile: subFile,
+			includeAllProjects: true,
+		});
+		assertConsistentHierarchy(fromSubagent, "from subagent thread", subWorktreeCwd);
+
+		// Scenario 4: Even if the parent was resolved, visiting the subagent keeps the parent visible above it
+		const store = { version: 1 as const, resolved: {}, metadata: {} };
+		markThreadResolved(store, parentFile, { name: "Alpha Coordinator", kind: "main" });
+		markThreadResolved(store, subFile, {
+			name: "alpha-ui-1",
+			kind: "subagent",
+			parentSessionPath: parentFile,
+		});
+		const fromResolvedSub = await listWorkspaceThreadTree({
+			cwd: subWorktreeCwd,
+			agentDir: tempAgentDir,
+			currentSessionFile: subFile,
+			includeAllProjects: true,
+			persisted: store,
+		});
+		const visResolvedSub = getVisibleThreadNodes(fromResolvedSub, "global", undefined, subWorktreeCwd);
+		const visParent = visResolvedSub.find((n) => n.sessionPath === normalizeThreadPath(parentFile));
+		const visChild = visResolvedSub.find((n) => n.sessionPath === normalizeThreadPath(subFile));
+		assert.ok(visParent, "resolved parent ancestor must remain visible when visiting its subagent");
+		assert.equal(visChild?.depth, 2, "visited subagent stays nested under its resolved parent");
+
+		// Verify disk session index cache was persisted
+		const indexPath = join(tempAgentDir, ".lazy-cache", "lazypi-session-index-v1.json");
+		const indexRaw = JSON.parse(readFileSync(indexPath, "utf8")) as {
+			version: number;
+			entries: Record<string, { subagentLinks: unknown[] }>;
+		};
+		assert.equal(indexRaw.version, 1);
+		assert.equal(indexRaw.entries[normalizeThreadPath(parentFile)]?.subagentLinks.length, 1);
+
+		// Verify resolveProjectRoot handles both .herdr/worktrees/<repo>/<branch> and .herdr-worktrees/<repo>/<branch>
+		const known = new Set([normalizeThreadPath(alphaCwd)]);
+		assert.equal(
+			resolveProjectRoot("/home/user/.herdr/worktrees/Alpha/deleted-branch", known),
+			normalizeThreadPath(alphaCwd),
+		);
+		assert.equal(
+			resolveProjectRoot("/home/user/.herdr-worktrees/Alpha/deleted-branch", known),
+			normalizeThreadPath(alphaCwd),
+		);
+	} finally {
+		rmSync(tempAgentDir, { recursive: true, force: true });
+	}
 });
 
