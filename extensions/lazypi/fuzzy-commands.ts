@@ -11,6 +11,7 @@ import {
 	searchSkillTagSuggestions,
 	shouldSearchSkillsForAtQuery,
 } from "./skill-tags.ts";
+import { searchHandoffSuggestions } from "./handoff.ts";
 import {
 	isExplicitThreadTagQuery,
 	searchThreadTagSuggestions,
@@ -72,6 +73,12 @@ export const LAZYPI_SUBCOMMANDS: ReadonlyArray<{ name: string; description: stri
 	{ name: "presets", description: "Open Subagent Presets configuration modal" },
 	{ name: "mcp", description: "Focus MCP servers & tools panel" },
 	{ name: "reload", description: "Refresh skills, plugins, and checkpoints" },
+	{ name: "review", description: "Open Review view for diffs and PR inspection" },
+	{ name: "kanban", description: "Open Kanban taskboard view" },
+	{ name: "handoff", description: "Handoff current thread to a fresh sibling session" },
+	{ name: "quota", description: "Inspect model quota and usage limits" },
+	{ name: "apply-preset", description: "Apply a subagent preset to the active session" },
+	{ name: "views", description: "Switch or list LazyPi views" },
 ];
 
 const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
@@ -1200,8 +1207,16 @@ export class FuzzyCommandEngine {
 	}
 
 	/**
+	 * Fuzzy-search `@handoff` and checkpoint-scoped `@handoff:<id>` triggers.
+	 */
+	searchHandoffs(rawQuery: string, limit = 10): FuzzyCommandSuggestion[] {
+		const checkpoints = this.source?.getCheckpoints?.() ?? [];
+		return searchHandoffSuggestions(rawQuery, checkpoints, { limit });
+	}
+
+	/**
 	 * Unified `@` reference fuzzy search combining subagent presets, on-the-fly skills,
-	 * prior threads (`@thread:` / `@recall:`), workspace files/folders, and `@c05` checkpoints.
+	 * prior threads (`@thread:` / `@recall:`), `@handoff`, workspace files/folders, and `@c05` checkpoints.
 	 */
 	searchAtReferences(rawToken: string, limit = 10): FuzzyCommandSuggestion[] {
 		const parsed = extractAtTokenBeforeCursor(rawToken);
@@ -1217,6 +1232,11 @@ export class FuzzyCommandEngine {
 		// Explicit "@thread:", "@t:", or "@recall:" targets threads exclusively
 		if (!isQuoted && isExplicitThreadTagQuery(query)) {
 			return this.searchThreads(query, limit);
+		}
+
+		// Explicit "@handoff:" targets handoff checkpoint suggestions exclusively
+		if (!isQuoted && /^handoff:/i.test(query)) {
+			return this.searchHandoffs(query, limit);
 		}
 
 		// Bare "@thread" / "@recall" (before colon) surfaces matching threads right alongside skills
@@ -1323,11 +1343,19 @@ export class FuzzyCommandEngine {
 			}
 		}
 
-		// Interleave matching subagent presets, skills, and files/folders cleanly by fuzzy score
-		if (presetMatches.length > 0 || skillMatches.length > 0 || fileMatches.length > 0) {
+		const handoffMatches =
+			query.length >= 2 ? this.searchHandoffs(query, limit) : [];
+
+		// Interleave matching subagent presets, skills, handoffs, and files/folders cleanly by fuzzy score
+		if (
+			handoffMatches.length > 0 ||
+			presetMatches.length > 0 ||
+			skillMatches.length > 0 ||
+			fileMatches.length > 0
+		) {
 			const seen = new Set<string>();
 			const combined: FuzzyCommandSuggestion[] = [];
-			for (const item of [...presetMatches, ...skillMatches, ...fileMatches]) {
+			for (const item of [...handoffMatches, ...presetMatches, ...skillMatches, ...fileMatches]) {
 				if (seen.has(item.value)) continue;
 				seen.add(item.value);
 				combined.push(item);
@@ -1336,9 +1364,16 @@ export class FuzzyCommandEngine {
 			const top = combined.slice(0, limit);
 
 			// Guarantee each matching category remains represented in top when room permits
-			const bucketOf = (m: FuzzyCommandSuggestion): "preset" | "skill" | "file" =>
-				m.kind === "preset" ? "preset" : m.kind === "skill" ? "skill" : "file";
-			const required: Array<{ bucket: "preset" | "skill" | "file"; first: FuzzyCommandSuggestion }> = [];
+			const bucketOf = (m: FuzzyCommandSuggestion): "handoff" | "preset" | "skill" | "file" => {
+				if (m.value.startsWith("@handoff") || m.kind === "thread" || m.kind === "checkpoint") {
+					return "handoff";
+				}
+				if (m.kind === "preset") return "preset";
+				if (m.kind === "skill") return "skill";
+				return "file";
+			};
+			const required: Array<{ bucket: "handoff" | "preset" | "skill" | "file"; first: FuzzyCommandSuggestion }> = [];
+			if (handoffMatches.length > 0) required.push({ bucket: "handoff", first: handoffMatches[0]! });
 			if (presetMatches.length > 0) required.push({ bucket: "preset", first: presetMatches[0]! });
 			if (fileMatches.length > 0) required.push({ bucket: "file", first: fileMatches[0]! });
 			if (skillMatches.length > 0) required.push({ bucket: "skill", first: skillMatches[0]! });
@@ -1485,6 +1520,23 @@ export class FuzzyCommandEngine {
 					}
 				}
 
+				// On-the-fly handoff tags `@handoff:<query>` inside Pi's native editor
+				const handoffMatch = beforeCursor.match(/(?:^|\s)(@handoff:[^\s"]*)$/i);
+				if (handoffMatch) {
+					const token = handoffMatch[1] ?? "@handoff:";
+					const hits = this.searchHandoffs(token.slice(1), 10);
+					if (hits.length > 0) {
+						return {
+							prefix: token,
+							items: hits.map<AutocompleteItem>((h) => ({
+								value: h.value,
+								label: h.label,
+								description: h.description,
+							})),
+						};
+					}
+				}
+
 				// Checkpoint references `@c01` (let regular `@file` / `@components` pass through to Pi's file picker)
 				const ckptMatch = beforeCursor.match(/(?:^|\s)(@c\d+[0-9a-zA-Z_-]*)$/);
 				if (ckptMatch) {
@@ -1502,7 +1554,7 @@ export class FuzzyCommandEngine {
 					}
 				}
 
-				// Surface configured subagent presets & skills alongside Pi's native @ file completions
+				// Surface configured subagent presets, skills, & handoffs alongside Pi's native @ file completions
 				const atMatch = extractAtTokenBeforeCursor(beforeCursor);
 				if (
 					atMatch &&
@@ -1511,13 +1563,20 @@ export class FuzzyCommandEngine {
 					!atMatch.query.startsWith("./") &&
 					!atMatch.query.startsWith("~/")
 				) {
+					const handoffHits =
+						atMatch.query.length >= 2 ? this.searchHandoffs(atMatch.query, 4) : [];
 					const presetHits = this.searchPresets(atMatch.query, 4);
 					const skillHits = shouldSearchSkillsForAtQuery(atMatch.query)
 						? this.searchSkills(atMatch.query, 4)
 						: [];
-					if (presetHits.length > 0 || skillHits.length > 0) {
+					if (handoffHits.length > 0 || presetHits.length > 0 || skillHits.length > 0) {
 						const base = await current.getSuggestions(lines, cursorLine, cursorCol, options);
 						const extraItems: AutocompleteItem[] = [
+							...handoffHits.map((h) => ({
+								value: h.value,
+								label: h.label,
+								description: `[HANDOFF] ${h.description}`,
+							})),
 							...presetHits.map((h) => ({
 								value: h.value,
 								label: h.label,
@@ -1554,10 +1613,12 @@ export class FuzzyCommandEngine {
 					};
 				}
 				if (
-					/^@(?:skill|thread|t|recall):/i.test(prefix) ||
+					/^@(?:skill|thread|t|recall|handoff):/i.test(prefix) ||
 					item.value.startsWith("@skill:") ||
 					item.value.startsWith("@thread:") ||
-					item.value.startsWith("@recall:")
+					item.value.startsWith("@recall:") ||
+					item.value === "@handoff" ||
+					item.value.startsWith("@handoff:")
 				) {
 					const prefixStart = Math.max(0, cursorCol - prefix.length);
 					const after = line.slice(cursorCol);

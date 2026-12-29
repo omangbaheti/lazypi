@@ -619,9 +619,11 @@ test("PresetsModalController supports full keyboard and mouse CRUD flows includi
 		modal.handleInput("\r");
 		assert.equal(modal.getView(), "picker");
 		assert.equal(modal.getPickerKind(), "skills");
-		// Skills default to panel [3]-style group sort: group "dev" ("diagnosing-bugs") then group "qa" ("code-review")
-		modal.handleInput("\x1b[B"); // move to "code-review" under group "qa"
-		modal.handleInput(" "); // toggle "code-review"
+		// Skills default to panel [3]-style group sort with selectable headers: group "dev" ("diagnosing-bugs") -> header "qa" -> "code-review"
+		modal.handleInput("\x1b[B"); // move onto "qa" group header
+		modal.handleInput("\x1b[B"); // move onto "code-review" under group "qa"
+		modal.handleInput(" "); // off -> visible
+		modal.handleInput(" "); // visible -> on (directly injected)
 		modal.handleInput("\r"); // apply
 		assert.deepEqual(modal.getDraft().skills, ["code-review"]);
 
@@ -998,9 +1000,9 @@ test("PresetsModalController skills picker renders color-coded groups like panel
 		const rawLines = renderRaw();
 		const plain = stripAnsi(rawLines.join("\n"));
 
-		// Verify group headers & counts matching panel [3] style
-		assert.ok(plain.includes("● emil (0/1)"), "should render emil group header with selected/total count");
-		assert.ok(plain.includes("● pstack (0/2)"), "should render pstack group header with selected/total count");
+		// Verify collapsible group headers matching panel [3] style
+		assert.ok(plain.includes("▾ ● emil (1)"), "should render emil group header with expanded caret and count");
+		assert.ok(plain.includes("▾ ● pstack (2)"), "should render pstack group header with expanded caret and count");
 		assert.ok(plain.includes("Group (^S)"), "should default to Group sort mode");
 		// Verify terminal-native ANSI color coding from groupColor is emitted
 		const rawJoined = rawLines.join("\n");
@@ -1009,19 +1011,34 @@ test("PresetsModalController skills picker renders color-coded groups like panel
 		// Verify emil appears before pstack in group sort
 		assert.ok(plain.indexOf("● emil") < plain.indexOf("● pstack"));
 
-		// Clicking the pstack group header toggles ALL skills in pstack on at once
-		const pstackHeaderY = rawLines.findIndex((l) => stripAnsi(l).includes("● pstack (0/2)"));
+		// Clicking the pstack group header collapses pstack (coherent with [3] Skills) and focuses Skill Group summary
+		const pstackHeaderY = rawLines.findIndex((l) => stripAnsi(l).includes("▾ ● pstack (2)"));
 		assert.ok(pstackHeaderY >= 0, "pstack group header should be rendered");
 		modal.handleMouse({ type: "click", button: "left", x: 30, y: pstackHeaderY });
+		assert.equal(modal.isSkillGroupCollapsed("pstack"), true, "clicking group header should collapse it");
+		assert.equal(modal.getSelectedSkillGroup(), "pstack");
+		const collapsedLeft = renderRaw().map((l) => stripAnsi(l).slice(0, 44)).join("\n");
+		assert.ok(collapsedLeft.includes("▸ ● pstack (2)"), "collapsed header should show right caret");
+		assert.equal(collapsedLeft.includes("diagnosing-bugs"), false, "collapsed group hides its skills from left pane");
+		const collapsedAll = stripAnsi(renderRaw().join("\n"));
+		assert.ok(collapsedAll.includes("Skill Group · pstack"), "right panel shows Skill Group summary card");
 
-		const afterGroupClick = stripAnsi(renderRaw().join("\n"));
-		assert.ok(afterGroupClick.includes("[x] ● pstack (2/2)"), "clicking group header should select all skills in group");
-		assert.ok(afterGroupClick.includes("[ ] ● emil (0/1)"), "other group should stay unselected");
+		// Ctrl+G on focused pstack header cycles pstack skills: off -> visible -> on
+		modal.handleInput("\x07"); // Ctrl+G -> all pstack visible
+		assert.equal(modal.getSkillPickerState("diagnosing-bugs"), "visible");
+		assert.equal(modal.getSkillPickerState("grill-me"), "visible");
+		modal.handleInput("\x07"); // Ctrl+G -> all pstack on (injected)
+		assert.equal(modal.getSkillPickerState("diagnosing-bugs"), "on");
+		assert.equal(modal.getSkillPickerState("grill-me"), "on");
+		const afterGroupOn = stripAnsi(renderRaw().join("\n"));
+		assert.ok(afterGroupOn.includes("2●"), "pstack header should show 2● injected count");
 
-		// Ctrl+G while cursor is on animate (group emil) toggles emil group via keyboard
-		modal.handleInput("\x07"); // Ctrl+G
-		const afterCtrlG = stripAnsi(renderRaw().join("\n"));
-		assert.ok(afterCtrlG.includes("[x] ● emil (1/1)"), "Ctrl+G should select current skill's group");
+		// Expand pstack via Space on focused header, then cycle emil to visible via Ctrl+G
+		modal.handleInput(" ");
+		assert.equal(modal.isSkillGroupCollapsed("pstack"), false, "Space on focused header expands group");
+		modal.handleInput("\x1b[A"); // move up to animate (group emil)
+		modal.handleInput("\x07"); // Ctrl+G -> emil visible
+		assert.equal(modal.getSkillPickerState("animate"), "visible");
 
 		// Ctrl+S switches to Alphabetical [A-Z] view while keeping colored group tags
 		modal.handleInput("\x13"); // Ctrl+S
@@ -1029,11 +1046,12 @@ test("PresetsModalController skills picker renders color-coded groups like panel
 		const alphaRaw = renderRaw().join("\n");
 		const alphaPlain = stripAnsi(alphaRaw);
 		assert.ok(alphaPlain.includes("A-Z (^S)"), "Ctrl+S should switch to A-Z sort");
-		assert.ok(!alphaPlain.includes("● pstack (2/2)"), "A-Z view should not show group header rows");
+		assert.ok(!alphaPlain.includes("▾ ● pstack (2)"), "A-Z view should not show group header rows");
 		assert.ok(alphaRaw.includes("\x1b[35m") && alphaRaw.includes("\x1b[36m"), "A-Z view should retain group colors");
 
 		modal.handleInput("\r"); // apply
-		assert.deepEqual(modal.getDraft().skills, ["animate", "diagnosing-bugs", "grill-me"]);
+		assert.deepEqual(modal.getDraft().skills, ["diagnosing-bugs", "grill-me"]);
+		assert.deepEqual(modal.getDraft().visibleSkills, ["animate"]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -1205,8 +1223,10 @@ test("PresetsModalController skills picker renders full adjacent SKILL.md panel 
 			"adjacent skill preview must not emit forced RGB/256 backgrounds",
 		);
 
-		// 2. Navigate down to file-backed skill ("create-formal-verification-skill"): reads full SKILL.md from disk
-		modal.handleInput("\x1b[B");
+		// 2. Navigate down past pstack group header to file-backed skill ("create-formal-verification-skill")
+		modal.handleInput("\x1b[B"); // pstack group header
+		assert.equal(modal.getSelectedSkillGroup(), "pstack");
+		modal.handleInput("\x1b[B"); // create-formal-verification-skill
 		snap = renderAt(118, 26);
 		assert.ok(snap.plain.includes("SKILL.md · create-formal-verification-skill"));
 		assert.ok(snap.plain.includes("Formal Verification Guide"));
@@ -1234,12 +1254,15 @@ test("PresetsModalController skills picker renders full adjacent SKILL.md panel 
 		);
 		assert.ok(snap.plain.includes("Esc list · 100%"), "bottom indicator should show 100%");
 
-		// 5. Space in preview focus toggles the skill in the preset; g returns to top and shows ● In preset
-		modal.handleInput(" ");
+		// 5. Space in preview focus cycles 3-state (off -> visible -> on); g returns to top showing active preset mode pills
+		modal.handleInput(" "); // off -> visible
+		assert.equal(modal.getSkillPickerState("create-formal-verification-skill"), "visible");
+		modal.handleInput(" "); // visible -> on (injected)
+		assert.equal(modal.getSkillPickerState("create-formal-verification-skill"), "on");
 		modal.handleInput("g");
 		assert.equal(modal.getSkillPreviewScroll(), 0);
 		snap = renderAt(118, 26);
-		assert.ok(snap.plain.includes("✓ In preset"), "Space in preview should toggle skill into preset");
+		assert.ok(snap.plain.includes("● On (injected)"), "Space twice in preview should set skill to On (injected)");
 
 		// 6. Esc in preview focus returns to list without closing picker
 		modal.handleInput("\x1b");
@@ -1259,20 +1282,23 @@ test("PresetsModalController skills picker renders full adjacent SKILL.md panel 
 		assert.equal(modal.getPickerFocus(), "list", "clicking left toolbar should return focus to list");
 
 		// Switch back to Group sort so cursor order is predictable, then verify moving cursor resets scroll & handles missing file
-		modal.handleInput("\x13"); // Ctrl+S -> group
+		modal.handleInput("\x13"); // Ctrl+S -> group (lands on animate)
+		modal.handleInput("\x1b[B"); // pstack header
 		modal.handleInput("\x1b[B"); // create-formal-verification-skill
 		modal.handleInput("\x1b[6~"); // scroll down
 		assert.ok(modal.getSkillPreviewScroll() > 0);
-		modal.handleInput("\x1b[B"); // move to missing-file-skill
+		modal.handleInput("\x1b[B"); // z-missing header
+		modal.handleInput("\x1b[B"); // missing-file-skill
 		snap = renderAt(118, 26);
 		assert.equal(modal.getSkillPreviewScroll(), 0, "switching skills must reset preview scroll to 0");
 		assert.ok(snap.plain.includes("(Could not read skill file)"), "missing SKILL.md should show clean fallback");
 
-		// 8. Minimum split width (88 cols): left footer stays intact (no truncated Esc) and badges wrap cleanly
-		modal.handleInput("\x1b[A"); // back to create-formal-verification-skill (selected)
+		// 8. Minimum split width (88 cols): left footer stays intact (no truncated Esc) and 3-state pills stay visible
+		modal.handleInput("\x1b[A"); // z-missing header
+		modal.handleInput("\x1b[A"); // back to create-formal-verification-skill (on)
 		snap = renderAt(88, 24);
 		assert.ok(snap.plain.includes("Apply (Enter) · Esc"), "88-col split footer should keep Apply · Esc intact");
-		assert.ok(snap.plain.includes("✓ In preset"), "long skill name should wrap badges cleanly without clipping");
+		assert.ok(snap.plain.includes("● On"), "88-col preview should keep 3-state mode pills intact");
 
 		// 9. Narrow terminal fallback (< 88 cols): single-pane picker, Tab does not trap focus in hidden preview
 		snap = renderAt(76, 22);
@@ -1375,6 +1401,339 @@ test("PresetsModalController item 11 fixes: narrow fit, short form scroll + hit 
 		modal.handleInput("\r");
 		modal.handleInput("y");
 		assert.equal(store.getByName("auditor"), undefined, "confirming with y must delete preset");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Presets 3-state skills (off / visible / on injected) persist disjointly, format injected vs visible blocks, and support collapsible groups + clickable mode pills", () => {
+	const root = mkdtempSync(join(tmpdir(), "lazypi-preset-3state-"));
+	try {
+		const skillDir = join(root, "skills", "aws-s3");
+		mkdirSync(skillDir, { recursive: true });
+		const s3Path = join(skillDir, "SKILL.md");
+		writeFileSync(
+			s3Path,
+			"---\nname: aws-s3\ndescription: S3 storage helper\n---\n# S3 Rules\nAlways enable bucket encryption.\n",
+			"utf8",
+		);
+		const iamPath = join(root, "skills", "aws-iam", "SKILL.md");
+		mkdirSync(join(root, "skills", "aws-iam"), { recursive: true });
+		writeFileSync(
+			iamPath,
+			"---\nname: aws-iam\ndescription: IAM helper\n---\n# IAM Rules\nUse least privilege.\n",
+			"utf8",
+		);
+
+		const store = new SubagentPresetStore({ cwd: root, agentDir: join(root, "agent") });
+		const persistedCollapsed: string[][] = [];
+		const availableSkills = [
+			{
+				name: "aws-iam",
+				description: "IAM helper",
+				filePath: iamPath,
+				group: "aws",
+				groupColor: "\x1b[36m",
+				enabled: true,
+				state: "enabled" as const,
+			},
+			{
+				name: "aws-s3",
+				description: "S3 storage helper",
+				filePath: s3Path,
+				group: "aws",
+				groupColor: "\x1b[36m",
+				enabled: true,
+				state: "enabled" as const,
+			},
+			{
+				name: "impeccable",
+				description: "Design craft",
+				group: "design",
+				groupColor: "\x1b[35m",
+				enabled: true,
+				state: "enabled" as const,
+				content: "# Design\nBe crisp.",
+			},
+		];
+
+		const modal = new PresetsModalController({
+			store,
+			getAvailableModels: () => [],
+			getAvailableSkills: () => availableSkills,
+			getAvailableTools: () => [],
+			getAvailableMcpServers: () => [],
+			onCollapsedSkillGroupsChange: (groups) => persistedCollapsed.push([...groups]),
+		});
+
+		const renderAt = (w = 114, h = 22) => {
+			const screen = Array.from({ length: h }, () => " ".repeat(w));
+			modal.composite(screen, w, h, true);
+			return { raw: screen, plain: stripAnsi(screen.join("\n")) };
+		};
+
+		// Open Create form -> name "cloud-ops" -> Skills picker
+		modal.open("new");
+		for (const ch of "cloud-ops") modal.handleInput(ch);
+		for (let i = 0; i < 4; i++) modal.handleInput("\t");
+		assert.equal(modal.getFormField(), "skills");
+		modal.handleInput("\r");
+
+		// 1. Click "Visible" pill in right preview for aws-iam, then navigate to aws-s3 and click "On (injected)" pill
+		let snap = renderAt();
+		const pillRowY = snap.raw.findIndex((l) => stripAnsi(l).includes("○ Off") && stripAnsi(l).includes("Visible"));
+		assert.ok(pillRowY >= 0, "right preview should render clickable Off / Visible / On pills");
+		const visX = stripAnsi(snap.raw[pillRowY]!).indexOf("Visible") + 1;
+		modal.handleMouse({ type: "click", button: "left", x: visX, y: pillRowY });
+		assert.equal(modal.getSkillPickerState("aws-iam"), "visible");
+
+		modal.handleInput("\x1b[B"); // aws-s3
+		snap = renderAt();
+		const onX = stripAnsi(snap.raw[pillRowY]!).indexOf("On (injected)") + 1;
+		modal.handleMouse({ type: "click", button: "left", x: onX, y: pillRowY });
+		assert.equal(modal.getSkillPickerState("aws-s3"), "on");
+
+		// 2. Left arrow collapses current skill's group ("aws") and syncs collapsed callback; search auto-expands it
+		modal.handleInput("\x1b[D"); // Left -> collapses aws, lands on aws header
+		assert.equal(modal.isSkillGroupCollapsed("aws"), true);
+		assert.equal(modal.getSelectedSkillGroup(), "aws");
+		assert.deepEqual(persistedCollapsed.at(-1), ["aws"]);
+
+		// Typing "s3" temporarily reveals aws-s3 even while aws is collapsed
+		modal.handleInput("s");
+		modal.handleInput("3");
+		snap = renderAt();
+		const leftCol = snap.raw.map((l) => stripAnsi(l).slice(0, 42)).join("\n");
+		assert.ok(leftCol.includes("aws-s3"), "active search should auto-expand matching collapsed group");
+		modal.handleInput("\x15"); // Ctrl+U clears search -> aws returns to collapsed
+		snap = renderAt();
+		const leftAfterClear = snap.raw.map((l) => stripAnsi(l).slice(0, 42)).join("\n");
+		assert.ok(leftAfterClear.includes("▸ ● aws (2)"));
+		assert.equal(leftAfterClear.includes("aws-s3"), false);
+
+		// 3. Ctrl+E collapses all groups, and Ctrl+E again expands all groups
+		modal.handleInput("\x05"); // Ctrl+E -> collapse all
+		assert.deepEqual(modal.getCollapsedSkillGroups(), ["aws", "design"]);
+		modal.handleInput("\x05"); // Ctrl+E -> expand all
+		assert.deepEqual(modal.getCollapsedSkillGroups(), []);
+
+		// 4. Apply picker -> verify form summary & save/reload persistence (disjoint skills vs visibleSkills)
+		modal.handleInput("\r"); // Apply
+		assert.equal(modal.getView(), "form");
+		assert.deepEqual(modal.getDraft().skills, ["aws-s3"]);
+		assert.deepEqual(modal.getDraft().visibleSkills, ["aws-iam"]);
+		const formPlain = renderAt().plain;
+		assert.ok(formPlain.includes("● 1 on") && formPlain.includes("1 visible"), "form should summarize both on and visible skill counts");
+
+		// Save preset (Tab from skills -> tools -> mcp -> systemPrompt -> actions -> Enter)
+		for (let i = 0; i < 4; i++) modal.handleInput("\t");
+		modal.handleInput("\r");
+		assert.equal(modal.getView(), "list");
+
+		const reloadedStore = new SubagentPresetStore({ cwd: root, agentDir: join(root, "agent") });
+		const saved = reloadedStore.getByName("cloud-ops");
+		assert.ok(saved);
+		assert.deepEqual(saved!.skills, ["aws-s3"]);
+		assert.deepEqual(saved!.visibleSkills, ["aws-iam"]);
+
+		// 5. formatPresetContextBlock injects full SKILL.md body for "on" skills and catalog-only line for "visible" skills
+		const block = formatPresetContextBlock([saved!], [], availableSkills);
+		assert.ok(block.includes('skills="aws-s3"'));
+		assert.ok(block.includes('visibleSkills="aws-iam"'));
+		assert.ok(block.includes("Always enable bucket encryption."), "on skill SKILL.md body must be directly injected");
+		assert.ok(block.includes("visibleSkills (available to read on demand):"), "visible skills listed in catalog");
+		assert.ok(block.includes("- aws-iam: IAM helper"), "visible skill catalog includes description");
+		assert.equal(block.includes("Use least privilege."), false, "visible-only skill body must NOT be directly injected");
+
+		// 6. Disjointness guard: if a skill is passed in both skills and visibleSkills, "on" wins cleanly
+		const disjointRes = store.savePreset({
+			name: "disjoint-check",
+			model: "",
+			thinking: "low",
+			skills: ["aws-s3"],
+			visibleSkills: ["aws-s3", "aws-iam"],
+			tools: [],
+			mcpServers: [],
+		});
+		assert.equal(disjointRes.ok, true);
+		if (disjointRes.ok) {
+			assert.deepEqual(disjointRes.preset.skills, ["aws-s3"]);
+			assert.deepEqual(disjointRes.preset.visibleSkills, ["aws-iam"]);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("PresetsModalController supports in-place preset apply confirm box, cache-impact preview, Esc cancel, and revert", () => {
+	const root = mkdtempSync(join(tmpdir(), "lazypi-presets-apply-"));
+	try {
+		const store = new SubagentPresetStore({ cwd: root, agentDir: join(root, "agent") });
+		store.savePreset({
+			name: "architect",
+			model: "anthropic/claude-opus-4-6",
+			thinking: "high",
+			skills: ["arch-skill"],
+			tools: ["read", "edit"],
+			mcpServers: [],
+			systemPrompt: "Think in systems.",
+			scope: "project",
+		});
+
+		let appliedName: string | undefined;
+		let applyCalls = 0;
+		let revertCalls = 0;
+		const toasts: string[] = [];
+
+		const modal = new PresetsModalController({
+			store,
+			getAvailableModels: () => [
+				{
+					provider: "anthropic",
+					id: "claude-sonnet-4-6",
+					fullId: "anthropic/claude-sonnet-4-6",
+					name: "Claude Sonnet 4.6",
+					reasoning: true,
+					supportedThinking: ["off", "low", "medium", "high"],
+				},
+				{
+					provider: "anthropic",
+					id: "claude-opus-4-6",
+					fullId: "anthropic/claude-opus-4-6",
+					name: "Claude Opus 4.6",
+					reasoning: true,
+					supportedThinking: ["off", "low", "medium", "high", "max"],
+				},
+			],
+			getAvailableSkills: () => [],
+			getAvailableTools: () => [],
+			getAvailableMcpServers: () => [],
+			getCurrentSessionState: () => ({
+				model: "anthropic/claude-sonnet-4-6",
+				thinking: "medium",
+				skills: [],
+				visibleSkills: [],
+				tools: ["read"],
+				mcpServers: [],
+			}),
+			getAppliedPresetName: () => appliedName,
+			onApplyPresetInPlace: (preset) => {
+				applyCalls++;
+				appliedName = preset.name;
+				return { applied: true, message: `Applied @${preset.name}` };
+			},
+			onRevertAppliedPreset: () => {
+				revertCalls++;
+				appliedName = undefined;
+				return { reverted: true, message: "Reverted preset" };
+			},
+			showToast: (msg) => toasts.push(msg),
+		});
+
+		const renderScreen = (w = 96, h = 26) => {
+			const screen = Array.from({ length: h }, () => " ".repeat(w));
+			modal.composite(screen, w, h);
+			return { raw: screen, plain: screen.map(stripAnsi).join("\n") };
+		};
+
+		modal.open();
+		const listBefore = renderScreen();
+		assert.ok(listBefore.plain.includes("[a] Apply in-place"), "list toolbar should show [a] Apply in-place");
+		assert.equal(listBefore.plain.includes("[active]"), false);
+
+		// Press 'a' -> opens apply-confirm view with cache-impact preview
+		modal.handleInput("a");
+		assert.equal(modal.getView(), "apply-confirm");
+		const confirmView = renderScreen();
+		assert.ok(confirmView.plain.includes("Apply Preset @architect"), "confirm box title should show preset name");
+		assert.ok(confirmView.plain.includes("CACHE BUST"), "confirm box should preview cache bust impact");
+		assert.equal(/\x1b\[48;(2|5);/.test(confirmView.raw.join("\n")), false, "confirm box must use zero forced RGB backgrounds");
+
+		// Press Esc -> cancels and returns to list without applying
+		modal.handleInput("\x1b");
+		assert.equal(modal.getView(), "list");
+		assert.equal(applyCalls, 0);
+
+		// Press 'a' then Enter -> applies preset in-place and shows toast
+		modal.handleInput("a");
+		assert.equal(modal.getView(), "apply-confirm");
+		modal.handleInput("\r");
+		assert.equal(modal.getView(), "list");
+		assert.equal(applyCalls, 1);
+		assert.equal(appliedName, "architect");
+		assert.ok(toasts.includes("Applied @architect"));
+
+		// List view now shows [active] indicator
+		const listActive = renderScreen();
+		assert.ok(listActive.plain.includes("[active]"), "active preset should display [active] badge");
+
+		// Press 'a' then 'r' inside confirm view -> reverts active override
+		modal.handleInput("a");
+		assert.equal(modal.getView(), "apply-confirm");
+		modal.handleInput("r");
+		assert.equal(modal.getView(), "list");
+		assert.equal(revertCalls, 1);
+		assert.equal(appliedName, undefined);
+		assert.ok(toasts.includes("Reverted preset"));
+
+		// Re-apply then press Shift+R in list view -> reverts active override
+		modal.handleInput("a");
+		modal.handleInput("\r");
+		assert.equal(appliedName, "architect");
+		modal.handleInput("R");
+		assert.equal(revertCalls, 2);
+		assert.equal(appliedName, undefined);
+
+		// Uppercase 'R' also reverts inside apply-confirm
+		modal.handleInput("a");
+		modal.handleInput("\r");
+		assert.equal(appliedName, "architect");
+		modal.handleInput("a");
+		assert.equal(modal.getView(), "apply-confirm");
+		modal.handleInput("R");
+		assert.equal(modal.getView(), "list");
+		assert.equal(revertCalls, 3);
+		assert.equal(appliedName, undefined);
+
+		// Close/reopen from apply-confirm resets view and stale confirm state cleanly
+		modal.handleInput("a");
+		assert.equal(modal.getView(), "apply-confirm");
+		modal.close();
+		assert.equal(modal.getView(), "list");
+		modal.open();
+		assert.equal(modal.getView(), "list");
+
+		// Clicking outside modal while in apply-confirm closes and resets cleanly
+		modal.handleInput("a");
+		assert.equal(modal.getView(), "apply-confirm");
+		renderScreen(96, 26);
+		modal.handleMouse({ type: "click", button: "left", x: 0, y: 0 });
+		assert.equal(modal.isOpen(), false);
+		assert.equal(modal.getView(), "list");
+
+		// Narrow 50-col toolbar hitRegions never exceed modal bounds or overlap right counter
+		modal.open();
+		renderScreen(50, 22);
+		const bounds = (modal as unknown as { modalBounds?: { x: number; y: number; width: number; height: number } }).modalBounds;
+		const regions = (modal as unknown as { hitRegions: Array<{ x: number; y: number; width: number; height: number }> }).hitRegions;
+		assert.ok(bounds, "modalBounds should be set after composite");
+		const toolbarY = bounds!.y + 1;
+		const rightCounterWidth = "1 preset".length + 1;
+		const maxToolbarX = bounds!.x + 1 + (bounds!.width - 2) - rightCounterWidth;
+		for (const r of regions) {
+			assert.ok(r.x >= bounds!.x, "hitRegion x must stay inside modal left border");
+			assert.ok(r.x + r.width <= bounds!.x + bounds!.width, "hitRegion must not exceed modal right border");
+			if (r.y === toolbarY) {
+				assert.ok(r.x + r.width <= maxToolbarX, "toolbar hitRegion must not overlap right counter");
+			}
+		}
+
+		// Empty list + 'a' when onApplyPresetInPlace is wired shows toast instead of opening create form
+		store.deletePreset("architect", "project");
+		modal.open();
+		modal.handleInput("a");
+		assert.equal(modal.getView(), "list");
+		assert.ok(toasts.includes("No preset selected to apply"));
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

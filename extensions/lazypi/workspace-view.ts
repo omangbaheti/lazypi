@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-tui";
 import {
 	PALETTE,
+	dimBackdropScreen,
 	fillRow,
 	formatRelativeAge,
 	joinColumns,
@@ -22,14 +23,15 @@ import {
 } from "./ansi.ts";
 import type { CheckpointStore } from "./checkpoints.ts";
 import {
+	CONTEXT_FILE_ITEM_PREFIX,
 	type ContextTreemapItem,
 	type ContextTreemapSnapshot,
 	PARENT_DIR_ITEM_ID,
+	buildContextActiveItems,
 	buildContextTreemapSnapshot,
 	formatPercent,
 	formatTokenCount,
 	renderContextTreemapViewport,
-	resolveDrilledItems,
 } from "./context-treemap.ts";
 import {
 	getActiveDiffCount,
@@ -66,7 +68,12 @@ import {
 	compositeQuickJumpModal,
 	compositeThreadPickerModal,
 } from "./modals.ts";
-import { PresetsModalController } from "./presets-modal.ts";
+import type { InPlacePresetManager, PresetSessionAdapter } from "./preset-apply.ts";
+import { PresetsModalController, type PresetsModalDeps } from "./presets-modal.ts";
+import type { ProviderQuotaSnapshot } from "./quota-tracker.ts";
+import { formatActiveFiveHourQuotaBar } from "./quota-view.ts";
+import { applyDiffRowBg, resolveDiffHighlightBg } from "./raw-highlight.ts";
+import { TaskboardHub } from "./taskboard-hub.ts";
 import { SubagentPresetStore } from "./presets-store.ts";
 import {
 	type PanelContentRect,
@@ -176,6 +183,16 @@ export interface WorkspaceCallbacks {
 	onSubmenuClosed?(): void;
 	onPrefixMutated?(reason: string): void;
 	getBottomOverlayHeight?(): number;
+	onApplyPresetInPlace?: PresetsModalDeps["onApplyPresetInPlace"];
+	onRevertAppliedPreset?: PresetsModalDeps["onRevertAppliedPreset"];
+	getCurrentSessionState?: PresetsModalDeps["getCurrentSessionState"];
+	getAppliedPresetName?: PresetsModalDeps["getAppliedPresetName"];
+	presetApplyManager?: InPlacePresetManager;
+	getPresetSessionAdapter?: () => PresetSessionAdapter | undefined;
+	onHandoffTrigger?: (args?: string) => void | Promise<void>;
+	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
+	onRefreshQuota?: () => void | Promise<void>;
+	orgAgendaFiles?: string[];
 	getSessionMeta(): {
 		cwd?: string;
 		cwdLabel: string;
@@ -250,9 +267,13 @@ export function parseContextPercentFromMeta(meta: {
 
 /**
  * Renders a compact visual context fill bar (e.g. `██░░░░░░ 25%` or `░░░░░░░░ 0%`)
- * color-coded green (<60%), amber (60–84%), red (>=85%), adapting cleanly to Unicode / WT / ASCII.
+ * color-coded amber/yellow (<85%) and red (>=85%), adapting cleanly to Unicode / WT / ASCII.
  */
-export function renderContextFillBar(percent: number | undefined, barWidth = 8): string {
+export function renderContextFillBar(
+	percent: number | undefined,
+	barWidth = 8,
+	padPercent = false,
+): string {
 	const g = getGlyphs();
 	const isAscii = g.waveOn === "#";
 	const fillChar = isAscii ? "#" : "█";
@@ -261,11 +282,11 @@ export function renderContextFillBar(percent: number | undefined, barWidth = 8):
 	const w = Math.max(4, barWidth);
 
 	if (percent === undefined || !Number.isFinite(percent)) {
-		return `${paint(emptyChar.repeat(w), PALETTE.border)} ${paint("—", PALETTE.inkMuted)}`;
+		const dash = padPercent ? "—   " : "—";
+		return `${paint(emptyChar.repeat(w), PALETTE.border)} ${paint(dash, PALETTE.inkMuted)}`;
 	}
 	const clamped = Math.max(0, Math.min(100, percent));
-	const fillColor =
-		clamped >= 85 ? PALETTE.danger : clamped >= 60 ? PALETTE.accent : PALETTE.success;
+	const fillColor = clamped >= 85 ? PALETTE.danger : PALETTE.accent;
 	const filledCells = Math.round((clamped / 100) * w);
 	let bar: string;
 	if (filledCells > 0) {
@@ -276,9 +297,9 @@ export function renderContextFillBar(percent: number | undefined, barWidth = 8):
 	} else {
 		bar = paint(emptyChar.repeat(w), PALETTE.border);
 	}
-	const pctColor =
-		clamped >= 85 ? PALETTE.danger : clamped >= 60 ? PALETTE.accent : PALETTE.inkMuted;
-	return `${bar} ${paint(`${Math.round(clamped)}%`, pctColor)}`;
+	const pctColor = clamped >= 85 ? PALETTE.danger : PALETTE.accent;
+	const pctStr = padPercent ? `${Math.round(clamped)}%`.padEnd(4, " ") : `${Math.round(clamped)}%`;
+	return `${bar} ${paint(pctStr, pctColor)}`;
 }
 
 const THREAD_FILTERS: readonly ThreadFilter[] = ["global", "project", "history"];
@@ -297,6 +318,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private lastForkPreviewKey = "";
 	readonly prompt: PromptInput;
 	readonly presetsModal: PresetsModalController;
+	readonly taskboardHub: TaskboardHub;
 
 	private activeFocus: InputFocus = "checkpoints";
 	private lastWorkspacePane: PaneId = "checkpoints";
@@ -415,6 +437,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private contextSnapshotDirty = true;
 
 	private toastMessage = "";
+	private toastLevel: "info" | "warning" | "error" = "info";
 	private toastUntil = 0;
 	private toastTimer: ReturnType<typeof setTimeout> | undefined;
 	private streamSpinnerFrame = 0;
@@ -425,6 +448,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	private hitRegions: HitRegion[] = [];
 	private panelRects: PanelContentRect[] = [];
+	private readonly theme?: Theme;
 	private lastRenderedScreen: string[] = [];
 	private panelSelection: PanelSelectionState | undefined;
 	private layoutMeta = {
@@ -466,6 +490,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		diffFilesWidthRatio?: number;
 	}) {
 		this.tui = options.tui;
+		this.theme = options.theme;
 		this.checkpoints = options.checkpoints;
 		this.extensions = options.extensions;
 		this.fuzzy = options.fuzzy;
@@ -499,10 +524,95 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					connected: s.connected,
 					tools: s.tools.map((t) => ({ name: t.name, fullName: t.fullName })),
 				})),
+			getCollapsedSkillGroups: () => this.collapsedSkillGroups,
+			onCollapsedSkillGroupsChange: (groups) => {
+				this.collapsedSkillGroups = new Set(groups);
+				this.persistCollapsedSkillGroups();
+			},
 			onPresetsChanged: () => {
 				this.prompt.refreshSuggestions();
 			},
-			showToast: (msg) => this.showToast(msg),
+			showToast: (msg, level) => this.showToast(msg, 3500, level),
+			getCurrentSessionState: this.callbacks.getCurrentSessionState,
+			getAppliedPresetName: this.callbacks.getAppliedPresetName,
+			onApplyPresetInPlace: this.callbacks.onApplyPresetInPlace,
+			onRevertAppliedPreset: this.callbacks.onRevertAppliedPreset,
+		});
+		const initialCwd = options.callbacks.getSessionMeta().cwd ?? "";
+		this.taskboardHub = new TaskboardHub({
+			onRequestRender: () => this.tui.requestRender(),
+			onSubmitPrompt: (promptText) => {
+				this.callbacks.onSubmitPrompt({
+					kind: "prompt",
+					raw: promptText,
+					text: promptText,
+				});
+			},
+			onStatusMessage: (msg) => this.showToast(msg),
+			onHandoff: this.callbacks.onHandoffTrigger
+				? (args) => this.callbacks.onHandoffTrigger?.(args)
+				: undefined,
+			onPresets: (args) => this.openPresetsModal(args),
+			isNavMode: () =>
+				this.activeFocus !== "prompt" &&
+				!this.presetsModal.isOpen() &&
+				!this.forkModalOpen &&
+				!this.threadPickerOpen &&
+				!this.quickJumpOpen &&
+				!this.helpOpen,
+			getTheme: () => this.theme,
+			isDiffFocused: () =>
+				this.outputTab === "diff" && (this.activeFocus === "output" || this.zenMode),
+			getDiffFiles: () => this.getActiveDiffFilesForReview(),
+			getSelectedDiffFile: () => {
+				const files = this.getActiveDiffFilesForReview();
+				return files[this.diffFileIdx]?.path ?? this.diffFileIdx;
+			},
+			getDiffScopeInfo: () => {
+				const meta = this.callbacks.getSessionMeta();
+				const selectedCkpt = this.checkpoints.getById(this.selectedCheckpointId);
+				const allFiles = getAllChangedFiles(this.checkpoints, meta.git, meta.cwd);
+				const ckptFiles = getCheckpointDiffFiles(selectedCkpt, meta.cwd, meta.git);
+				const effectiveScope: DiffScope =
+					this.diffScope === "checkpoint" && selectedCkpt ? "checkpoint" : "all";
+				return {
+					scope: effectiveScope,
+					checkpointLabel: selectedCkpt?.id,
+					checkpointCount: ckptFiles.length,
+					allCount: allFiles.length,
+				};
+			},
+			onToggleDiffScope: (targetScope) => {
+				const selectedCkpt = this.checkpoints.getById(this.selectedCheckpointId);
+				if (targetScope) {
+					this.diffScope = targetScope === "checkpoint" && !selectedCkpt ? "all" : targetScope;
+				} else if (selectedCkpt) {
+					this.diffScope = this.diffScope === "all" ? "checkpoint" : "all";
+				} else {
+					this.diffScope = "all";
+				}
+				this.diffFileIdx = 0;
+				this.diffListScroll = 0;
+				this.outputScroll = 0;
+				return this.getActiveDiffFilesForReview();
+			},
+			orgKanbanOptions: {
+				cwd: initialCwd,
+				files: this.callbacks.orgAgendaFiles,
+			},
+			quotaOptions: {
+				onRefresh: this.callbacks.onRefreshQuota
+					? () => {
+							void this.callbacks.onRefreshQuota?.();
+						}
+					: undefined,
+			},
+			getQuotaSnapshots: this.callbacks.getQuotaSnapshots,
+			presetApplyManager: this.callbacks.presetApplyManager,
+			onPresetPrefixMutated: (reason) => this.callbacks.onPrefixMutated?.(reason),
+			getPresetAdapter: this.callbacks.getPresetSessionAdapter,
+			getPresets: () => presetStore.getAll(),
+			getAvailableModels: () => this.callbacks.getAvailableModels?.() ?? [],
 		});
 		this.subagentMode = options.subagentMode ?? false;
 		this.subagentLabel = options.subagentLabel?.trim() || undefined;
@@ -667,8 +777,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.showToast("Nothing to copy", 1500);
 	}
 
-	showToast(message: string, durationMs = 3500): void {
+	showToast(
+		message: string,
+		durationMs = 3500,
+		level: "info" | "warning" | "error" = "info",
+	): void {
 		this.toastMessage = message;
+		this.toastLevel = level;
 		this.toastUntil = Date.now() + durationMs;
 		if (this.toastTimer) {
 			clearTimeout(this.toastTimer);
@@ -677,6 +792,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.toastTimer = undefined;
 			if (Date.now() >= this.toastUntil) {
 				this.toastMessage = "";
+				this.toastLevel = "info";
 				this.tui.requestRender();
 			}
 		}, durationMs + 20);
@@ -907,6 +1023,84 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	isPresetsModalOpen(): boolean {
 		return this.presetsModal.isOpen();
+	}
+
+	private closeLegacyModalsForTaskboard(): void {
+		this.forkModalOpen = false;
+		this.threadPickerOpen = false;
+		this.quickJumpOpen = false;
+		this.helpOpen = false;
+		this.presetsModal.close();
+	}
+
+	private getActiveDiffFilesForReview(): FileDiffRecord[] {
+		const meta = this.callbacks.getSessionMeta();
+		const selectedCkpt = this.syncSelectedCheckpoint();
+		if (this.diffScope === "checkpoint") {
+			return getCheckpointDiffFiles(selectedCkpt, meta.cwd, meta.git);
+		}
+		return getAllChangedFiles(this.checkpoints, meta.git, meta.cwd);
+	}
+
+	openViewSwitcher(): void {
+		this.closeLegacyModalsForTaskboard();
+		this.taskboardHub.openViewSwitcher();
+		this.tui.requestRender();
+	}
+
+	openQuickJump(): void {
+		this.taskboardHub.closeAllModals();
+		this.quickJumpOpen = true;
+		this.quickJumpQuery = "";
+		this.quickJumpIdx = 0;
+		this.tui.requestRender();
+	}
+
+	openOrgKanban(): void {
+		this.closeLegacyModalsForTaskboard();
+		this.taskboardHub.openOrgKanban();
+		this.tui.requestRender();
+	}
+
+	openQuotaModal(): void {
+		this.closeLegacyModalsForTaskboard();
+		this.taskboardHub.openQuota();
+		this.tui.requestRender();
+	}
+
+	openDiffReviewMode(selectedFile?: number | string): boolean {
+		const files = this.getActiveDiffFilesForReview();
+		if (files.length === 0) {
+			this.showToast("No changed files to review");
+			return false;
+		}
+		const target = selectedFile ?? files[this.diffFileIdx]?.path ?? this.diffFileIdx;
+		this.closeLegacyModalsForTaskboard();
+		const active = this.taskboardHub.openDiffReview(files, target);
+		this.tui.requestRender();
+		return active;
+	}
+
+	toggleDiffReviewMode(selectedFile?: number | string): boolean {
+		const files = this.getActiveDiffFilesForReview();
+		const target = selectedFile ?? files[this.diffFileIdx]?.path ?? this.diffFileIdx;
+		const active = this.taskboardHub.toggleDiffReview(files, target);
+		this.tui.requestRender();
+		return active;
+	}
+
+	private syncDiffFileIndexFromReview(): void {
+		const reviewedPath = this.taskboardHub.diffReview.getState().filePath;
+		if (!reviewedPath) return;
+		const files = this.getActiveDiffFilesForReview();
+		const idx = files.findIndex((f) => f.path === reviewedPath);
+		if (idx >= 0) {
+			this.diffFileIdx = idx;
+		}
+	}
+
+	dispatchTaskboardSlash(input: string): Promise<boolean> {
+		return this.taskboardHub.dispatchSlashCommand(input);
 	}
 
 	openRenameForkModal(node: ForkTreeNode, isThread = false): void {
@@ -1146,6 +1340,15 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	private isTranscriptView(): boolean {
 		return this.outputTab === "transcript" || this.outputTab === "raw";
+	}
+
+	private hasOutputLineCursor(): boolean {
+		return (
+			this.outputTab === "transcript" ||
+			this.outputTab === "raw" ||
+			this.outputTab === "tools" ||
+			this.outputTab === "thinking"
+		);
 	}
 
 	private selectCheckpointById(id: string): void {
@@ -1390,7 +1593,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			0,
 			Math.min(this.lastOutputMaxScroll, this.outputScroll + delta),
 		);
-		if (this.isTranscriptView()) {
+		if (this.hasOutputLineCursor()) {
 			if (moveCursor) {
 				this.transcriptCursor = Math.max(0, Math.min(maxIdx, this.transcriptCursor + delta));
 			}
@@ -1434,9 +1637,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const targetCkpt =
 			overrideCheckpoint ??
 			(activeFork ? activeFork.checkpoints.at(-1) : this.syncSelectedCheckpoint());
+		const quotaSnaps = this.callbacks.getQuotaSnapshots?.();
+		const quotaSig = quotaSnaps?.length
+			? quotaSnaps.map((s) => `${s.providerId}:${s.state}:${s.fetchedAt}`).join(",")
+			: "";
 		const cacheKey = activeFork
-			? `fork:${activeFork.node.path}:${targetCkpt?.id ?? "none"}`
-			: `ckpt:${targetCkpt?.id ?? "live"}`;
+			? `fork:${activeFork.node.path}:${targetCkpt?.id ?? "none"}|q:${quotaSig}`
+			: `ckpt:${targetCkpt?.id ?? "live"}|q:${quotaSig}`;
 
 		if (
 			!this.cachedContextSnapshot ||
@@ -1451,6 +1658,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					checkpoints: forkList ?? this.checkpoints.getAll(),
 					managedSkills: this.extensions.getSkills(),
 					managedMcpServers: this.extensions.getMcpServers?.() ?? [],
+					quotaSnapshots: this.callbacks.getQuotaSnapshots?.(),
+					cwd: this.callbacks.getSessionMeta().cwd,
 				});
 			this.cachedContextSnapshotKey = cacheKey;
 			this.contextSnapshotDirty = false;
@@ -1460,23 +1669,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	private syncContextItemsForInput(): void {
 		const snap = this.getContextSnapshot();
-		const { items, breadcrumbs } = resolveDrilledItems(
+		const { activeItems: list } = buildContextActiveItems(
 			snap,
 			this.contextDrillPath,
 			this.contextShowWindowFree,
 		);
-		const list: ContextTreemapItem[] = [];
-		if (breadcrumbs.length > 0) {
-			list.push({
-				id: PARENT_DIR_ITEM_ID,
-				label: "..",
-				tokens: 0,
-				color: PALETTE.info,
-			});
-		}
-		for (const item of items) {
-			if (item.tokens > 0) list.push(item);
-		}
 		this.lastContextItems = list;
 		if (list.length === 0) {
 			this.contextSelectedIdx = 0;
@@ -1498,6 +1695,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			// Select first actual child (index 1, right below /..) when available
 			this.contextSelectedIdx = target.children.length > 0 ? 1 : 0;
 			this.syncContextItemsForInput();
+		} else if (target.id.startsWith(CONTEXT_FILE_ITEM_PREFIX)) {
+			const rawPath = target.id.slice(CONTEXT_FILE_ITEM_PREFIX.length) || target.label;
+			const srcSuffix = target.detail ? ` (${target.detail})` : "";
+			this.showToast(`${rawPath} · ${formatTokenCount(target.tokens)} tok${srcSuffix}`, 2400);
 		} else {
 			this.showToast(`${target.label}: ${formatTokenCount(target.tokens)} tokens (leaf item)`, 1800);
 		}
@@ -1892,6 +2093,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 
+		if (this.taskboardHub.isAnyModalOpen()) {
+			this.resetCursorBlink();
+			this.taskboardHub.handleKey(data);
+			this.tui.requestRender();
+			return;
+		}
+
+		if (this.taskboardHub.isDiffReviewActive()) {
+			this.resetCursorBlink();
+			this.taskboardHub.handleKey(data);
+			if (!this.taskboardHub.isDiffReviewActive()) {
+				this.syncDiffFileIndexFromReview();
+			}
+			this.tui.requestRender();
+			return;
+		}
+
 		if (this.forkModalOpen) {
 			this.resetCursorBlink();
 			this.handleForkModalInput(data, ch);
@@ -2034,12 +2252,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 		if (matchesKey(data, "ctrl+p")) {
-			this.quickJumpOpen = true;
-			this.quickJumpQuery = "";
-			this.quickJumpIdx = 0;
-			this.tui.requestRender();
+			this.openViewSwitcher();
 			return;
 		}
+		if (matchesKey(data, "ctrl+j")) {
+			this.openQuickJump();
+			return;
+		}
+
 		if (ch === "z" || ch === "q") {
 			this.callbacks.onToggleZen();
 			return;
@@ -3069,13 +3289,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					return;
 				}
 				if (matchesKey(data, "enter")) {
-					this.diffSubFocus = "diff";
-					this.tui.requestRender();
+					const files = this.getActiveDiffFilesForReview();
+					const selected = files[this.diffFileIdx];
+					if (selected) {
+						this.openDiffReviewMode(selected.path);
+					} else {
+						this.diffSubFocus = "diff";
+						this.tui.requestRender();
+					}
 					return;
 				}
 				return;
 			}
 
+			if (matchesKey(data, "enter")) {
+				const files = this.getActiveDiffFilesForReview();
+				const selected = files[this.diffFileIdx];
+				if (selected) {
+					this.openDiffReviewMode(selected.path);
+					return;
+				}
+			}
 			if (matchesKey(data, "escape")) {
 				this.diffSubFocus = "files";
 				this.tui.requestRender();
@@ -3115,25 +3349,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		// ── Transcript / Raw / Tools / Thinking navigation ────────────────────
-		const transcriptMode = this.isTranscriptView();
+		const hasCursor = this.hasOutputLineCursor();
 		if (shiftJCount > 0) {
-			this.scrollOutputBy(fullPageStep * shiftJCount, transcriptMode);
+			this.scrollOutputBy(fullPageStep * shiftJCount, hasCursor);
 			this.tui.requestRender();
 			return;
 		}
 		if (shiftKCount > 0) {
-			this.scrollOutputBy(-fullPageStep * shiftKCount, transcriptMode);
+			this.scrollOutputBy(-fullPageStep * shiftKCount, hasCursor);
 			this.tui.requestRender();
 			return;
 		}
 		if (lowerJCount > 0) {
-			if (transcriptMode) this.moveTranscriptCursor(lowerJCount);
+			if (hasCursor) this.moveTranscriptCursor(lowerJCount);
 			else this.scrollOutputBy(lowerJCount);
 			this.tui.requestRender();
 			return;
 		}
 		if (lowerKCount > 0) {
-			if (transcriptMode) this.moveTranscriptCursor(-lowerKCount);
+			if (hasCursor) this.moveTranscriptCursor(-lowerKCount);
 			else this.scrollOutputBy(-lowerKCount);
 			this.tui.requestRender();
 			return;
@@ -3141,7 +3375,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) {
 			this.scrollOutputBy(
 				Math.max(4, Math.floor(this.lastOutputViewportHeight / 2)),
-				transcriptMode,
+				hasCursor,
 			);
 			this.tui.requestRender();
 			return;
@@ -3149,7 +3383,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) {
 			this.scrollOutputBy(
 				-Math.max(4, Math.floor(this.lastOutputViewportHeight / 2)),
-				transcriptMode,
+				hasCursor,
 			);
 			this.tui.requestRender();
 			return;
@@ -3601,7 +3835,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	}
 
 	private handleQuickJumpInput(data: string, ch: string | undefined): void {
-		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+p")) {
+		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+j")) {
 			this.quickJumpOpen = false;
 			this.tui.requestRender();
 			return;
@@ -3698,6 +3932,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (this.presetsModal.isOpen()) {
 			this.panelSelection = undefined;
 			return this.presetsModal.handleMouse(event);
+		}
+
+		if (this.taskboardHub.isAnyModalOpen()) {
+			this.panelSelection = undefined;
+			const handled = this.taskboardHub.handleMouse(event);
+			return { handled: true, render: handled };
+		}
+
+		if (this.taskboardHub.isDiffReviewActive()) {
+			this.panelSelection = undefined;
+			const handled = this.taskboardHub.handleMouse(event);
+			if (!this.taskboardHub.isDiffReviewActive()) {
+				this.syncDiffFileIndexFromReview();
+			}
+			return { handled: true, render: handled };
 		}
 
 		if (event.type === "wheel") {
@@ -4183,9 +4432,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.helpScroll = 0;
 				return;
 			case "open_quickjump":
-				this.quickJumpOpen = true;
-				this.quickJumpQuery = "";
-				this.quickJumpIdx = 0;
+				this.openQuickJump();
+				return;
+			case "open_quota":
+				this.openQuotaModal();
 				return;
 		}
 	}
@@ -4425,9 +4675,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const pendingTag = pendingExt > 0 ? ` (${pendingExt} pending)` : "";
 			const branchPart = meta.git.branch ? ` (${meta.git.branch})` : "";
 			const cwdShort = meta.cwdLabel.split("/").filter(Boolean).at(-1) ?? meta.cwdLabel;
+			const toastColor = this.toastLevel === "error" ? PALETTE.danger : PALETTE.accent;
 			const toastText =
 				this.toastMessage && Date.now() < this.toastUntil
-					? paint(this.toastMessage, PALETTE.accent, PALETTE.bold)
+					? paint(this.toastMessage, toastColor, PALETTE.bold)
 					: "";
 			const toast = toastText ? ` · ${toastText}` : "";
 			const askHeaders =
@@ -4454,10 +4705,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const liveDot = meta.awaitingUserAnswer
 				? ` ${paint(`● Awaiting answer${askHeaders}`, PALETTE.danger, PALETTE.bold)}`
 				: attnTag;
-			const mcpTotal = counts.totalMcpServers ?? 0;
-			const mcpEnabled = counts.enabledMcpServers ?? 0;
-			const mcpCompact = mcpTotal > 0 ? ` ${mcpEnabled}/${mcpTotal}m` : "";
-			const mcpWide = mcpTotal > 0 ? ` · ${mcpEnabled}/${mcpTotal} mcp` : "";
+
 			const dockedHeaders =
 				meta.askUserHeaders && meta.askUserHeaders.length > 0
 					? ` · ${meta.askUserHeaders.join(" · ")}`
@@ -4480,8 +4728,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							: urgentAlert
 								? `${urgentAlert} ${paint(`· ${cwdShort}${branchPart}`, PALETTE.inkMuted)}`
 								: safeWidth < 96
-									? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${mcpCompact}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
-									: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${mcpWide}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
+									? `${paint(`${cwdShort}${branchPart}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
+									: `${paint(`${meta.cwdLabel}${branchPart}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
 			const dockedRight =
 				`${paint("scroll above", PALETTE.inkMuted)}${paint(" · ", PALETTE.border)}` +
 				`${paint("Ctrl+]", PALETTE.ink, PALETTE.bold)} ${paint("collapse", PALETTE.inkMuted)}${paint(" · ", PALETTE.border)}` +
@@ -4504,24 +4752,40 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				}
 			}
 			const ctxPercent = parseContextPercentFromMeta(meta);
-			const ctxBar = renderContextFillBar(ctxPercent, safeWidth < 76 ? 6 : 8);
+			const sharedBarWidth = safeWidth < 76 ? 6 : 8;
+			const ctxBar = renderContextFillBar(ctxPercent, sharedBarWidth, true);
+			const ctxLabelled = `${paint("ctx", PALETTE.inkMuted)} ${ctxBar}`;
 			const dotSep = paint(" · ", PALETTE.border);
-			const cacheSep = cacheBadge ? `${dotSep}${cacheBadge}` : "";
+			const cacheBeforeCtx = cacheBadge ? `${cacheBadge}${dotSep}` : "";
 			const rightMeta = dockedAboveOverlay
 				? dockedRight
 				: safeWidth < 56
-					? `${ctxBar}${cacheBadge ? ` ${cacheBadge}` : ""}`
+					? `${cacheBadge ? `${cacheBadge} ` : ""}${ctxBar}`
 					: safeWidth < 76
-						? `${ctxBar}${cacheSep}`
+						? `${cacheBeforeCtx}${ctxBar}`
 						: safeWidth < 96
-							? `${paint(meta.modelLabel, PALETTE.ink)}${dotSep}${ctxBar}${cacheSep}`
-							: `${paint(`${meta.modelLabel} (${meta.thinkingLevel})`, PALETTE.ink)}${dotSep}${ctxBar}${dotSep}${paint(meta.costLabel, PALETTE.ink)}${cacheSep}`;
+							? `${paint(meta.modelLabel, PALETTE.ink)}${dotSep}${cacheBeforeCtx}${ctxLabelled}`
+							: `${paint(`${meta.modelLabel} (${meta.thinkingLevel})`, PALETTE.ink)}${dotSep}${paint(meta.costLabel, PALETTE.ink)}${dotSep}${cacheBeforeCtx}${ctxLabelled}`;
 			if (!dockedAboveOverlay && visibleWidth(rightMeta) + 1 <= safeWidth) {
 				const rightEndX = safeWidth - 1;
-				// Make cache badge clickable -> Context tab
+				// Rightmost: Context fill bar (clickable -> Context tab)
+				const activeCtxToken = safeWidth >= 76 ? ctxLabelled : ctxBar;
+				const barW = visibleWidth(activeCtxToken);
+				const barX = rightEndX - barW;
+				if (barX >= 0) {
+					this.hitRegions.push({
+						x: barX,
+						y: statusY,
+						width: barW,
+						height: 1,
+						action: { type: "select_output_tab", tab: "context" },
+					});
+				}
+				// Immediately to the left of Context bar: cache badge (clickable -> Context tab)
 				if (cacheBadge) {
+					const sepW = safeWidth < 56 ? 1 : visibleWidth(dotSep);
 					const badgeW = visibleWidth(cacheBadge);
-					const badgeX = rightEndX - badgeW;
+					const badgeX = barX - sepW - badgeW;
 					if (badgeX >= 0) {
 						this.hitRegions.push({
 							x: badgeX,
@@ -4532,26 +4796,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						});
 					}
 				}
-				// Make context fill bar clickable -> Context tab
-				const barW = visibleWidth(ctxBar);
-				const trailingW =
-					safeWidth < 56
-						? cacheBadge
-							? 1 + visibleWidth(cacheBadge)
-							: 0
-						: safeWidth < 96
-							? visibleWidth(cacheSep)
-							: visibleWidth(`${dotSep}${paint(meta.costLabel, PALETTE.ink)}${cacheSep}`);
-				const barX = rightEndX - trailingW - barW;
-				if (barX >= 0) {
-					this.hitRegions.push({
-						x: barX,
-						y: statusY,
-						width: barW,
-						height: 1,
-						action: { type: "select_output_tab", tab: "context" },
-					});
-				}
 			}
 			bottomMetaLines.push(fillRow(` ${leftMeta}`, `${rightMeta} `, safeWidth));
 		}
@@ -4559,10 +4803,22 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const footerLines: string[] = [];
 		if (!dockedAboveOverlay) {
 			const footerY = promptStartY + promptLines.length + bottomMetaLines.length;
+			const quotaSnapshots = this.callbacks.getQuotaSnapshots?.() ?? [];
+			const sharedBarWidth = safeWidth < 76 ? 6 : 8;
+			const footerQuotaBar =
+				quotaSnapshots.length > 0 && safeWidth >= 68
+					? formatActiveFiveHourQuotaBar(quotaSnapshots, {
+							provider: meta.modelProvider,
+							modelId: meta.modelLabel,
+							barWidth: sharedBarWidth,
+							padPercent: true,
+						})
+					: "";
 			const { left: navLeft, right: navRight } = this.buildNavInstructions(
 				safeWidth,
 				footerY,
 				selectedCkpt?.id,
+				footerQuotaBar,
 			);
 			footerLines.push(fillRow(` ${navLeft}`, `${navRight} `, safeWidth));
 		}
@@ -4580,6 +4836,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const activeSubmenu = dockedAboveOverlay ? undefined : this.callbacks.getActiveSubmenu?.();
 		if (activeSubmenu) {
 			this.wasSubmenuOpen = true;
+			dimBackdropScreen(screen);
 			this.activeSubmenuModal = compositePiSubmenuModal(
 				screen,
 				safeWidth,
@@ -4607,6 +4864,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				}
 				const hasBlinkingModalInput =
 					this.presetsModal.isOpen() ||
+					this.taskboardHub.isAnyModalOpen() ||
+					(this.taskboardHub.isDiffReviewActive() && Boolean(this.taskboardHub.diffReview.getState().composer?.active)) ||
 					this.threadPickerOpen ||
 					this.forkModalOpen ||
 					this.quickJumpOpen ||
@@ -4614,7 +4873,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.syncCursorBlink(hasBlinkingModalInput);
 				if (this.presetsModal.isOpen()) {
 					this.presetsModal.composite(screen, safeWidth, termHeight, this.cursorBlinkVisible);
+				} else if (this.taskboardHub.isAnyModalOpen()) {
+					this.taskboardHub.compositeActiveModal(screen, safeWidth, termHeight);
+				} else if (this.taskboardHub.isDiffReviewActive()) {
+					this.hitRegions = [];
+					return this.taskboardHub.renderFullScreenDiffReview(
+						this.getActiveDiffFilesForReview(),
+						safeWidth,
+						termHeight,
+					);
 				} else if (this.threadPickerOpen) {
+					dimBackdropScreen(screen);
 					compositeThreadPickerModal({
 						screen,
 						totalWidth: safeWidth,
@@ -4626,6 +4895,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.forkModalOpen) {
+					dimBackdropScreen(screen);
 					compositeForkModal({
 						screen,
 						totalWidth: safeWidth,
@@ -4644,6 +4914,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.quickJumpOpen) {
+					dimBackdropScreen(screen);
 					compositeQuickJumpModal({
 						screen,
 						totalWidth: safeWidth,
@@ -4655,6 +4926,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.helpOpen) {
+					dimBackdropScreen(screen);
 					const helpRes = compositeHelpModal(
 						screen,
 						safeWidth,
@@ -5992,7 +6264,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			? `${previewFooterGlyph} ${forkPreview.node.name}`
 			: (this.selectedCheckpointId ?? selectedCkpt?.id ?? "");
 		const cursorBottomTag =
-			this.isTranscriptView() && this.lastOutputTotalLines > 0
+			this.hasOutputLineCursor() && this.lastOutputTotalLines > 0
 				? `L${this.transcriptCursor + 1}/${this.lastOutputTotalLines}`
 				: undefined;
 		const baseMeta = [ckptLabel, cursorBottomTag].filter(Boolean).join(" · ");
@@ -6091,6 +6363,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				},
 				hitRegions: this.hitRegions,
 				panelRects: this.panelRects,
+				theme: this.theme,
 			});
 			this.diffFileIdx = res.diffFileIdx;
 			this.diffListScroll = res.diffListScroll;
@@ -6180,6 +6453,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		const isTranscript = this.isTranscriptView();
+		const hasCursor = this.hasOutputLineCursor();
 		this.lastTranscriptLines = this.outputTab === "transcript" ? rawContentLines : [];
 		this.lastPreviewCheckpoints = forkPreview?.checkpoints;
 		this.lastOutputTotalLines = allCheckpoints.length > 0 ? rawContentLines.length : 0;
@@ -6206,8 +6480,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 		} else if (this.outputTab === "thinking" && this.followLive && selectedCkpt?.streaming) {
 			this.outputScroll = maxScroll;
+			this.transcriptCursor = maxLineIdx;
 		} else {
 			this.outputScroll = Math.max(0, Math.min(maxScroll, this.outputScroll));
+			if (hasCursor) {
+				this.transcriptCursor = Math.max(0, Math.min(maxLineIdx, this.transcriptCursor));
+			}
 		}
 
 		const cursorFocused = this.zenMode || this.activeFocus === "output";
@@ -6216,9 +6494,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const lineIdx = this.outputScroll + r;
 			const entry = rawContentLines[lineIdx];
 			const isCursorLine =
-				isTranscript && allCheckpoints.length > 0 && entry !== undefined && lineIdx === this.transcriptCursor;
+				hasCursor && allCheckpoints.length > 0 && entry !== undefined && lineIdx === this.transcriptCursor;
 			const renderedLine = isCursorLine
-				? this.applyTranscriptCursorMarker(entry.line, width, cursorFocused)
+				? this.applyOutputCursorHighlight(entry.line, width, cursorFocused)
 				: padRight(entry?.line ?? "", width);
 			out.push(renderedLine);
 			if (entry?.toolIndex !== undefined && entry.toolToggleRow !== false) {
@@ -6237,7 +6515,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						},
 					});
 				}
-			} else if (isTranscript && allCheckpoints.length > 0 && entry !== undefined) {
+			} else if (hasCursor && allCheckpoints.length > 0 && entry !== undefined) {
 				this.hitRegions.push({
 					x: startX,
 					y: startY + r,
@@ -6253,24 +6531,18 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return out;
 	}
 
-	private applyTranscriptCursorMarker(line: string, width: number, focused: boolean): string {
-		const caret = getGlyphs().caretRight;
-		const marker = focused
-			? paint(caret, PALETTE.accent, PALETTE.bold)
-			: paint(caret, PALETTE.inkMuted);
-		if (line.startsWith(" ")) {
-			return padRight(`${marker}${line.slice(1)}`, width);
-		}
-		if (!line) {
-			return padRight(marker, width);
-		}
-		return padRight(`${marker}${line}`, width);
+	private applyOutputCursorHighlight(line: string, width: number, focused: boolean): string {
+		const padded = padRight(line, width);
+		if (!focused) return padded;
+		const { cursorBg } = resolveDiffHighlightBg(this.theme);
+		return applyDiffRowBg(padded, cursorBg);
 	}
 
 	private buildNavInstructions(
 		width: number,
 		rowY: number,
 		activeCheckpointId?: string,
+		quotaBar?: string,
 	): { left: string; right: string } {
 		const k = (cap: string, label: string, accent = false) =>
 			`${paint(cap, accent ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${paint(label, PALETTE.inkMuted)}`;
@@ -6508,51 +6780,77 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		const sep = paint(" · ", PALETTE.border);
-		const left = items.join(sep);
+		const sepW = visibleWidth(sep);
+		const baseLeft = items.join(sep);
 		const zenBtn = paint(
 			this.zenMode ? (this.subagentMode ? "z Full" : "z Sidebar") : "z Zen",
 			PALETTE.accent,
 			PALETTE.bold,
 		);
-		const jumpBtn = k("Ctrl+P", "jump");
+		const jumpBtn = k("Ctrl+J", "jump");
 		const helpBtn = k("?", "help");
 		const showJump = width >= 64;
-		const right = showJump
+		const navRightCore = showJump
 			? `${zenBtn}${sep}${jumpBtn}${sep}${helpBtn}`
 			: `${zenBtn}${sep}${helpBtn}`;
+		const cleanQuotaBar = quotaBar?.trim() ?? "";
+		const showQuotaBar =
+			Boolean(cleanQuotaBar) &&
+			visibleWidth(baseLeft) + visibleWidth(navRightCore) + visibleWidth(cleanQuotaBar) + sepW + 4 <= width;
+		const right = showQuotaBar ? `${navRightCore}${sep}${cleanQuotaBar}` : navRightCore;
+
+		const extrasBudget = Math.max(0, width - visibleWidth(baseLeft) - visibleWidth(right) - 6);
+		const statusExtras =
+			extrasBudget >= 10
+				? this.taskboardHub.getStatusBarExtras(extrasBudget, {
+						includeQuota: !showQuotaBar,
+					})
+				: "";
+		const left = statusExtras ? `${baseLeft}${sep}${statusExtras}` : baseLeft;
 
 		const rightEndX = width - 1;
 		const rightW = visibleWidth(right);
 		const rightStartX = Math.max(0, rightEndX - rightW);
 		const zenW = visibleWidth(zenBtn);
-		const sepW = visibleWidth(sep);
 		const helpW = visibleWidth(helpBtn);
 
+		let cursorX = rightStartX;
 		this.hitRegions.push({
-			x: rightStartX,
+			x: cursorX,
 			y: rowY,
 			width: zenW,
 			height: 1,
 			action: { type: "toggle_zen" },
 		});
+		cursorX += zenW + sepW;
 		if (showJump) {
-			const jumpX = rightStartX + zenW + sepW;
 			const jumpW = visibleWidth(jumpBtn);
 			this.hitRegions.push({
-				x: jumpX,
+				x: cursorX,
 				y: rowY,
 				width: jumpW,
 				height: 1,
 				action: { type: "open_quickjump" },
 			});
+			cursorX += jumpW + sepW;
 		}
 		this.hitRegions.push({
-			x: Math.max(0, rightEndX - helpW),
+			x: cursorX,
 			y: rowY,
 			width: helpW,
 			height: 1,
 			action: { type: "open_help" },
 		});
+		if (showQuotaBar) {
+			const qBarW = visibleWidth(cleanQuotaBar);
+			this.hitRegions.push({
+				x: Math.max(0, rightEndX - qBarW),
+				y: rowY,
+				width: qBarW,
+				height: 1,
+				action: { type: "open_quota" },
+			});
+		}
 
 		return { left, right };
 	}

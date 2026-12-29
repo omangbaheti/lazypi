@@ -1,6 +1,9 @@
 import { execFile } from "node:child_process";
-import { open } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { copyFile, open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { normalizeLineEndings } from "./terminal.ts";
 import type { DiffFileStatus, DiffHunkLine, FileDiffRecord, GitSummary } from "./types.ts";
@@ -518,5 +521,124 @@ export async function readGitSummary(cwd: string): Promise<GitSummary> {
 		};
 	} catch {
 		return emptyGitSummary();
+	}
+}
+
+export interface TurnGitSnapshot {
+	repoRoot: string;
+	treeSha: string;
+	capturedAt: number;
+}
+
+/**
+ * Captures an exact, side-effect-free Git tree SHA of the entire working tree
+ * (tracked + staged + unstaged + non-ignored untracked files) using a temporary
+ * GIT_INDEX_FILE copied from the real index for fast stat-cache reuse.
+ *
+ * Never modifies .git/index, refs, stashes, or the working tree.
+ */
+export async function captureTurnTreeSnapshot(
+	cwd: string,
+	timeoutMs = 2500,
+): Promise<TurnGitSnapshot | null> {
+	if (!cwd) return null;
+	let tmpIndexPath: string | undefined;
+	try {
+		const [topRes, idxRes] = await Promise.all([
+			execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+				cwd,
+				timeout: timeoutMs,
+				maxBuffer: 256 * 1024,
+			}),
+			execFileAsync("git", ["rev-parse", "--git-path", "index"], {
+				cwd,
+				timeout: timeoutMs,
+				maxBuffer: 256 * 1024,
+			}),
+		]);
+		const repoRoot = topRes.stdout.trim();
+		if (!repoRoot) return null;
+		const rawIndexPath = idxRes.stdout.trim();
+		const realIndexPath = rawIndexPath
+			? isAbsolute(rawIndexPath)
+				? rawIndexPath
+				: resolve(cwd, rawIndexPath)
+			: "";
+
+		tmpIndexPath = join(
+			tmpdir(),
+			`lazypi-turn-idx-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`,
+		);
+		if (realIndexPath && existsSync(realIndexPath)) {
+			await copyFile(realIndexPath, tmpIndexPath);
+		}
+
+		const env = { ...process.env, GIT_INDEX_FILE: tmpIndexPath };
+		await execFileAsync("git", ["add", "-A"], {
+			cwd: repoRoot,
+			env,
+			timeout: timeoutMs,
+			maxBuffer: MAX_GIT_BUFFER,
+		});
+		const treeRes = await execFileAsync("git", ["write-tree"], {
+			cwd: repoRoot,
+			env,
+			timeout: timeoutMs,
+			maxBuffer: 256 * 1024,
+		});
+		const treeSha = treeRes.stdout.trim();
+		if (!/^[0-9a-f]{40,64}$/i.test(treeSha)) return null;
+		return {
+			repoRoot,
+			treeSha,
+			capturedAt: Date.now(),
+		};
+	} catch {
+		return null;
+	} finally {
+		if (tmpIndexPath) {
+			await rm(tmpIndexPath, { force: true }).catch(() => {});
+		}
+	}
+}
+
+/**
+ * Computes the exact per-turn FileDiffRecord[] between two working-tree snapshots.
+ * Remains 100% intact even if commits were created during the turn, because it diffs
+ * the pre-turn tree directly against the post-turn tree.
+ */
+export async function diffTurnTreeSnapshots(
+	cwd: string,
+	pre: TurnGitSnapshot,
+	post?: TurnGitSnapshot | null,
+	timeoutMs = 3000,
+): Promise<FileDiffRecord[]> {
+	const endSnap = post === undefined ? await captureTurnTreeSnapshot(cwd, timeoutMs) : post;
+	if (!endSnap || pre.treeSha === endSnap.treeSha) return [];
+	try {
+		const diffRes = await execFileAsync(
+			"git",
+			["-c", "core.quotepath=false", "diff", "--no-color", "-U3", "-M", pre.treeSha, endSnap.treeSha],
+			{
+				cwd: pre.repoRoot,
+				timeout: timeoutMs,
+				maxBuffer: MAX_GIT_BUFFER,
+			},
+		);
+		const toDisplayPath = (gitPath: string): string => {
+			const abs = join(pre.repoRoot, gitPath);
+			const rel = relative(cwd, abs);
+			if (rel && !rel.startsWith("..")) {
+				return normalizeDiffPath(rel);
+			}
+			return normalizeDiffPath(gitPath);
+		};
+		const parsed = parseMultiFileGitDiff(diffRes.stdout, toDisplayPath);
+		return parsed.map((d) => ({
+			...d,
+			source: "checkpoint" as const,
+		}));
+	} catch {
+		return [];
 	}
 }

@@ -7,7 +7,12 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { buildDiffFromToolCall, parseUnifiedDiff } from "../extensions/lazypi/checkpoints.ts";
 import { renderDiffViewport } from "../extensions/lazypi/diff-view.ts";
-import { parseMultiFileGitDiff, readGitSummary } from "../extensions/lazypi/git.ts";
+import {
+	DEFAULT_DIFF_ADD_BG,
+	DEFAULT_DIFF_DEL_BG,
+	highlightDiffLinesForFile,
+} from "../extensions/lazypi/raw-highlight.ts";
+import { captureTurnTreeSnapshot, diffTurnTreeSnapshots, parseMultiFileGitDiff, readGitSummary } from "../extensions/lazypi/git.ts";
 import { wrapDiffLine } from "../extensions/lazypi/transcript-renderer.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -231,4 +236,112 @@ test("wrapDiffLine and renderDiffViewport wrap overflowing diff lines without cl
 	const plainViewport = strip(res.lines.join("\n"));
 	assert.ok(plainViewport.includes("143"), "Real file line number should appear once");
 	assert.ok(plainViewport.includes("thirdArgumentName);"), "Wrapped tail must remain visible in viewport");
+});
+
+test("captureTurnTreeSnapshot + diffTurnTreeSnapshots preserve exact per-turn diffs even when git commit runs mid-turn", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "lazypi-turn-diff-"));
+	try {
+		git(dir, ["init", "-b", "main"]);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+		writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");
+		git(dir, ["add", "-A"]);
+		git(dir, ["commit", "-m", "initial"]);
+
+		// Turn 1: edit a.ts and leave it uncommitted
+		const pre1 = await captureTurnTreeSnapshot(dir);
+		assert.ok(pre1, "Should capture pre-turn 1 tree snapshot");
+		writeFileSync(join(dir, "a.ts"), "export const a = 2;\n", "utf8");
+		const turn1Diffs = await diffTurnTreeSnapshots(dir, pre1!);
+		assert.equal(turn1Diffs.length, 1);
+		assert.equal(turn1Diffs[0]!.path, "a.ts");
+		assert.ok(turn1Diffs[0]!.lines.some((l) => l.text.includes("+export const a = 2;")));
+
+		// Turn 2: edit b.ts, add c.ts, AND commit everything (wiping git diff HEAD!)
+		const pre2 = await captureTurnTreeSnapshot(dir);
+		assert.ok(pre2, "Should capture pre-turn 2 tree snapshot");
+		writeFileSync(join(dir, "b.ts"), "export const b = 99;\n", "utf8");
+		writeFileSync(join(dir, "c.ts"), "export const c = true;\n", "utf8");
+		git(dir, ["add", "-A"]);
+		git(dir, ["commit", "-m", "turn 2 committed everything"]);
+
+		// Working tree is now clean (git diff HEAD is empty)
+		const cleanGit = await readGitSummary(dir);
+		assert.equal(cleanGit.diffs.length, 0, "Working tree should be clean after commit");
+
+		// Yet Turn 2's snapshot diff STILL captures b.ts & c.ts intact without leaking Turn 1's a.ts!
+		const turn2Diffs = await diffTurnTreeSnapshots(dir, pre2!);
+		const paths = turn2Diffs.map((d) => d.path).sort();
+		assert.deepEqual(paths, ["b.ts", "c.ts"]);
+		const bDiff = turn2Diffs.find((d) => d.path === "b.ts")!;
+		assert.equal(bDiff.status, "M");
+		assert.ok(bDiff.lines.some((l) => l.text.includes("-export const b = 1;")));
+		assert.ok(bDiff.lines.some((l) => l.text.includes("+export const b = 99;")));
+		const cDiff = turn2Diffs.find((d) => d.path === "c.ts")!;
+		assert.equal(cDiff.status, "A");
+		assert.ok(cDiff.lines.some((l) => l.text.includes("+export const c = true;")));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("highlightDiffLinesForFile and renderDiffViewport apply syntax highlighting cleanly without forced RGB backgrounds", () => {
+	const lines = [
+		{ kind: "hunk" as const, text: "@@ -1,2 +1,2 @@" },
+		{ kind: "del" as const, lineNo: 1, text: '-const oldVal = "old";' },
+		{ kind: "add" as const, lineNo: 1, text: '+const newVal = "new\x1b[2J\x1b[48;2;255;0;0m";' },
+		{ kind: "ctx" as const, lineNo: 2, text: " return newVal;" },
+	];
+
+	const tsHl = highlightDiffLinesForFile("src/app.ts", lines);
+	assert.equal(tsHl.length, lines.length);
+	assert.equal(tsHl[0], undefined, "Hunk headers should not be syntax highlighted as code");
+	assert.ok(tsHl[1]?.includes("\x1b["), "Deleted TS line should be syntax highlighted");
+	assert.ok(tsHl[2]?.includes("\x1b["), "Added TS line should be syntax highlighted");
+	assert.equal(tsHl[2]?.includes("\x1b[2J"), false, "CSI escapes in source code must be stripped");
+	assert.equal(/\x1b\[[0-9;]*48[;:]/.test(tsHl[2] ?? ""), false, "Forced RGB backgrounds must be stripped");
+
+	const txtHl = highlightDiffLinesForFile("notes.txt", lines);
+	assert.deepEqual(txtHl, [undefined, undefined, undefined, undefined], "Plain text files should return undefined");
+
+	const res = renderDiffViewport({
+		startX: 0,
+		startY: 0,
+		width: 84,
+		height: 10,
+		allFiles: [
+			{
+				path: "src/app.ts",
+				status: "M",
+				added: 1,
+				removed: 1,
+				lines,
+			},
+		],
+		ckptFiles: [],
+		selectedCkpt: undefined,
+		state: {
+			diffScope: "all",
+			diffSubFocus: "diff",
+			diffFileIdx: 0,
+			diffListScroll: 0,
+			outputScroll: 0,
+			diffFilesWidthRatio: 0.3,
+			isOutputFocused: true,
+		},
+		hitRegions: [],
+	});
+	const joined = res.lines.join("\n");
+	assert.equal(joined.includes("\x1b[48;2;255;0;0m"), false, "Untrusted injected RGB bg must still be stripped");
+	assert.equal(joined.includes("\x1b[2J"), false, "Diff viewport must strip CSI escapes");
+	for (const row of res.lines) {
+		assert.equal(visibleWidth(row), 84);
+	}
+	const delLine = res.lines.find((l) => l.includes("oldVal"));
+	assert.ok(delLine?.includes(DEFAULT_DIFF_DEL_BG), "Removed line should have subtle red diff highlight");
+	assert.ok(delLine?.includes("\x1b[31m\x1b[1m-\x1b[0m"), "Removed line should render bold red '-' marker");
+	const addLine = res.lines.find((l) => l.includes("newVal"));
+	assert.ok(addLine?.includes(DEFAULT_DIFF_ADD_BG), "Added line should have subtle green diff highlight");
+	assert.ok(addLine?.includes("\x1b[32m\x1b[1m+\x1b[0m"), "Diff viewport should render bold green '+' marker with syntax-highlighted code");
+	const ctxLine = res.lines.find((l) => l.includes("return"));
+	assert.ok(ctxLine && !/\x1b\[[0-9;]*48[;:]/.test(ctxLine), "Context line should inherit default terminal background");
 });

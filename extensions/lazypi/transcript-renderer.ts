@@ -1,10 +1,16 @@
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { formatCacheBreakLabel, formatCacheReadWriteCompact, formatSavingsUsd } from "./cache-telemetry.ts";
-import { PALETTE, fillRow, formatRelativeAge, padRight, paint, wrapPlain } from "./ansi.ts";
+import { PALETTE, fillRow, formatRelativeAge, padRight, paint, sanitizeTerminalLine, stripForcedBg, wrapPlain } from "./ansi.ts";
 import { isAskUserQuestionTool } from "./ask-user-question.ts";
 import { formatDurationCompact, formatUserBashSummary } from "./checkpoints.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
-import { highlightRawToolArgs, highlightRawToolOutput } from "./raw-highlight.ts";
+import {
+	type DiffHighlightBg,
+	applyDiffRowBg,
+	highlightRawToolArgs,
+	highlightRawToolOutput,
+	resolveDiffHighlightBg,
+} from "./raw-highlight.ts";
 import { formatPromptForDisplay } from "./skill-tags.ts";
 import { getGlyphs } from "./terminal.ts";
 import type {
@@ -76,7 +82,13 @@ function wrapPlainTextChunks(text: string, maxWidth: number): string[] {
 	return chunks;
 }
 
-export function wrapDiffLine(dl: DiffHunkLine, width: number, gutterWidth = 4): string[] {
+export function wrapDiffLine(
+	dl: DiffHunkLine,
+	width: number,
+	gutterWidth = 4,
+	highlightedBody?: string,
+	diffBg?: DiffHighlightBg,
+): string[] {
 	const expanded = dl.text.replace(/\r/g, "").replace(/\t/g, "  ");
 	if (dl.kind === "hunk") {
 		const chunks = wrapPlainTextChunks(expanded, Math.max(6, width - 2));
@@ -96,13 +108,39 @@ export function wrapDiffLine(dl: DiffHunkLine, width: number, gutterWidth = 4): 
 	// Separate the 1-char diff sign (+/-/space) so wrapped continuation rows align directly under code
 	const hasSign =
 		expanded.startsWith("+") || expanded.startsWith("-") || expanded.startsWith(" ");
-	const sign = hasSign ? expanded[0]! : " ";
+	const sign = hasSign ? expanded[0]! : dl.kind === "add" ? "+" : dl.kind === "del" ? "-" : " ";
 	const body = hasSign ? expanded.slice(1) : expanded;
 
 	// Prefix layout: " " + ln(gw) + " " + sign(1)  =>  gw + 3 chars
 	const bodyWidth = Math.max(6, width - (gw + 3));
-	const chunks = wrapPlainTextChunks(body, bodyWidth);
 
+	if (highlightedBody !== undefined) {
+		const safeHl = stripForcedBg(sanitizeTerminalLine(highlightedBody));
+		const wrapped = safeHl.length > 0 ? wrapTextWithAnsi(safeHl, bodyWidth) : [""];
+		const chunks = wrapped.length > 0 ? wrapped : [""];
+		const lnStyled = paint(
+			ln,
+			dl.kind === "add" ? PALETTE.success : dl.kind === "del" ? PALETTE.danger : PALETTE.inkMuted,
+		);
+		const signStyled =
+			dl.kind === "add"
+				? paint("+", PALETTE.success, PALETTE.bold)
+				: dl.kind === "del"
+					? paint("-", PALETTE.danger, PALETTE.bold)
+					: " ";
+		const bg = diffBg ?? resolveDiffHighlightBg();
+		const rowBg = dl.kind === "add" ? bg.addBg : dl.kind === "del" ? bg.delBg : "";
+		return chunks.map((chunk, idx) => {
+			const safeChunk = `${truncateToWidth(chunk, bodyWidth, "")}\x1b[0m`;
+			const padded =
+				idx === 0
+					? padRight(` ${lnStyled} ${signStyled}${safeChunk}`, width)
+					: padRight(` ${blankLn}  ${safeChunk}`, width);
+			return rowBg ? applyDiffRowBg(padded, rowBg) : padded;
+		});
+	}
+
+	const chunks = wrapPlainTextChunks(body, bodyWidth);
 	return chunks.map((chunk, idx) => {
 		if (idx === 0) {
 			return padRight(` ${paint(ln, PALETTE.inkMuted)} ${paint(`${sign}${chunk}`, color)}`, width);

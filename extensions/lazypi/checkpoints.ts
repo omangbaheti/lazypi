@@ -19,6 +19,7 @@ import type {
 	PromptCacheSummary,
 	PromptCacheUsage,
 	RawTimelineEntry,
+	SessionCheckpointDiffEntry,
 	SessionCheckpointEntry,
 	SessionPinEntry,
 	ToolCallRecord,
@@ -26,8 +27,33 @@ import type {
 } from "./types.ts";
 
 export const CHECKPOINT_ENTRY_TYPE = "lazypi:checkpoint";
+export const CHECKPOINT_DIFF_ENTRY_TYPE = "lazypi:checkpoint-diff";
 export const PIN_ENTRY_TYPE = "lazypi:pin";
 export const UI_ENTRY_TYPE = "lazypi:ui";
+
+const MAX_PERSISTED_DIFF_FILES = 60;
+const MAX_PERSISTED_DIFF_LINES_PER_FILE = 320;
+
+export function sanitizePersistedDiffs(diffs: readonly FileDiffRecord[]): FileDiffRecord[] {
+	return diffs.slice(0, MAX_PERSISTED_DIFF_FILES).map((d) => ({
+		path: d.path,
+		status: d.status,
+		source: "checkpoint",
+		checkpointId: d.checkpointId,
+		added: d.added,
+		removed: d.removed,
+		lines:
+			d.lines.length > MAX_PERSISTED_DIFF_LINES_PER_FILE
+				? [
+						...d.lines.slice(0, MAX_PERSISTED_DIFF_LINES_PER_FILE),
+						{
+							kind: "hunk" as const,
+							text: `@@ ... ${d.lines.length - MAX_PERSISTED_DIFF_LINES_PER_FILE} more lines truncated @@`,
+						},
+					]
+				: d.lines,
+	}));
+}
 
 const MAX_DIFF_LINES_PER_EDIT = 400;
 
@@ -753,6 +779,7 @@ export class CheckpointStore {
 
 		const pendingPins = new Map<string, boolean>();
 		const explicitByIndex: SessionCheckpointEntry[] = [];
+		const persistedDiffsById = new Map<string, FileDiffRecord[]>();
 
 		let current: Checkpoint | null = null;
 		const toolById = new Map<string, { ckpt: Checkpoint; record: ToolCallRecord }>();
@@ -1019,6 +1046,15 @@ export class CheckpointStore {
 					if (typeof data.id === "string" && typeof data.pinned === "boolean") {
 						pendingPins.set(data.id, data.pinned);
 					}
+				} else if (
+					raw.customType === CHECKPOINT_DIFF_ENTRY_TYPE &&
+					raw.data &&
+					typeof raw.data === "object"
+				) {
+					const data = raw.data as SessionCheckpointDiffEntry;
+					if (typeof data.checkpointId === "string" && Array.isArray(data.diffs)) {
+						persistedDiffsById.set(data.checkpointId, data.diffs);
+					}
 				}
 			}
 		}
@@ -1037,6 +1073,48 @@ export class CheckpointStore {
 			const existing = this.getById(id);
 			if (existing) existing.pinned = pinned;
 		}
+		for (const [checkpointId, diffs] of persistedDiffsById) {
+			this.applyTurnDiffs(checkpointId, diffs);
+		}
+	}
+
+	/**
+	 * Applies authoritative per-turn diffs (e.g. from pre/post git tree snapshots or
+	 * persisted session entries) onto a checkpoint. Replaces 0-line codemode stubs and
+	 * captures bash/committed edits while preserving any non-empty diffs for files outside git.
+	 */
+	applyTurnDiffs(
+		checkpointId: string,
+		turnDiffs: readonly FileDiffRecord[],
+		cwd?: string,
+	): boolean {
+		const ckpt = this.getById(checkpointId);
+		if (!ckpt || turnDiffs.length === 0) return false;
+
+		const normalizedIncoming = turnDiffs
+			.filter((d) => d && typeof d.path === "string" && d.path.trim().length > 0)
+			.map((d) => ({
+				...d,
+				path: normalizeDiffPath(d.path, cwd),
+				source: "checkpoint" as const,
+				checkpointId: ckpt.id,
+				lines: Array.isArray(d.lines) ? d.lines : [],
+			}));
+		if (normalizedIncoming.length === 0) return false;
+
+		const byPath = new Map<string, FileDiffRecord>();
+		for (const d of normalizedIncoming) {
+			byPath.set(d.path, d);
+		}
+		// Preserve any existing non-empty diffs for files not in the git snapshot (e.g. outside repo)
+		for (const existing of ckpt.diffs) {
+			const key = normalizeDiffPath(existing.path, cwd);
+			if (!byPath.has(key) && existing.lines.length > 0) {
+				byPath.set(key, { ...existing, path: key, checkpointId: ckpt.id });
+			}
+		}
+		ckpt.diffs = [...byPath.values()];
+		return true;
 	}
 
 	// ── Live Event Updaters (work even when sidebar/Zen is collapsed!) ────────

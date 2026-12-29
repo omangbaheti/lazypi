@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	CHECKPOINT_DIFF_ENTRY_TYPE,
 	CHECKPOINT_ENTRY_TYPE,
 	CheckpointStore,
 	PIN_ENTRY_TYPE,
 	resolveCheckpointForkEntryId,
+	sanitizePersistedDiffs,
 } from "../extensions/lazypi/checkpoints.ts";
 import { getCheckpointDiffFiles } from "../extensions/lazypi/diff-view.ts";
 
@@ -268,4 +270,82 @@ test("codemode edit/write sub-calls populate per-checkpoint diffs and enrich tru
 	assert.ok(big);
 	assert.equal(big!.added, 3);
 	assert.ok(big!.lines.some((l) => l.text.includes("+export const big = true;")));
+});
+
+test("applyTurnDiffs replaces 0-line codemode stubs and persists/hydrates across session reloads even after commits", () => {
+	const store = new CheckpointStore();
+	const ckpt = store.onUserPrompt("Edit via codemode and commit");
+	store.onToolStart("cm-9", "codemode", { code: "tools.edit(...)" });
+	store.onToolEnd(
+		"cm-9",
+		"codemode",
+		{
+			content: [{ type: "text", text: "done" }],
+			details: {
+				calls: [
+					{
+						id: "cm-9/1",
+						name: "edit",
+						args: '{"path":"src/feature.ts","oldText":"...truncated',
+						status: "ok",
+					},
+				],
+			},
+		},
+		false,
+	);
+	assert.equal(ckpt.diffs[0]!.lines.length, 0, "Before snapshot apply, codemode stub has 0 lines");
+
+	const applied = store.applyTurnDiffs(ckpt.id, [
+		{
+			path: "src/feature.ts",
+			status: "M",
+			source: "checkpoint",
+			added: 1,
+			removed: 1,
+			lines: [
+				{ kind: "hunk", text: "@@ -1,1 +1,1 @@" },
+				{ kind: "del", lineNo: 1, text: "-export const v = 1;" },
+				{ kind: "add", lineNo: 1, text: "+export const v = 2;" },
+			],
+		},
+	]);
+	assert.equal(applied, true);
+	assert.equal(ckpt.diffs[0]!.lines.length, 3);
+
+	// Simulate session reload after git commit (empty git summary!) with persisted custom entry
+	const persisted = sanitizePersistedDiffs(ckpt.diffs);
+	const reloaded = new CheckpointStore();
+	reloaded.loadFromSessionEntries([
+		{
+			type: "message",
+			id: "u1",
+			timestamp: Date.now(),
+			message: { role: "user", content: "Edit via codemode and commit" },
+		},
+		{
+			type: "message",
+			id: "a1",
+			timestamp: Date.now(),
+			message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+		},
+		{
+			type: "custom",
+			id: "d1",
+			customType: CHECKPOINT_DIFF_ENTRY_TYPE,
+			data: { checkpointId: "c01", diffs: persisted, capturedAt: Date.now() },
+		},
+	]);
+	const hydrated = reloaded.getById("c01")!;
+	const files = getCheckpointDiffFiles(hydrated, "/repo", {
+		branch: "dev",
+		dirty: false,
+		added: 0,
+		removed: 0,
+		modifiedFiles: 0,
+		diffs: [],
+	});
+	assert.equal(files.length, 1);
+	assert.equal(files[0]!.path, "src/feature.ts");
+	assert.ok(files[0]!.lines.some((l) => l.text.includes("+export const v = 2;")));
 });

@@ -9,6 +9,7 @@ import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
 import { renderContextTreemapViewport } from "../extensions/lazypi/context-treemap.ts";
 import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
 import { PromptInput } from "../extensions/lazypi/prompt-input.ts";
+import { DEFAULT_DIFF_CURSOR_BG } from "../extensions/lazypi/raw-highlight.ts";
 import {
 	LazyPiWorkspaceView,
 	parseContextPercentFromMeta,
@@ -601,23 +602,35 @@ test("Diff tab defaults to the currently selected checkpoint and supports toggli
 	assert.ok(betaPlain.includes("+export const beta = true;"));
 	assert.equal(betaPlain.includes("+const alpha = 2;"), false);
 
-	// Move to gamma-untracked.ts with j, then press Enter -> focuses right Diff panel!
+	// Move to gamma-untracked.ts with j, then press Enter -> opens full-screen split Diff Review on gamma-untracked.ts!
 	view.handleInput("j");
 	const gammaPlain = stripAnsi(view.render(130).join("\n"));
 	assert.ok(gammaPlain.includes("+export const gamma = 42;"));
 
-	view.handleInput("\r"); // Enter -> focus right diff sub-panel
-	assert.equal(view.getDiffSubFocus(), "diff");
-	view.handleInput("j"); // while focused on diff, j scrolls diff (does NOT change file!)
-	const stillGamma = stripAnsi(view.render(130).join("\n"));
-	assert.ok(stillGamma.includes("+export const gamma = 42;"));
+	view.handleInput("\r"); // Enter -> full-screen split Diff Review on gamma-untracked.ts
+	assert.equal(view.taskboardHub.isDiffReviewActive(), true);
+	const reviewGamma = stripAnsi(view.render(130).join("\n"));
+	assert.ok(reviewGamma.includes("src/gamma-untracked.ts"), "Review must open directly on the selected file");
+	assert.equal(reviewGamma.includes("OLD (before)"), false, "Review must not render OLD (before) header");
+	assert.ok(reviewGamma.includes(" ▎ ") || reviewGamma.includes(" │ ") || reviewGamma.includes(" | "), "Review must render side-by-side split diff divider");
+	assert.equal(reviewGamma.includes("[2] Checkpoints"), false, "Review must take over the entire screen");
+	assert.ok(reviewGamma.includes("export const gamma = 42;"));
 
-	// Press Esc -> returns focus to left Files panel, where k selects beta.ts again!
+	// Press Esc -> exits full-screen Review back to Diff files list, where k selects beta.ts and Enter opens beta.ts!
 	view.handleInput("\x1b"); // Escape
+	assert.equal(view.taskboardHub.isDiffReviewActive(), false);
 	assert.equal(view.getDiffSubFocus(), "files");
 	view.handleInput("k");
 	const backBetaPlain = stripAnsi(view.render(130).join("\n"));
 	assert.ok(backBetaPlain.includes("+export const beta = true;"));
+
+	view.handleInput("\r"); // Enter on beta.ts opens Review on beta.ts (NOT stuck on gamma-untracked.ts!)
+	assert.equal(view.taskboardHub.isDiffReviewActive(), true);
+	const reviewBeta = stripAnsi(view.render(130).join("\n"));
+	assert.ok(reviewBeta.includes("src/beta.ts"), "Re-entering Review on a different file must open that file");
+	assert.equal(reviewBeta.includes("src/gamma-untracked.ts"), false);
+	view.handleInput("\x1b");
+	assert.equal(view.taskboardHub.isDiffReviewActive(), false);
 });
 
 test("Shift+[ and Shift+] resize outer sidebar and Diff split panels, and Shift+J/K scroll full pages including hold repeats", () => {
@@ -1315,14 +1328,17 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 	try {
 		const cleanScreen = stripAnsi(view.render(130).join("\n"));
 		assert.ok(cleanScreen.includes("Raw"), "5th tab Raw should be visible in [4]");
-		assert.ok(cleanScreen.includes("▸"), "Transcript should render a visible line cursor");
 		assert.ok(cleanScreen.includes("Prompt line 6"));
 		assert.equal(cleanScreen.includes("Prompt line 10"), false, "Clean Transcript truncates prompt after 6 lines");
 		assert.equal(cleanScreen.includes("Deep reasoning step A"), false);
 
 		view.focusPane("output");
 		view.handleInput("g");
-		view.render(130);
+		const focusedTranscriptRaw = view.render(130).join("\n");
+		assert.ok(
+			focusedTranscriptRaw.includes(DEFAULT_DIFF_CURSOR_BG),
+			"Focused Transcript should render review-style row highlight instead of arrow cursor",
+		);
 		assert.equal(view.getTranscriptCursor(), 0);
 		assert.equal(view.getSelectedCheckpointId(), "c01");
 		view.handleInput("j");
@@ -1334,8 +1350,12 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 		view.handleInput("r");
 		assert.equal(view.getOutputTab(), "raw");
 		view.handleInput("g");
-		const rawTop = stripAnsi(view.render(130).join("\n"));
-		assert.ok(rawTop.includes("▸"), "Raw view should also render a visible line cursor");
+		const rawTopAnsi = view.render(130).join("\n");
+		const rawTop = stripAnsi(rawTopAnsi);
+		assert.ok(
+			rawTopAnsi.includes(DEFAULT_DIFF_CURSOR_BG),
+			"Focused Raw view should render review-style row highlight instead of arrow cursor",
+		);
 		assert.ok(rawTop.includes("Prompt line 10"), "Raw view must show full untruncated user prompt");
 		assert.ok(rawTop.includes("◆ Thinking") && rawTop.includes("Deep reasoning step B"));
 		assert.ok(rawTop.includes("echo raw-arg-check"), "Raw view must show tool arguments");
@@ -1369,6 +1389,19 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 		view.handleInput("y");
 		assert.equal(copied.length, 1);
 		assert.ok(copied[0]!.includes("THINKING:") && copied[0]!.includes("Tool out line 50"));
+
+		// Tools tab also supports movable cursor with review-style row highlight
+		view.handleInput("r"); // back to transcript
+		view.handleInput("]"); // diff
+		view.handleInput("]"); // tools
+		assert.equal(view.getOutputTab(), "tools");
+		const toolsTopAnsi = view.render(130).join("\n");
+		assert.ok(
+			toolsTopAnsi.includes(DEFAULT_DIFF_CURSOR_BG),
+			"Focused Tools tab should render review-style row highlight",
+		);
+		view.handleInput("j");
+		assert.equal(view.getTranscriptCursor(), 1, "j in Tools tab should move line cursor");
 
 		view.handleInput("Q");
 		assert.equal(disableCalls, 1);
@@ -2272,7 +2305,21 @@ test("UX audit items 1, 7, and 19: paintSelectedRow survives truncation, tab bar
 		view.setZenMode(false);
 
 		// Item #19: QuickJump shows sel/total counter (1/3) instead of just total (3)
-		view.handleInput("\x10"); // Ctrl+P
+		const baseLines = view.render(90).map(stripAnsi);
+		const statusRowY = baseLines.length - 1;
+		const jumpX = baseLines[statusRowY]!.indexOf("jump");
+		assert.ok(jumpX >= 0, "status bar should render jump button");
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: jumpX,
+			y: statusRowY,
+			width: 90,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
 		const qjFrame = stripAnsi(view.render(90).join("\n"));
 		assert.ok(qjFrame.includes("1/3"), "QuickJump modal should show sel/total match counter");
 		view.handleInput("\x1b");
@@ -2671,3 +2718,285 @@ test("[3] Skills supports collapsing individual skill groups via c, Space/Enter 
 		view.dispose();
 	}
 });
+
+test("TaskboardHub integration: Ctrl+P opens View Switcher & Esc closes cleanly", () => {
+	const { view } = makeHarness(120, 32);
+	try {
+		assert.equal(view.taskboardHub.isAnyModalOpen(), false);
+		view.handleInput("\x10"); // Ctrl+P in NAV mode
+		assert.equal(view.taskboardHub.isAnyModalOpen(), true);
+		const frame = stripAnsi(view.render(120).join("\n"));
+		assert.ok(
+			frame.includes("Views") || frame.includes("Switch View") || frame.includes("View Switcher"),
+			"Ctrl+P should composite View Switcher modal",
+		);
+		view.handleInput("\x1b"); // Esc
+		assert.equal(view.taskboardHub.isAnyModalOpen(), false);
+
+		// Ctrl+J opens QuickJump modal and toggles closed cleanly
+		view.handleInput("\x0a"); // Ctrl+J in NAV mode
+		const qjFrame = stripAnsi(view.render(120).join("\n"));
+		assert.ok(qjFrame.includes("Jump to Checkpoint (Ctrl+J)"), "Ctrl+J should open QuickJump modal");
+		view.handleInput("\x0a"); // Ctrl+J closes QuickJump
+		const afterQj = stripAnsi(view.render(120).join("\n"));
+		assert.equal(afterQj.includes("Jump to Checkpoint (Ctrl+J)"), false, "Ctrl+J should close QuickJump modal");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("TaskboardHub integration: Enter on a file in [4] Diff enters full-screen split Diff Review (R unbound), adds comment, and S submits", () => {
+	const { view, getSubmitted } = makeHarness(132, 34);
+	try {
+		view.handleInput("4"); // focus output
+		view.setOutputTab("diff");
+		view.render(132);
+		assert.equal(view.taskboardHub.isDiffReviewActive(), false);
+
+		// Pressing R does NOT enter Diff Review anymore
+		view.handleInput("R");
+		assert.equal(view.taskboardHub.isDiffReviewActive(), false, "R must no longer enter Diff Review");
+
+		// Pressing Enter on the selected file enters full-screen split Diff Review
+		view.handleInput("\r");
+		assert.equal(view.taskboardHub.isDiffReviewActive(), true);
+		const reviewLines = view.render(132);
+		assert.equal(reviewLines.length, 34, "Full-screen Diff Review must fill full terminal height");
+		const reviewFrame = stripAnsi(reviewLines.join("\n"));
+		assert.equal(reviewFrame.includes("OLD (before)"), false, "Full-screen review must not render OLD (before) header");
+		assert.ok(reviewFrame.includes(" ▎ ") || reviewFrame.includes(" │ ") || reviewFrame.includes(" | "), "Full-screen review must render split diff divider");
+		assert.equal(reviewFrame.includes("[2] Checkpoints"), false, "Full-screen review must take over the entire screen");
+
+		// Add a comment on the current line and submit with S
+		view.handleInput("c");
+		for (const ch of "Fix edge case here") {
+			view.handleInput(ch);
+		}
+		view.handleInput("\r"); // save comment
+		view.handleInput("S"); // submit review via onSubmitPrompt
+
+		const submitted = getSubmitted();
+		assert.ok(submitted.length >= 1, "S in Diff Review should submit via onSubmitPrompt");
+		const lastSubmitted = submitted.at(-1);
+		const lastText = typeof lastSubmitted === "string" ? lastSubmitted : (lastSubmitted as any)?.text ?? "";
+		assert.ok(
+			lastText.includes("Fix edge case here"),
+			"Submitted review prompt should include the added comment",
+		);
+	} finally {
+		view.dispose();
+	}
+});
+
+test("TaskboardHub integration: Org Kanban and Quota overlays render cleanly and consume keys until Esc", () => {
+	const { view } = makeHarness(120, 32);
+	try {
+		const openers: Array<[string, () => void]> = [
+			["org-kanban", () => view.openOrgKanban()],
+			["quota", () => view.openQuotaModal()],
+		];
+
+		for (const [label, openFn] of openers) {
+			openFn();
+			assert.equal(view.taskboardHub.isAnyModalOpen(), true, `${label} should open modal`);
+			const lines = view.render(120);
+			assert.ok(lines.length > 0, `${label} should render non-empty frame`);
+
+			// Key should be consumed by modal (not change active focus to prompt)
+			view.handleInput("i");
+			assert.notEqual(view.getActiveFocus(), "prompt", `${label} should consume keys while open`);
+
+			// Esc closes modal cleanly
+			view.handleInput("\x1b");
+			if (view.taskboardHub.isAnyModalOpen()) {
+				view.handleInput("\x1b");
+			}
+			assert.equal(view.taskboardHub.isAnyModalOpen(), false, `${label} should close on Esc`);
+		}
+	} finally {
+		view.dispose();
+	}
+});
+
+test("TaskboardHub integration: [4] Context shows quota section when getQuotaSnapshots is provided", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Check context quota");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Checking quota." }]);
+	checkpoints.onAgentEnd();
+
+	const fakeTui = {
+		terminal: { columns: 132, rows: 34 },
+		requestRender() {},
+	} as any;
+	const fakeExtensions = {
+		getSkills: () => [],
+		getPlugins: () => [],
+		getMcpServers: () => [],
+		getSkillGroups: () => [],
+		getPendingChangeCount: () => 0,
+		getCounts: () => ({
+			skills: 0,
+			plugins: 0,
+			mcp: 0,
+			total: 0,
+			enabledSkills: 0,
+			enabledPlugins: 0,
+			enabledMcp: 0,
+		}),
+	} as any;
+
+	const view = new LazyPiWorkspaceView({
+		tui: fakeTui,
+		checkpoints,
+		extensions: fakeExtensions,
+		fuzzy: new FuzzyCommandEngine([]),
+		outputTab: "context",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getQuotaSnapshots: () => [
+				{
+					providerId: "anthropic",
+					label: "Anthropic",
+					state: "live",
+					fetchedAt: Date.now(),
+					windows: [
+						{
+							id: "5h",
+							label: "5h window",
+							remainingPercent: 58,
+							severity: "ok",
+							resetsAt: Date.now() + 3600_000,
+						},
+					],
+				},
+			],
+			getSessionMeta: () => ({
+				cwd: "/tmp",
+				cwdLabel: "/tmp",
+				modelLabel: "claude-sonnet-4",
+				thinkingLevel: "low",
+				contextLabel: "10k/200k",
+				contextTokens: 10_000,
+				contextWindow: 200_000,
+				contextPercent: 5,
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, ahead: 0, behind: 0, modifiedFiles: [] },
+			}),
+		},
+	});
+
+	try {
+		const frame = stripAnsi(view.render(132).join("\n"));
+		assert.ok(frame.includes("Provider Quota"), "[4] Context should display Provider Quota heading");
+		assert.ok(frame.includes("Anthropic") && frame.includes("58%"), "[4] Context should display Anthropic 58% quota");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("Bottom bars stack amber Context bar on top and green provider-matched 5h Usage bar on bottom", () => {
+	// Context fill bar is amber/yellow (<85%) and red (>=85%), NOT green
+	const ctxMid = renderContextFillBar(35, 8);
+	assert.ok(ctxMid.includes("\x1b[33m"), "Context bar below 85% should use amber/yellow (PALETTE.accent)");
+	assert.equal(ctxMid.includes("\x1b[32m"), false, "Context bar should not use green");
+	const ctxHigh = renderContextFillBar(90, 8);
+	assert.ok(ctxHigh.includes("\x1b[31m"), "Context bar at >=85% should turn red (PALETTE.danger)");
+
+	const checkpoints = new CheckpointStore();
+	const fakeTui = {
+		terminal: { columns: 140, rows: 32 },
+		requestRender() {},
+	} as any;
+	const fakeExtensions = {
+		getSkills: () => [],
+		getPlugins: () => [],
+		getMcpServers: () => [],
+		getSkillGroups: () => [],
+		getPendingChangeCount: () => 0,
+		getCounts: () => ({
+			totalSkills: 0,
+			enabledSkills: 0,
+			totalPlugins: 0,
+			enabledPlugins: 0,
+			totalMcpServers: 0,
+			enabledMcpServers: 0,
+		}),
+	} as any;
+
+	const view = new LazyPiWorkspaceView({
+		tui: fakeTui,
+		checkpoints,
+		extensions: fakeExtensions,
+		fuzzy: { search: () => [], getCommands: () => [] } as any,
+		callbacks: {
+			onSubmitPrompt: () => {},
+			onAbort: () => {},
+			onExitOverlay: () => {},
+			onSwitchSession: () => {},
+			onNewSession: () => {},
+			onForkCheckpoint: () => {},
+			onRenameSession: () => {},
+			onCopyText: () => {},
+			getQuotaSnapshots: () => [
+				{
+					providerId: "antigravity",
+					label: "Antigravity",
+					state: "live",
+					fetchedAt: Date.now(),
+					windows: [
+						{ id: "5h", label: "5h", remainingPercent: 83, severity: "ok" },
+						{ id: "weekly", label: "weekly", remainingPercent: 88, severity: "ok" },
+					],
+				},
+			],
+			getSessionMeta: () => ({
+				cwd: "/tmp",
+				cwdLabel: "/tmp",
+				modelProvider: "antigravity",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "medium",
+				contextLabel: "ctx 35%",
+				contextPercent: 35,
+				costLabel: "$0.10",
+				streaming: false,
+				git: { branch: "dev", dirty: false, ahead: 0, behind: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		const lines = view.render(140);
+		const topStatusRow = lines[lines.length - 2]!;
+		const bottomFooterRow = lines[lines.length - 1]!;
+
+		const plainTop = stripAnsi(topStatusRow);
+		const plainBottom = stripAnsi(bottomFooterRow);
+
+		// Top row: amber Context bar (35%) right-aligned and NO 5h usage bar
+		assert.ok(plainTop.includes("35%"), "Top status bar should render Context bar");
+		assert.ok(topStatusRow.includes("\x1b[33m"), "Top status Context bar should be amber/yellow");
+		assert.equal(plainTop.includes("AGY 5h"), false, "5h usage bar should be on bottom row, not top status row");
+
+		// Bottom row: green 5h Usage bar right-aligned directly below Context
+		assert.ok(plainBottom.includes("AGY 5h ███████░ 83% "), "Bottom row should render right-aligned active provider 5h bar");
+		assert.ok(bottomFooterRow.includes("\x1b[32m"), "5h usage bar should use green (PALETTE.success)");
+		assert.equal(plainBottom.includes("AGY 5h:83%"), false, "Bottom row must not duplicate plain-text quota");
+
+		// Exact column-for-column vertical alignment of both block bars at the right edge!
+		const topBarStart = plainTop.search(/[█░]/);
+		const bottomBarStart = plainBottom.search(/[█░]/);
+		assert.ok(topBarStart > 0 && bottomBarStart > 0);
+		assert.equal(topBarStart, bottomBarStart, `Context bar (col ${topBarStart}) and Usage bar (col ${bottomBarStart}) must align at the exact same column`);
+	} finally {
+		view.dispose();
+	}
+});
+

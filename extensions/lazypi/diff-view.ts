@@ -1,9 +1,11 @@
 import { PALETTE, fillRow, joinColumns, padRight, paint, paintSelectedRow, renderBoxPane } from "./ansi.ts";
 import { getGlyphs } from "./terminal.ts";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { CheckpointStore } from "./checkpoints.ts";
 import { normalizeDiffPath } from "./git.ts";
 import type { PanelContentRect } from "./mouse.ts";
+import { highlightDiffLinesForFile, resolveDiffHighlightBg } from "./raw-highlight.ts";
 import { paintDiffStatus, wrapDiffLine } from "./transcript-renderer.ts";
 import type { Checkpoint, DiffScope, FileDiffRecord, GitSummary, HitRegion } from "./types.ts";
 
@@ -147,6 +149,7 @@ export function renderDiffViewport(options: {
 	state: DiffViewportState;
 	hitRegions: HitRegion[];
 	panelRects?: PanelContentRect[];
+	theme?: Theme;
 }): DiffViewportResult {
 	const {
 		startX,
@@ -385,9 +388,11 @@ export function renderDiffViewport(options: {
 			if (dl.lineNo !== undefined && dl.lineNo > maxLineNo) maxLineNo = dl.lineNo;
 		}
 		const gutterWidth = Math.max(4, String(maxLineNo).length);
+		const highlightedBodies = highlightDiffLinesForFile(selectedFile.path, selectedFile.lines);
+		const diffBg = resolveDiffHighlightBg(options.theme);
 		const wrappedDiff: string[] = [];
-		for (const dl of selectedFile.lines) {
-			wrappedDiff.push(...wrapDiffLine(dl, diffInnerW, gutterWidth));
+		for (let i = 0; i < selectedFile.lines.length; i++) {
+			wrappedDiff.push(...wrapDiffLine(selectedFile.lines[i]!, diffInnerW, gutterWidth, highlightedBodies[i], diffBg));
 		}
 		const maxScroll = Math.max(0, wrappedDiff.length - diffBodyHeight);
 		const outputScroll = Math.max(0, Math.min(maxScroll, state.outputScroll));
@@ -491,9 +496,11 @@ export function renderDiffViewport(options: {
 		if (dl.lineNo !== undefined && dl.lineNo > maxLineNo) maxLineNo = dl.lineNo;
 	}
 	const gutterWidth = Math.max(4, String(maxLineNo).length);
+	const highlightedBodies = highlightDiffLinesForFile(selectedFile.path, selectedFile.lines);
+	const diffBg = resolveDiffHighlightBg(options.theme);
 	const wrappedDiff: string[] = [];
-	for (const dl of selectedFile.lines) {
-		wrappedDiff.push(...wrapDiffLine(dl, width, gutterWidth));
+	for (let i = 0; i < selectedFile.lines.length; i++) {
+		wrappedDiff.push(...wrapDiffLine(selectedFile.lines[i]!, width, gutterWidth, highlightedBodies[i], diffBg));
 	}
 	const maxScroll = Math.max(0, wrappedDiff.length - diffBodyHeight);
 	const outputScroll = Math.max(0, Math.min(maxScroll, state.outputScroll));

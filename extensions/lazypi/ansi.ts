@@ -372,6 +372,27 @@ export function joinColumns(
 	return out;
 }
 
+const STRIP_ALL_SGR_AND_CURSOR_RE = /\x1b_pi:c\x07|\x1b\[[0-9;:]*m/g;
+
+/**
+ * Desaturates and dims the entire workspace backdrop behind a floating modal
+ * using standard adaptive terminal ANSI (\x1b[2;90m), stripping all colors,
+ * bold/inverse highlights, diff backgrounds, and cursor markers so the floating
+ * panel pops cleanly with zero background clutter.
+ */
+export function dimBackdropScreen(screen: string[]): void {
+	for (let i = 0; i < screen.length; i++) {
+		const raw = screen[i] ?? "";
+		if (!raw) continue;
+		const plain = raw.replace(STRIP_ALL_SGR_AND_CURSOR_RE, "");
+		if (!plain.trim()) {
+			screen[i] = plain;
+		} else {
+			screen[i] = `\x1b[2;90m${plain}${RESET}`;
+		}
+	}
+}
+
 export function formatRelativeAge(ts: number, now = Date.now()): string {
 	const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
 	if (diffSec < 15) return "now";
