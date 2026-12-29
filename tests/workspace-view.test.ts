@@ -610,7 +610,8 @@ test("Diff tab defaults to the currently selected checkpoint and supports toggli
 	assert.equal(view.taskboardHub.isDiffReviewActive(), true);
 	const reviewGamma = stripAnsi(view.render(130).join("\n"));
 	assert.ok(reviewGamma.includes("src/gamma-untracked.ts"), "Review must open directly on the selected file");
-	assert.ok(reviewGamma.includes("OLD (before)") && reviewGamma.includes("NEW (after)"), "Review must render side-by-side split diff");
+	assert.equal(reviewGamma.includes("OLD (before)"), false, "Review must not render OLD (before) header");
+	assert.ok(reviewGamma.includes(" ▎ ") || reviewGamma.includes(" │ ") || reviewGamma.includes(" | "), "Review must render side-by-side split diff divider");
 	assert.equal(reviewGamma.includes("[2] Checkpoints"), false, "Review must take over the entire screen");
 	assert.ok(reviewGamma.includes("export const gamma = 42;"));
 
@@ -2741,7 +2742,8 @@ test("TaskboardHub integration: Enter on a file in [4] Diff enters full-screen s
 		const reviewLines = view.render(132);
 		assert.equal(reviewLines.length, 34, "Full-screen Diff Review must fill full terminal height");
 		const reviewFrame = stripAnsi(reviewLines.join("\n"));
-		assert.ok(reviewFrame.includes("OLD (before)") && reviewFrame.includes("NEW (after)"), "Full-screen review must render split diff columns");
+		assert.equal(reviewFrame.includes("OLD (before)"), false, "Full-screen review must not render OLD (before) header");
+		assert.ok(reviewFrame.includes(" ▎ ") || reviewFrame.includes(" │ ") || reviewFrame.includes(" | "), "Full-screen review must render split diff divider");
 		assert.equal(reviewFrame.includes("[2] Checkpoints"), false, "Full-screen review must take over the entire screen");
 
 		// Add a comment on the current line and submit with S

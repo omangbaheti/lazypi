@@ -1362,9 +1362,6 @@ export function renderDiffReviewViewport(
 		const leftW = Math.max(6, Math.floor((innerWidth - sepW) / 2));
 		const rightW = Math.max(6, innerWidth - sepW - leftW);
 		const div = paint(` ${glyphs.leftBarThin} `, PALETTE.border);
-		const leftHdr = padRight(truncateToWidth(paint("OLD (before)", PALETTE.inkMuted, PALETTE.bold), leftW, "…"), leftW);
-		const rightHdr = padRight(truncateToWidth(paint("NEW (after)", PALETTE.inkMuted, PALETTE.bold), rightW, "…"), rightW);
-		bodyRows.push({ text: truncateToWidth(`${leftHdr}${div}${rightHdr}`, innerWidth, "") });
 
 		const sideGutterW = numW + 3; // "<num> <marker> "
 		const leftCodeW = Math.max(1, leftW - sideGutterW);

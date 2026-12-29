@@ -636,11 +636,14 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		assert.ok(splitRows.some((r) => r.left?.kind === "del" && r.right?.kind === "add"), "del and add should pair side-by-side");
 		assert.ok(splitRows.some((r) => r.left?.kind === "ctx" && r.right?.kind === "ctx"), "context lines should appear on both sides");
 
-		// Wide viewport renders split diff with OLD/NEW columns & strict width/height bounds
+		// Wide viewport renders split diff side-by-side without OLD/NEW label clutter & strict width/height bounds
 		const wide = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 24 });
 		assert.equal(wide.lines.length, 24);
 		const plainWide = wide.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
-		assert.ok(plainWide.includes("OLD (before)") && plainWide.includes("NEW (after)"), "wide viewport should render split headers");
+		assert.equal(plainWide.includes("OLD (before)"), false, "wide viewport should not render OLD (before) header");
+		assert.equal(plainWide.includes("NEW (after)"), false, "wide viewport should not render NEW (after) header");
+		assert.ok(plainWide.includes("return false;") && plainWide.includes("AuthError"), "wide viewport should render paired old/new lines");
+		assert.ok(wide.lines.some((l) => l.includes(" ▎ ") || l.includes(" │ ") || l.includes(" | ")), "wide viewport should render split divider");
 		for (const line of wide.lines) {
 			assert.ok(visibleWidth(line) <= 120, `Split line exceeded width 120: ${visibleWidth(line)}`);
 			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(line), false, "Split diff must not leak forced RGB/256 backgrounds");
@@ -649,7 +652,7 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		// Narrow viewport (< 72 innerWidth) falls back to unified layout cleanly
 		const narrow = renderDiffReviewViewport({ controller: ctrl, width: 60, height: 14 });
 		const plainNarrow = narrow.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
-		assert.equal(plainNarrow.includes("OLD (before)"), false, "narrow viewport should fall back to unified layout");
+		assert.equal(plainNarrow.includes(" ▎ "), false, "narrow viewport should fall back to unified layout");
 
 		// H/L switches files and q exits review mode
 		ctrl.setActive(true);
