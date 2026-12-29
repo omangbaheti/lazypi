@@ -828,7 +828,7 @@ export function compositeHelpModal(
 		contextSection = {
 			rows: [
 				["j / k · n / p", "Select changed file (or scroll diff when focused)"],
-				["Enter / Esc", "Focus diff viewer / return to file list"],
+				["Enter / Esc", "Open full-screen split diff review / exit review"],
 				["Shift+J / K", "Scroll full page down / up (Ctrl+D / Ctrl+U half)"],
 				["s", "Toggle diff scope (All Session / Checkpoint)"],
 				["{ / } · Shift+[ / ]", "Resize diff file list width"],

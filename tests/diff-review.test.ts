@@ -8,6 +8,7 @@ import {
 	formatReviewBatchPrompt,
 	parseDiffHunks,
 	parseHunkHeader,
+	buildSplitDiffRows,
 	renderDiffReviewViewport,
 	serializeDiffReviewComments,
 } from "../extensions/lazypi/diff-review.ts";
@@ -616,5 +617,50 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		ctrl.setFiles([files[2]!]);
 		assert.equal(ctrl.getState().filePath, "src/router.ts");
 		assert.equal(ctrl.getState().composer, undefined);
+	});
+
+	it("renders side-by-side split diff on wide viewports, selects preferredFile cleanly, and supports H/L file switching & q exit", () => {
+		const files = makeSampleFiles();
+		const ctrl = new DiffReviewController(files);
+		assert.equal(ctrl.getState().filePath, "src/auth.ts");
+
+		// Opening with preferredFile selects that exact file even after reviewing another file
+		ctrl.setFiles(files, "src/router.ts");
+		assert.equal(ctrl.getState().filePath, "src/router.ts");
+		ctrl.setFiles(files, "src/auth.ts");
+		assert.equal(ctrl.getState().filePath, "src/auth.ts");
+
+		// Verify split row pairing (contiguous del + add paired side-by-side)
+		const hunk = ctrl.getCurrentHunk()!;
+		const splitRows = buildSplitDiffRows(hunk.lines);
+		assert.ok(splitRows.some((r) => r.left?.kind === "del" && r.right?.kind === "add"), "del and add should pair side-by-side");
+		assert.ok(splitRows.some((r) => r.left?.kind === "ctx" && r.right?.kind === "ctx"), "context lines should appear on both sides");
+
+		// Wide viewport renders split diff with OLD/NEW columns & strict width/height bounds
+		const wide = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 24 });
+		assert.equal(wide.lines.length, 24);
+		const plainWide = wide.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
+		assert.ok(plainWide.includes("OLD (before)") && plainWide.includes("NEW (after)"), "wide viewport should render split headers");
+		for (const line of wide.lines) {
+			assert.ok(visibleWidth(line) <= 120, `Split line exceeded width 120: ${visibleWidth(line)}`);
+			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(line), false, "Split diff must not leak forced RGB/256 backgrounds");
+		}
+
+		// Narrow viewport (< 72 innerWidth) falls back to unified layout cleanly
+		const narrow = renderDiffReviewViewport({ controller: ctrl, width: 60, height: 14 });
+		const plainNarrow = narrow.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
+		assert.equal(plainNarrow.includes("OLD (before)"), false, "narrow viewport should fall back to unified layout");
+
+		// H/L switches files and q exits review mode
+		ctrl.setActive(true);
+		ctrl.handleKey("L");
+		assert.equal(ctrl.getState().filePath, "src/empty.ts");
+		ctrl.handleKey("L");
+		assert.equal(ctrl.getState().filePath, "src/router.ts");
+		ctrl.handleKey("H");
+		assert.equal(ctrl.getState().filePath, "src/empty.ts");
+		const exitAction = ctrl.handleKey("q");
+		assert.equal(exitAction.type, "exit_review");
+		assert.equal(ctrl.getState().active, false);
 	});
 });

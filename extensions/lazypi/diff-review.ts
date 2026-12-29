@@ -113,6 +113,15 @@ export interface DiffReviewHitRegion {
 		| { type: "exit_review" };
 }
 
+export type DiffReviewLayoutMode = "auto" | "split" | "unified";
+
+export interface SplitDiffRow {
+	left?: DiffHunkLineWithNumbers;
+	right?: DiffHunkLineWithNumbers;
+	primaryLineIndex: number;
+	lineIndices: number[];
+}
+
 export interface RenderDiffReviewViewportOptions {
 	controller: DiffReviewController;
 	width: number;
@@ -120,6 +129,7 @@ export interface RenderDiffReviewViewportOptions {
 	focused?: boolean;
 	xOffset?: number;
 	yOffset?: number;
+	layout?: DiffReviewLayoutMode;
 }
 
 export interface DiffReviewViewportResult {
@@ -502,7 +512,7 @@ export class DiffReviewController {
 		this.setFiles(files);
 	}
 
-	setFiles(files: readonly FileDiffRecord[]): void {
+	setFiles(files: readonly FileDiffRecord[], preferredFile?: number | string): void {
 		const prevPath = this.state.filePath;
 		this.parsedFiles = files.map((file) => ({
 			file,
@@ -521,7 +531,17 @@ export class DiffReviewController {
 			return;
 		}
 
-		let nextIdx = prevPath ? this.parsedFiles.findIndex((p) => p.file.path === prevPath) : -1;
+		let nextIdx = -1;
+		if (preferredFile !== undefined) {
+			if (typeof preferredFile === "number" && Number.isFinite(preferredFile)) {
+				nextIdx = Math.max(0, Math.min(Math.floor(preferredFile), this.parsedFiles.length - 1));
+			} else if (typeof preferredFile === "string" && preferredFile.length > 0) {
+				nextIdx = this.parsedFiles.findIndex((p) => p.file.path === preferredFile);
+			}
+		}
+		if (nextIdx < 0 && prevPath) {
+			nextIdx = this.parsedFiles.findIndex((p) => p.file.path === prevPath);
+		}
 		if (nextIdx < 0 || nextIdx >= this.parsedFiles.length) {
 			const firstWithHunks = this.parsedFiles.findIndex((p) => p.hunks.length > 0);
 			nextIdx = firstWithHunks >= 0 ? firstWithHunks : 0;
@@ -607,6 +627,18 @@ export class DiffReviewController {
 		this.state.visualMode = false;
 		this.state.visualAnchorLine = undefined;
 		return true;
+	}
+
+	nextFile(): boolean {
+		if (this.parsedFiles.length <= 1) return false;
+		if (this.state.fileIndex + 1 >= this.parsedFiles.length) return false;
+		return this.selectFile(this.state.fileIndex + 1);
+	}
+
+	prevFile(): boolean {
+		if (this.parsedFiles.length <= 1) return false;
+		if (this.state.fileIndex - 1 < 0) return false;
+		return this.selectFile(this.state.fileIndex - 1);
 	}
 
 	selectHunk(fileIndex: number, hunkIndex: number): boolean {
@@ -896,7 +928,7 @@ export class DiffReviewController {
 		}
 
 		// 2. Normal review navigation mode
-		if (matchesKey(data, "escape")) {
+		if (matchesKey(data, "escape") || (matchesKey(data, "q") && !this.state.visualMode)) {
 			if (this.state.visualMode) {
 				this.state.visualMode = false;
 				this.state.visualAnchorLine = undefined;
@@ -904,6 +936,16 @@ export class DiffReviewController {
 			}
 			this.setActive(false);
 			return { type: "exit_review" };
+		}
+
+		if (matchesKey(data, "shift+l") || data === "L" || matchesKey(data, "shift+right")) {
+			this.nextFile();
+			return { type: "handled" };
+		}
+
+		if (matchesKey(data, "shift+h") || data === "H" || matchesKey(data, "shift+left")) {
+			this.prevFile();
+			return { type: "handled" };
 		}
 
 		if (matchesKey(data, "v")) {
@@ -1151,10 +1193,57 @@ function addFooterHitRegions(
 	}
 }
 
+/**
+ * Pairs contiguous deletions and additions within a hunk side-by-side for split diff rendering.
+ * Context lines appear on both sides; pure deletions/additions pad the opposite side cleanly.
+ */
+export function buildSplitDiffRows(lines: readonly DiffHunkLineWithNumbers[]): SplitDiffRow[] {
+	const rows: SplitDiffRow[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		const cur = lines[i]!;
+		if (cur.kind !== "del" && cur.kind !== "add") {
+			rows.push({
+				left: cur,
+				right: cur,
+				primaryLineIndex: cur.lineIndex,
+				lineIndices: [cur.lineIndex],
+			});
+			i++;
+			continue;
+		}
+		const dels: DiffHunkLineWithNumbers[] = [];
+		const adds: DiffHunkLineWithNumbers[] = [];
+		while (i < lines.length && lines[i]!.kind === "del") {
+			dels.push(lines[i]!);
+			i++;
+		}
+		while (i < lines.length && lines[i]!.kind === "add") {
+			adds.push(lines[i]!);
+			i++;
+		}
+		const count = Math.max(dels.length, adds.length);
+		for (let k = 0; k < count; k++) {
+			const left = dels[k];
+			const right = adds[k];
+			const indices: number[] = [];
+			if (left) indices.push(left.lineIndex);
+			if (right) indices.push(right.lineIndex);
+			rows.push({
+				left,
+				right,
+				primaryLineIndex: right ? right.lineIndex : left!.lineIndex,
+				lineIndices: indices,
+			});
+		}
+	}
+	return rows;
+}
+
 export function renderDiffReviewViewport(
 	options: RenderDiffReviewViewportOptions,
 ): DiffReviewViewportResult {
-	const { controller, focused = true, xOffset = 0, yOffset = 0 } = options;
+	const { controller, focused = true, xOffset = 0, yOffset = 0, layout = "auto" } = options;
 	const width = Math.max(0, Math.floor(options.width));
 	const height = Math.max(0, Math.floor(options.height));
 	const innerWidth = Math.max(0, width - 2);
@@ -1167,7 +1256,10 @@ export function renderDiffReviewViewport(
 	const pendingCount = controller.store.getPendingCount();
 	const hitRegions: DiffReviewHitRegion[] = [];
 
-	const footerText = `[c] comment · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`;
+	const useSplit = layout === "split" || (layout === "auto" && innerWidth >= 72);
+	const footerText = innerWidth >= 86
+		? `[j/k] hunk · [↑/↓] line · [H/L] file · [c] comment · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`
+		: `[c] comment · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`;
 
 	if (width === 0 || height === 0) {
 		const safePath = currentFile ? sanitizeUntrusted(currentFile.file.path) : "";
@@ -1252,35 +1344,97 @@ export function renderDiffReviewViewport(
 		1,
 	);
 	const numW = Math.min(5, Math.max(2, String(maxLineNum).length));
-	const compactGutter = innerWidth < 46;
-	const gutterW = compactGutter ? numW + 2 : numW * 2 + 3;
-	const codeW = Math.max(1, innerWidth - gutterW);
+	let cursorBodyRow = 1;
 
-	for (const line of currentHunk.lines) {
-		const isSelected = selStart !== -1 && line.lineIndex >= selStart && line.lineIndex <= selEnd;
-		const isCursor = line.lineIndex === state.lineCursor;
-		const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-		const gutter = compactGutter
-			? `${formatLineNumber(line.newLine ?? line.oldLine, numW)} ${prefix}`
-			: `${formatLineNumber(line.oldLine, numW)} ${formatLineNumber(line.newLine, numW)} ${prefix}`;
+	if (useSplit) {
+		const sepW = 3;
+		const leftW = Math.max(6, Math.floor((innerWidth - sepW) / 2));
+		const rightW = Math.max(6, innerWidth - sepW - leftW);
+		const div = paint(` ${glyphs.leftBarThin} `, PALETTE.border);
+		const leftHdr = padRight(truncateToWidth(paint("OLD (before)", PALETTE.inkMuted, PALETTE.bold), leftW, "…"), leftW);
+		const rightHdr = padRight(truncateToWidth(paint("NEW (after)", PALETTE.inkMuted, PALETTE.bold), rightW, "…"), rightW);
+		bodyRows.push({ text: truncateToWidth(`${leftHdr}${div}${rightHdr}`, innerWidth, "") });
 
-		const safeLineText = sanitizeUntrusted(line.text);
-		const clippedCode = truncateToWidth(safeLineText, codeW, "…");
-		let rendered: string;
-		if (isSelected) {
-			rendered = paintSelectedRow(padRight(truncateToWidth(`${gutter}${clippedCode}`, innerWidth, ""), innerWidth));
-		} else {
-			const gutterStyled = paint(gutter, isCursor ? PALETTE.accent : PALETTE.inkMuted);
+		const sideGutterW = numW + 3; // "<num> <marker> "
+		const leftCodeW = Math.max(1, leftW - sideGutterW);
+		const rightCodeW = Math.max(1, rightW - sideGutterW);
+		const splitRows = buildSplitDiffRows(currentHunk.lines);
+
+		const formatSplitHalf = (
+			line: DiffHunkLineWithNumbers | undefined,
+			side: "left" | "right",
+			halfW: number,
+			codeW: number,
+			isCursorRow: boolean,
+			isSelectedRow: boolean,
+		): string => {
+			if (!line) {
+				return isSelectedRow ? " ".repeat(halfW) : padRight(paint("·".repeat(Math.min(2, halfW)), PALETTE.border), halfW);
+			}
+			const lineNo = side === "left" ? line.oldLine : line.newLine;
+			const marker = line.kind === "del" ? "-" : line.kind === "add" ? "+" : " ";
+			const cursorMark = isCursorRow ? glyphs.caretRight : " ";
+			const gutter = `${formatLineNumber(lineNo, numW)}${cursorMark}${marker} `;
+			const safeCode = sanitizeUntrusted(line.text);
+			const clipped = truncateToWidth(safeCode, codeW, "…");
+			if (isSelectedRow) {
+				return padRight(truncateToWidth(`${gutter}${clipped}`, halfW, ""), halfW);
+			}
+			const gutterStyled = isCursorRow
+				? paint(gutter, PALETTE.accent, PALETTE.bold)
+				: paint(gutter, PALETTE.inkMuted);
 			const codeColor =
 				line.kind === "add" ? PALETTE.success : line.kind === "del" ? PALETTE.danger : PALETTE.ink;
-			const codeStyled = paint(clippedCode, codeColor);
-			rendered = padRight(truncateToWidth(`${gutterStyled}${codeStyled}`, innerWidth, ""), innerWidth);
-		}
+			const codeStyled = paint(clipped, codeColor);
+			return padRight(truncateToWidth(`${gutterStyled}${codeStyled}`, halfW, ""), halfW);
+		};
 
-		bodyRows.push({
-			text: rendered,
-			action: { type: "select_line", lineIndex: line.lineIndex },
-		});
+		for (const row of splitRows) {
+			const isSelected = selStart !== -1 && row.lineIndices.some((idx) => idx >= selStart && idx <= selEnd);
+			const isCursor = row.lineIndices.includes(state.lineCursor);
+			if (isCursor) cursorBodyRow = bodyRows.length;
+			const leftHalf = formatSplitHalf(row.left, "left", leftW, leftCodeW, isCursor, isSelected);
+			const rightHalf = formatSplitHalf(row.right, "right", rightW, rightCodeW, isCursor, isSelected);
+			const combined = isSelected
+				? paintSelectedRow(padRight(truncateToWidth(`${leftHalf} ${glyphs.leftBarThin} ${rightHalf}`, innerWidth, ""), innerWidth))
+				: padRight(truncateToWidth(`${leftHalf}${div}${rightHalf}`, innerWidth, ""), innerWidth);
+			bodyRows.push({
+				text: combined,
+				action: { type: "select_line", lineIndex: row.primaryLineIndex },
+			});
+		}
+	} else {
+		const compactGutter = innerWidth < 46;
+		const gutterW = compactGutter ? numW + 2 : numW * 2 + 3;
+		const codeW = Math.max(1, innerWidth - gutterW);
+
+		for (const line of currentHunk.lines) {
+			const isSelected = selStart !== -1 && line.lineIndex >= selStart && line.lineIndex <= selEnd;
+			const isCursor = line.lineIndex === state.lineCursor;
+			if (isCursor) cursorBodyRow = bodyRows.length;
+			const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+			const gutter = compactGutter
+				? `${formatLineNumber(line.newLine ?? line.oldLine, numW)} ${prefix}`
+				: `${formatLineNumber(line.oldLine, numW)} ${formatLineNumber(line.newLine, numW)} ${prefix}`;
+
+			const safeLineText = sanitizeUntrusted(line.text);
+			const clippedCode = truncateToWidth(safeLineText, codeW, "…");
+			let rendered: string;
+			if (isSelected) {
+				rendered = paintSelectedRow(padRight(truncateToWidth(`${gutter}${clippedCode}`, innerWidth, ""), innerWidth));
+			} else {
+				const gutterStyled = paint(gutter, isCursor ? PALETTE.accent : PALETTE.inkMuted);
+				const codeColor =
+					line.kind === "add" ? PALETTE.success : line.kind === "del" ? PALETTE.danger : PALETTE.ink;
+				const codeStyled = paint(clippedCode, codeColor);
+				rendered = padRight(truncateToWidth(`${gutterStyled}${codeStyled}`, innerWidth, ""), innerWidth);
+			}
+
+			bodyRows.push({
+				text: rendered,
+				action: { type: "select_line", lineIndex: line.lineIndex },
+			});
+		}
 	}
 
 	// 3. Inline rendered comment callouts beneath annotated hunk
@@ -1321,7 +1475,6 @@ export function renderDiffReviewViewport(
 	if (state.composer?.active) {
 		scrollOffset = maxScroll;
 	} else if (currentHunk.lines.length > 0 && innerHeight > 0) {
-		const cursorBodyRow = 1 + state.lineCursor;
 		if (cursorBodyRow < scrollOffset) {
 			scrollOffset = cursorBodyRow;
 		} else if (cursorBodyRow >= scrollOffset + innerHeight) {

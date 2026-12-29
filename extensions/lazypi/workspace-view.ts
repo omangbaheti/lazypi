@@ -553,6 +553,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			isDiffFocused: () =>
 				this.outputTab === "diff" && (this.activeFocus === "output" || this.zenMode),
 			getDiffFiles: () => this.getActiveDiffFilesForReview(),
+			getSelectedDiffFile: () => {
+				const files = this.getActiveDiffFilesForReview();
+				return files[this.diffFileIdx]?.path ?? this.diffFileIdx;
+			},
 			orgKanbanOptions: {
 				cwd: initialCwd,
 				files: this.callbacks.orgAgendaFiles,
@@ -1019,10 +1023,35 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
-	toggleDiffReviewMode(): boolean {
-		const active = this.taskboardHub.toggleDiffReview(this.getActiveDiffFilesForReview());
+	openDiffReviewMode(selectedFile?: number | string): boolean {
+		const files = this.getActiveDiffFilesForReview();
+		if (files.length === 0) {
+			this.showToast("No changed files to review");
+			return false;
+		}
+		const target = selectedFile ?? files[this.diffFileIdx]?.path ?? this.diffFileIdx;
+		this.closeLegacyModalsForTaskboard();
+		const active = this.taskboardHub.openDiffReview(files, target);
 		this.tui.requestRender();
 		return active;
+	}
+
+	toggleDiffReviewMode(selectedFile?: number | string): boolean {
+		const files = this.getActiveDiffFilesForReview();
+		const target = selectedFile ?? files[this.diffFileIdx]?.path ?? this.diffFileIdx;
+		const active = this.taskboardHub.toggleDiffReview(files, target);
+		this.tui.requestRender();
+		return active;
+	}
+
+	private syncDiffFileIndexFromReview(): void {
+		const reviewedPath = this.taskboardHub.diffReview.getState().filePath;
+		if (!reviewedPath) return;
+		const files = this.getActiveDiffFilesForReview();
+		const idx = files.findIndex((f) => f.path === reviewedPath);
+		if (idx >= 0) {
+			this.diffFileIdx = idx;
+		}
 	}
 
 	dispatchTaskboardSlash(input: string): Promise<boolean> {
@@ -2017,6 +2046,16 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return;
 		}
 
+		if (this.taskboardHub.isDiffReviewActive()) {
+			this.resetCursorBlink();
+			this.taskboardHub.handleKey(data);
+			if (!this.taskboardHub.isDiffReviewActive()) {
+				this.syncDiffFileIndexFromReview();
+			}
+			this.tui.requestRender();
+			return;
+		}
+
 		if (this.forkModalOpen) {
 			this.resetCursorBlink();
 			this.handleForkModalInput(data, ch);
@@ -2166,20 +2205,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.openQuickJump();
 			return;
 		}
-		if (
-			this.outputTab === "diff" &&
-			(this.activeFocus === "output" || this.zenMode)
-		) {
-			if (this.taskboardHub.isDiffReviewActive()) {
-				if (this.taskboardHub.handleKey(data)) {
-					this.tui.requestRender();
-					return;
-				}
-			} else if (data === "R") {
-				this.toggleDiffReviewMode();
-				return;
-			}
-		}
+
 		if (ch === "z" || ch === "q") {
 			this.callbacks.onToggleZen();
 			return;
@@ -3209,13 +3235,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					return;
 				}
 				if (matchesKey(data, "enter")) {
-					this.diffSubFocus = "diff";
-					this.tui.requestRender();
+					const files = this.getActiveDiffFilesForReview();
+					const selected = files[this.diffFileIdx];
+					if (selected) {
+						this.openDiffReviewMode(selected.path);
+					} else {
+						this.diffSubFocus = "diff";
+						this.tui.requestRender();
+					}
 					return;
 				}
 				return;
 			}
 
+			if (matchesKey(data, "enter")) {
+				const files = this.getActiveDiffFilesForReview();
+				const selected = files[this.diffFileIdx];
+				if (selected) {
+					this.openDiffReviewMode(selected.path);
+					return;
+				}
+			}
 			if (matchesKey(data, "escape")) {
 				this.diffSubFocus = "files";
 				this.tui.requestRender();
@@ -3846,11 +3886,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			return { handled: true, render: handled };
 		}
 
-		if (this.outputTab === "diff" && this.taskboardHub.isDiffReviewActive()) {
-			if (this.taskboardHub.handleMouse(event)) {
-				this.panelSelection = undefined;
-				return { handled: true, render: true };
+		if (this.taskboardHub.isDiffReviewActive()) {
+			this.panelSelection = undefined;
+			const handled = this.taskboardHub.handleMouse(event);
+			if (!this.taskboardHub.isDiffReviewActive()) {
+				this.syncDiffFileIndexFromReview();
 			}
+			return { handled: true, render: handled };
 		}
 
 		if (event.type === "wheel") {
@@ -4759,6 +4801,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				const hasBlinkingModalInput =
 					this.presetsModal.isOpen() ||
 					this.taskboardHub.isAnyModalOpen() ||
+					(this.taskboardHub.isDiffReviewActive() && Boolean(this.taskboardHub.diffReview.getState().composer?.active)) ||
 					this.threadPickerOpen ||
 					this.forkModalOpen ||
 					this.quickJumpOpen ||
@@ -4768,6 +4811,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					this.presetsModal.composite(screen, safeWidth, termHeight, this.cursorBlinkVisible);
 				} else if (this.taskboardHub.isAnyModalOpen()) {
 					this.taskboardHub.compositeActiveModal(screen, safeWidth, termHeight);
+				} else if (this.taskboardHub.isDiffReviewActive()) {
+					this.hitRegions = [];
+					return this.taskboardHub.renderFullScreenDiffReview(
+						this.getActiveDiffFilesForReview(),
+						safeWidth,
+						termHeight,
+					);
 				} else if (this.threadPickerOpen) {
 					compositeThreadPickerModal({
 						screen,
@@ -6226,19 +6276,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				getAllChangedFiles(this.checkpoints, meta.git, meta.cwd);
 			const ckptFiles =
 				precomputedDiffs?.ckptFiles ?? getCheckpointDiffFiles(selectedCkpt, meta.cwd, meta.git);
-			if (this.taskboardHub.isDiffReviewActive()) {
-				const activeFiles = this.diffScope === "checkpoint" ? ckptFiles : allFiles;
-				const review = this.taskboardHub.renderDiffReview(
-					activeFiles,
-					width,
-					height,
-					startX,
-					startY,
-				);
-				this.lastOutputViewportHeight = height;
-				this.diffListBounds = undefined;
-				return review.lines;
-			}
 			const res = renderDiffViewport({
 				startX,
 				startY,

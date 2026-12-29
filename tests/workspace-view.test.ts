@@ -601,23 +601,34 @@ test("Diff tab defaults to the currently selected checkpoint and supports toggli
 	assert.ok(betaPlain.includes("+export const beta = true;"));
 	assert.equal(betaPlain.includes("+const alpha = 2;"), false);
 
-	// Move to gamma-untracked.ts with j, then press Enter -> focuses right Diff panel!
+	// Move to gamma-untracked.ts with j, then press Enter -> opens full-screen split Diff Review on gamma-untracked.ts!
 	view.handleInput("j");
 	const gammaPlain = stripAnsi(view.render(130).join("\n"));
 	assert.ok(gammaPlain.includes("+export const gamma = 42;"));
 
-	view.handleInput("\r"); // Enter -> focus right diff sub-panel
-	assert.equal(view.getDiffSubFocus(), "diff");
-	view.handleInput("j"); // while focused on diff, j scrolls diff (does NOT change file!)
-	const stillGamma = stripAnsi(view.render(130).join("\n"));
-	assert.ok(stillGamma.includes("+export const gamma = 42;"));
+	view.handleInput("\r"); // Enter -> full-screen split Diff Review on gamma-untracked.ts
+	assert.equal(view.taskboardHub.isDiffReviewActive(), true);
+	const reviewGamma = stripAnsi(view.render(130).join("\n"));
+	assert.ok(reviewGamma.includes("src/gamma-untracked.ts"), "Review must open directly on the selected file");
+	assert.ok(reviewGamma.includes("OLD (before)") && reviewGamma.includes("NEW (after)"), "Review must render side-by-side split diff");
+	assert.equal(reviewGamma.includes("[2] Checkpoints"), false, "Review must take over the entire screen");
+	assert.ok(reviewGamma.includes("export const gamma = 42;"));
 
-	// Press Esc -> returns focus to left Files panel, where k selects beta.ts again!
+	// Press Esc -> exits full-screen Review back to Diff files list, where k selects beta.ts and Enter opens beta.ts!
 	view.handleInput("\x1b"); // Escape
+	assert.equal(view.taskboardHub.isDiffReviewActive(), false);
 	assert.equal(view.getDiffSubFocus(), "files");
 	view.handleInput("k");
 	const backBetaPlain = stripAnsi(view.render(130).join("\n"));
 	assert.ok(backBetaPlain.includes("+export const beta = true;"));
+
+	view.handleInput("\r"); // Enter on beta.ts opens Review on beta.ts (NOT stuck on gamma-untracked.ts!)
+	assert.equal(view.taskboardHub.isDiffReviewActive(), true);
+	const reviewBeta = stripAnsi(view.render(130).join("\n"));
+	assert.ok(reviewBeta.includes("src/beta.ts"), "Re-entering Review on a different file must open that file");
+	assert.equal(reviewBeta.includes("src/gamma-untracked.ts"), false);
+	view.handleInput("\x1b");
+	assert.equal(view.taskboardHub.isDiffReviewActive(), false);
 });
 
 test("Shift+[ and Shift+] resize outer sidebar and Diff split panels, and Shift+J/K scroll full pages including hold repeats", () => {
@@ -2712,7 +2723,7 @@ test("TaskboardHub integration: Ctrl+P opens View Switcher & Esc closes cleanly"
 	}
 });
 
-test("TaskboardHub integration: R in [4] Diff enters Diff Review mode, adds comment, and S submits via onSubmitPrompt", () => {
+test("TaskboardHub integration: Enter on a file in [4] Diff enters full-screen split Diff Review (R unbound), adds comment, and S submits", () => {
 	const { view, getSubmitted } = makeHarness(132, 34);
 	try {
 		view.handleInput("4"); // focus output
@@ -2720,14 +2731,18 @@ test("TaskboardHub integration: R in [4] Diff enters Diff Review mode, adds comm
 		view.render(132);
 		assert.equal(view.taskboardHub.isDiffReviewActive(), false);
 
-		// Press R in [4] Diff to enter Diff Review mode
+		// Pressing R does NOT enter Diff Review anymore
 		view.handleInput("R");
+		assert.equal(view.taskboardHub.isDiffReviewActive(), false, "R must no longer enter Diff Review");
+
+		// Pressing Enter on the selected file enters full-screen split Diff Review
+		view.handleInput("\r");
 		assert.equal(view.taskboardHub.isDiffReviewActive(), true);
-		const reviewFrame = stripAnsi(view.render(132).join("\n"));
-		assert.ok(
-			reviewFrame.includes("comment") || reviewFrame.includes("Review") || reviewFrame.includes("fuzzy-commands.ts"),
-			"Diff Review viewport should render when active",
-		);
+		const reviewLines = view.render(132);
+		assert.equal(reviewLines.length, 34, "Full-screen Diff Review must fill full terminal height");
+		const reviewFrame = stripAnsi(reviewLines.join("\n"));
+		assert.ok(reviewFrame.includes("OLD (before)") && reviewFrame.includes("NEW (after)"), "Full-screen review must render split diff columns");
+		assert.equal(reviewFrame.includes("[2] Checkpoints"), false, "Full-screen review must take over the entire screen");
 
 		// Add a comment on the current line and submit with S
 		view.handleInput("c");

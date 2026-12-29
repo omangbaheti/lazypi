@@ -54,6 +54,7 @@ export interface TaskboardHubDeps {
 	isNavMode?: () => boolean;
 	isDiffFocused?: () => boolean;
 	getDiffFiles?: () => FileDiffRecord[];
+	getSelectedDiffFile?: () => number | string | undefined;
 	orgKanbanOptions?: OrgKanbanOptions;
 	quotaOptions?: QuotaModalOptions;
 	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
@@ -208,42 +209,53 @@ export class TaskboardHub {
 		this.setActiveModal("quota", "Quota");
 	}
 
-	public toggleDiffReview(files?: FileDiffRecord[]): boolean {
+	public openDiffReview(files?: FileDiffRecord[], selectedFile?: number | string): boolean {
 		const nextFiles = files ?? this.deps.getDiffFiles?.();
+		const target = selectedFile ?? this.deps.getSelectedDiffFile?.();
 		if (nextFiles) {
-			this.diffReview.setFiles(nextFiles);
+			this.diffReview.setFiles(nextFiles, target);
+		} else if (target !== undefined) {
+			this.diffReview.selectFile(target);
 		}
-		const active = this.diffReview.toggleActive();
-		if (active) {
-			this.overlayHost.setOutputMode({
-				id: "diff-review",
-				title: "Review",
-				badge: "Review",
-				onExit: () => {
-					if (this.exitingDiffReview) return;
-					this.exitingDiffReview = true;
-					try {
-						if (this.diffReview.getState().active) {
-							this.diffReview.setActive(false);
-							this.deps.onDiffReviewToggled?.(false);
-							this.deps.onRequestRender?.();
-						}
-					} finally {
-						this.exitingDiffReview = false;
+		this.closeAllModals();
+		this.diffReview.setActive(true);
+		this.overlayHost.setOutputMode({
+			id: "diff-review",
+			title: "Review",
+			badge: "Review",
+			onExit: () => {
+				if (this.exitingDiffReview) return;
+				this.exitingDiffReview = true;
+				try {
+					if (this.diffReview.getState().active) {
+						this.diffReview.setActive(false);
+						this.deps.onDiffReviewToggled?.(false);
+						this.deps.onRequestRender?.();
 					}
-				},
-			});
-		} else {
+				} finally {
+					this.exitingDiffReview = false;
+				}
+			},
+		});
+		this.deps.onDiffReviewToggled?.(true);
+		this.deps.onRequestRender?.();
+		return true;
+	}
+
+	public toggleDiffReview(files?: FileDiffRecord[], selectedFile?: number | string): boolean {
+		if (this.diffReview.getState().active) {
+			this.diffReview.setActive(false);
 			this.exitingDiffReview = true;
 			try {
 				this.overlayHost.clearOutputMode();
 			} finally {
 				this.exitingDiffReview = false;
 			}
+			this.deps.onDiffReviewToggled?.(false);
+			this.deps.onRequestRender?.();
+			return false;
 		}
-		this.deps.onDiffReviewToggled?.(active);
-		this.deps.onRequestRender?.();
-		return active;
+		return this.openDiffReview(files, selectedFile);
 	}
 
 	public async applyPresetByCommand(args?: string): Promise<boolean> {
@@ -395,8 +407,8 @@ export class TaskboardHub {
 			return true;
 		}
 
-		// Diff Review mode key routing when [4] Diff is focused
-		if (this.isDiffReviewActive() && (this.deps.isDiffFocused?.() ?? true)) {
+		// Full-screen Diff Review mode key routing (consumes all keys while active)
+		if (this.isDiffReviewActive()) {
 			const action = this.diffReview.handleKey(data);
 			if (action.type === "submit_batch") {
 				this.submitDiffReviewBatch(
@@ -420,8 +432,8 @@ export class TaskboardHub {
 			}
 			if (action.type !== "none") {
 				this.deps.onRequestRender?.();
-				return true;
 			}
+			return true;
 		}
 
 		return false;
@@ -470,40 +482,46 @@ export class TaskboardHub {
 			}
 		}
 
-		// Diff Review hit-testing when active
-		if (
-			this.isDiffReviewActive() &&
-			event.type === "press" &&
-			event.button === "left"
-		) {
-			for (let i = this.lastDiffReviewHitRegions.length - 1; i >= 0; i--) {
-				const r = this.lastDiffReviewHitRegions[i]!;
-				if (
-					event.x >= r.x &&
-					event.x < r.x + r.width &&
-					event.y >= r.y &&
-					event.y < r.y + r.height
-				) {
-					const action = this.diffReview.handleHitAction(r);
-					if (action.type === "submit_batch") {
-						this.submitDiffReviewBatch(
-							action.prompt,
-							action.comments.map((c) => c.id),
-						);
-					} else if (action.type === "exit_review") {
-						this.diffReview.setActive(false);
-						this.exitingDiffReview = true;
-						try {
-							this.overlayHost.clearOutputMode();
-						} finally {
-							this.exitingDiffReview = false;
+		// Full-screen Diff Review mouse handling when active (consumes all events)
+		if (this.isDiffReviewActive()) {
+			if (event.type === "wheel") {
+				const delta = event.wheelDelta ?? 0;
+				if (delta < 0) this.diffReview.prevLine();
+				else if (delta > 0) this.diffReview.nextLine();
+				this.deps.onRequestRender?.();
+				return true;
+			}
+			if (event.type === "press" && event.button === "left") {
+				for (let i = this.lastDiffReviewHitRegions.length - 1; i >= 0; i--) {
+					const r = this.lastDiffReviewHitRegions[i]!;
+					if (
+						event.x >= r.x &&
+						event.x < r.x + r.width &&
+						event.y >= r.y &&
+						event.y < r.y + r.height
+					) {
+						const action = this.diffReview.handleHitAction(r);
+						if (action.type === "submit_batch") {
+							this.submitDiffReviewBatch(
+								action.prompt,
+								action.comments.map((c) => c.id),
+							);
+						} else if (action.type === "exit_review") {
+							this.diffReview.setActive(false);
+							this.exitingDiffReview = true;
+							try {
+								this.overlayHost.clearOutputMode();
+							} finally {
+								this.exitingDiffReview = false;
+							}
+							this.deps.onDiffReviewToggled?.(false);
 						}
-						this.deps.onDiffReviewToggled?.(false);
+						this.deps.onRequestRender?.();
+						return true;
 					}
-					this.deps.onRequestRender?.();
-					return true;
 				}
 			}
+			return true;
 		}
 
 		return false;
@@ -563,10 +581,24 @@ export class TaskboardHub {
 			height,
 			xOffset: startX,
 			yOffset: startY,
-			focused: this.deps.isDiffFocused?.() ?? true,
+			focused: true,
+			layout: "auto",
 		});
 		this.lastDiffReviewHitRegions = result.hitRegions;
 		return result;
+	}
+
+	public renderFullScreenDiffReview(
+		files: FileDiffRecord[],
+		width: number,
+		height: number,
+	): string[] {
+		const res = this.renderDiffReview(files, width, height, 0, 0);
+		const lines = res.lines.map((l) => stripForcedBg(sanitizeTerminalLine(l)));
+		while (lines.length < height) {
+			lines.push(" ".repeat(Math.max(0, width)));
+		}
+		return lines.slice(0, height);
 	}
 
 	public getStatusBarExtras(maxWidth: number): string {
