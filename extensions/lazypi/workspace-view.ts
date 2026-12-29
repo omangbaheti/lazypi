@@ -71,6 +71,8 @@ import {
 import type { InPlacePresetManager, PresetSessionAdapter } from "./preset-apply.ts";
 import { PresetsModalController, type PresetsModalDeps } from "./presets-modal.ts";
 import type { ProviderQuotaSnapshot } from "./quota-tracker.ts";
+import { formatActiveFiveHourQuotaBar } from "./quota-view.ts";
+import { applyDiffRowBg, resolveDiffHighlightBg } from "./raw-highlight.ts";
 import { TaskboardHub } from "./taskboard-hub.ts";
 import { SubagentPresetStore } from "./presets-store.ts";
 import {
@@ -1333,6 +1335,15 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return this.outputTab === "transcript" || this.outputTab === "raw";
 	}
 
+	private hasOutputLineCursor(): boolean {
+		return (
+			this.outputTab === "transcript" ||
+			this.outputTab === "raw" ||
+			this.outputTab === "tools" ||
+			this.outputTab === "thinking"
+		);
+	}
+
 	private selectCheckpointById(id: string): void {
 		const ckpt = this.checkpoints.getById(id);
 		if (!ckpt) return;
@@ -1575,7 +1586,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			0,
 			Math.min(this.lastOutputMaxScroll, this.outputScroll + delta),
 		);
-		if (this.isTranscriptView()) {
+		if (this.hasOutputLineCursor()) {
 			if (moveCursor) {
 				this.transcriptCursor = Math.max(0, Math.min(maxIdx, this.transcriptCursor + delta));
 			}
@@ -3331,25 +3342,25 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		// ── Transcript / Raw / Tools / Thinking navigation ────────────────────
-		const transcriptMode = this.isTranscriptView();
+		const hasCursor = this.hasOutputLineCursor();
 		if (shiftJCount > 0) {
-			this.scrollOutputBy(fullPageStep * shiftJCount, transcriptMode);
+			this.scrollOutputBy(fullPageStep * shiftJCount, hasCursor);
 			this.tui.requestRender();
 			return;
 		}
 		if (shiftKCount > 0) {
-			this.scrollOutputBy(-fullPageStep * shiftKCount, transcriptMode);
+			this.scrollOutputBy(-fullPageStep * shiftKCount, hasCursor);
 			this.tui.requestRender();
 			return;
 		}
 		if (lowerJCount > 0) {
-			if (transcriptMode) this.moveTranscriptCursor(lowerJCount);
+			if (hasCursor) this.moveTranscriptCursor(lowerJCount);
 			else this.scrollOutputBy(lowerJCount);
 			this.tui.requestRender();
 			return;
 		}
 		if (lowerKCount > 0) {
-			if (transcriptMode) this.moveTranscriptCursor(-lowerKCount);
+			if (hasCursor) this.moveTranscriptCursor(-lowerKCount);
 			else this.scrollOutputBy(-lowerKCount);
 			this.tui.requestRender();
 			return;
@@ -3357,7 +3368,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) {
 			this.scrollOutputBy(
 				Math.max(4, Math.floor(this.lastOutputViewportHeight / 2)),
-				transcriptMode,
+				hasCursor,
 			);
 			this.tui.requestRender();
 			return;
@@ -3365,7 +3376,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) {
 			this.scrollOutputBy(
 				-Math.max(4, Math.floor(this.lastOutputViewportHeight / 2)),
-				transcriptMode,
+				hasCursor,
 			);
 			this.tui.requestRender();
 			return;
@@ -6245,7 +6256,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			? `${previewFooterGlyph} ${forkPreview.node.name}`
 			: (this.selectedCheckpointId ?? selectedCkpt?.id ?? "");
 		const cursorBottomTag =
-			this.isTranscriptView() && this.lastOutputTotalLines > 0
+			this.hasOutputLineCursor() && this.lastOutputTotalLines > 0
 				? `L${this.transcriptCursor + 1}/${this.lastOutputTotalLines}`
 				: undefined;
 		const baseMeta = [ckptLabel, cursorBottomTag].filter(Boolean).join(" · ");
@@ -6434,6 +6445,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		const isTranscript = this.isTranscriptView();
+		const hasCursor = this.hasOutputLineCursor();
 		this.lastTranscriptLines = this.outputTab === "transcript" ? rawContentLines : [];
 		this.lastPreviewCheckpoints = forkPreview?.checkpoints;
 		this.lastOutputTotalLines = allCheckpoints.length > 0 ? rawContentLines.length : 0;
@@ -6460,8 +6472,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			}
 		} else if (this.outputTab === "thinking" && this.followLive && selectedCkpt?.streaming) {
 			this.outputScroll = maxScroll;
+			this.transcriptCursor = maxLineIdx;
 		} else {
 			this.outputScroll = Math.max(0, Math.min(maxScroll, this.outputScroll));
+			if (hasCursor) {
+				this.transcriptCursor = Math.max(0, Math.min(maxLineIdx, this.transcriptCursor));
+			}
 		}
 
 		const cursorFocused = this.zenMode || this.activeFocus === "output";
@@ -6470,9 +6486,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const lineIdx = this.outputScroll + r;
 			const entry = rawContentLines[lineIdx];
 			const isCursorLine =
-				isTranscript && allCheckpoints.length > 0 && entry !== undefined && lineIdx === this.transcriptCursor;
+				hasCursor && allCheckpoints.length > 0 && entry !== undefined && lineIdx === this.transcriptCursor;
 			const renderedLine = isCursorLine
-				? this.applyTranscriptCursorMarker(entry.line, width, cursorFocused)
+				? this.applyOutputCursorHighlight(entry.line, width, cursorFocused)
 				: padRight(entry?.line ?? "", width);
 			out.push(renderedLine);
 			if (entry?.toolIndex !== undefined && entry.toolToggleRow !== false) {
@@ -6491,7 +6507,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						},
 					});
 				}
-			} else if (isTranscript && allCheckpoints.length > 0 && entry !== undefined) {
+			} else if (hasCursor && allCheckpoints.length > 0 && entry !== undefined) {
 				this.hitRegions.push({
 					x: startX,
 					y: startY + r,
@@ -6507,18 +6523,11 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return out;
 	}
 
-	private applyTranscriptCursorMarker(line: string, width: number, focused: boolean): string {
-		const caret = getGlyphs().caretRight;
-		const marker = focused
-			? paint(caret, PALETTE.accent, PALETTE.bold)
-			: paint(caret, PALETTE.inkMuted);
-		if (line.startsWith(" ")) {
-			return padRight(`${marker}${line.slice(1)}`, width);
-		}
-		if (!line) {
-			return padRight(marker, width);
-		}
-		return padRight(`${marker}${line}`, width);
+	private applyOutputCursorHighlight(line: string, width: number, focused: boolean): string {
+		const padded = padRight(line, width);
+		if (!focused) return padded;
+		const { cursorBg } = resolveDiffHighlightBg(this.theme);
+		return applyDiffRowBg(padded, cursorBg);
 	}
 
 	private buildNavInstructions(

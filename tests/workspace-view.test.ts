@@ -9,6 +9,7 @@ import { CheckpointStore } from "../extensions/lazypi/checkpoints.ts";
 import { renderContextTreemapViewport } from "../extensions/lazypi/context-treemap.ts";
 import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
 import { PromptInput } from "../extensions/lazypi/prompt-input.ts";
+import { DEFAULT_DIFF_CURSOR_BG } from "../extensions/lazypi/raw-highlight.ts";
 import {
 	LazyPiWorkspaceView,
 	parseContextPercentFromMeta,
@@ -1327,14 +1328,17 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 	try {
 		const cleanScreen = stripAnsi(view.render(130).join("\n"));
 		assert.ok(cleanScreen.includes("Raw"), "5th tab Raw should be visible in [4]");
-		assert.ok(cleanScreen.includes("▸"), "Transcript should render a visible line cursor");
 		assert.ok(cleanScreen.includes("Prompt line 6"));
 		assert.equal(cleanScreen.includes("Prompt line 10"), false, "Clean Transcript truncates prompt after 6 lines");
 		assert.equal(cleanScreen.includes("Deep reasoning step A"), false);
 
 		view.focusPane("output");
 		view.handleInput("g");
-		view.render(130);
+		const focusedTranscriptRaw = view.render(130).join("\n");
+		assert.ok(
+			focusedTranscriptRaw.includes(DEFAULT_DIFF_CURSOR_BG),
+			"Focused Transcript should render review-style row highlight instead of arrow cursor",
+		);
 		assert.equal(view.getTranscriptCursor(), 0);
 		assert.equal(view.getSelectedCheckpointId(), "c01");
 		view.handleInput("j");
@@ -1346,8 +1350,12 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 		view.handleInput("r");
 		assert.equal(view.getOutputTab(), "raw");
 		view.handleInput("g");
-		const rawTop = stripAnsi(view.render(130).join("\n"));
-		assert.ok(rawTop.includes("▸"), "Raw view should also render a visible line cursor");
+		const rawTopAnsi = view.render(130).join("\n");
+		const rawTop = stripAnsi(rawTopAnsi);
+		assert.ok(
+			rawTopAnsi.includes(DEFAULT_DIFF_CURSOR_BG),
+			"Focused Raw view should render review-style row highlight instead of arrow cursor",
+		);
 		assert.ok(rawTop.includes("Prompt line 10"), "Raw view must show full untruncated user prompt");
 		assert.ok(rawTop.includes("◆ Thinking") && rawTop.includes("Deep reasoning step B"));
 		assert.ok(rawTop.includes("echo raw-arg-check"), "Raw view must show tool arguments");
@@ -1381,6 +1389,19 @@ test("Raw tab displays full untruncated prompts, thinking, tool args & outputs, 
 		view.handleInput("y");
 		assert.equal(copied.length, 1);
 		assert.ok(copied[0]!.includes("THINKING:") && copied[0]!.includes("Tool out line 50"));
+
+		// Tools tab also supports movable cursor with review-style row highlight
+		view.handleInput("r"); // back to transcript
+		view.handleInput("]"); // diff
+		view.handleInput("]"); // tools
+		assert.equal(view.getOutputTab(), "tools");
+		const toolsTopAnsi = view.render(130).join("\n");
+		assert.ok(
+			toolsTopAnsi.includes(DEFAULT_DIFF_CURSOR_BG),
+			"Focused Tools tab should render review-style row highlight",
+		);
+		view.handleInput("j");
+		assert.equal(view.getTranscriptCursor(), 1, "j in Tools tab should move line cursor");
 
 		view.handleInput("Q");
 		assert.equal(disableCalls, 1);
