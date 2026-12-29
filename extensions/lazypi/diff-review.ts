@@ -746,7 +746,7 @@ export class DiffReviewController {
 		const snippet = slice
 			.map((l) => {
 				const prefix = l.kind === "add" ? "+" : l.kind === "del" ? "-" : " ";
-				return `${prefix}${l.text}`;
+				return `${prefix}${stripLeadingDiffSigil(l.text, l.kind)}`;
 			})
 			.join("\n");
 
@@ -1098,6 +1098,17 @@ function sanitizeUntrusted(text: string): string {
 	return stripForcedBg(sanitizeTerminalLine(text));
 }
 
+/**
+ * Strips a single leading unified-diff sigil (+ / - / space) if already present
+ * (git.ts stores raw diff lines with their prefix attached) so we never render "+ +" or "- -".
+ */
+function stripLeadingDiffSigil(text: string, kind: "add" | "del" | "ctx"): string {
+	if (kind === "add" && text.startsWith("+")) return text.slice(1);
+	if (kind === "del" && text.startsWith("-")) return text.slice(1);
+	if (kind === "ctx" && text.startsWith(" ")) return text.slice(1);
+	return text;
+}
+
 function formatLineNumber(n: number | undefined, width: number): string {
 	return n === undefined ? " ".repeat(width) : String(n).padStart(width, " ");
 }
@@ -1365,37 +1376,35 @@ export function renderDiffReviewViewport(
 			side: "left" | "right",
 			halfW: number,
 			codeW: number,
-			isCursorRow: boolean,
-			isSelectedRow: boolean,
+			isHighlightedRow: boolean,
 		): string => {
 			if (!line) {
-				return isSelectedRow ? " ".repeat(halfW) : padRight(paint("·".repeat(Math.min(2, halfW)), PALETTE.border), halfW);
+				return isHighlightedRow ? " ".repeat(halfW) : padRight(paint("·".repeat(Math.min(2, halfW)), PALETTE.border), halfW);
 			}
 			const lineNo = side === "left" ? line.oldLine : line.newLine;
+			const numStr = formatLineNumber(lineNo, numW);
 			const marker = line.kind === "del" ? "-" : line.kind === "add" ? "+" : " ";
-			const cursorMark = isCursorRow ? glyphs.caretRight : " ";
-			const gutter = `${formatLineNumber(lineNo, numW)}${cursorMark}${marker} `;
-			const safeCode = sanitizeUntrusted(line.text);
+			const safeCode = sanitizeUntrusted(stripLeadingDiffSigil(line.text, line.kind));
 			const clipped = truncateToWidth(safeCode, codeW, "…");
-			if (isSelectedRow) {
-				return padRight(truncateToWidth(`${gutter}${clipped}`, halfW, ""), halfW);
+			if (isHighlightedRow) {
+				return padRight(truncateToWidth(`${numStr} ${marker} ${clipped}`, halfW, ""), halfW);
 			}
-			const gutterStyled = isCursorRow
-				? paint(gutter, PALETTE.accent, PALETTE.bold)
-				: paint(gutter, PALETTE.inkMuted);
+			const numStyled = paint(numStr, PALETTE.inkMuted);
 			const codeColor =
 				line.kind === "add" ? PALETTE.success : line.kind === "del" ? PALETTE.danger : PALETTE.ink;
+			const markerStyled = line.kind === "ctx" ? " " : paint(marker, codeColor);
 			const codeStyled = paint(clipped, codeColor);
-			return padRight(truncateToWidth(`${gutterStyled}${codeStyled}`, halfW, ""), halfW);
+			return padRight(truncateToWidth(`${numStyled} ${markerStyled} ${codeStyled}`, halfW, ""), halfW);
 		};
 
 		for (const row of splitRows) {
 			const isSelected = selStart !== -1 && row.lineIndices.some((idx) => idx >= selStart && idx <= selEnd);
 			const isCursor = row.lineIndices.includes(state.lineCursor);
+			const isHighlighted = isSelected || isCursor;
 			if (isCursor) cursorBodyRow = bodyRows.length;
-			const leftHalf = formatSplitHalf(row.left, "left", leftW, leftCodeW, isCursor, isSelected);
-			const rightHalf = formatSplitHalf(row.right, "right", rightW, rightCodeW, isCursor, isSelected);
-			const combined = isSelected
+			const leftHalf = formatSplitHalf(row.left, "left", leftW, leftCodeW, isHighlighted);
+			const rightHalf = formatSplitHalf(row.right, "right", rightW, rightCodeW, isHighlighted);
+			const combined = isHighlighted
 				? paintSelectedRow(padRight(truncateToWidth(`${leftHalf} ${glyphs.leftBarThin} ${rightHalf}`, innerWidth, ""), innerWidth))
 				: padRight(truncateToWidth(`${leftHalf}${div}${rightHalf}`, innerWidth, ""), innerWidth);
 			bodyRows.push({
@@ -1405,29 +1414,31 @@ export function renderDiffReviewViewport(
 		}
 	} else {
 		const compactGutter = innerWidth < 46;
-		const gutterW = compactGutter ? numW + 2 : numW * 2 + 3;
+		const gutterW = compactGutter ? numW + 3 : numW * 2 + 4;
 		const codeW = Math.max(1, innerWidth - gutterW);
 
 		for (const line of currentHunk.lines) {
 			const isSelected = selStart !== -1 && line.lineIndex >= selStart && line.lineIndex <= selEnd;
 			const isCursor = line.lineIndex === state.lineCursor;
+			const isHighlighted = isSelected || isCursor;
 			if (isCursor) cursorBodyRow = bodyRows.length;
 			const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-			const gutter = compactGutter
-				? `${formatLineNumber(line.newLine ?? line.oldLine, numW)} ${prefix}`
-				: `${formatLineNumber(line.oldLine, numW)} ${formatLineNumber(line.newLine, numW)} ${prefix}`;
+			const nums = compactGutter
+				? formatLineNumber(line.newLine ?? line.oldLine, numW)
+				: `${formatLineNumber(line.oldLine, numW)} ${formatLineNumber(line.newLine, numW)}`;
 
-			const safeLineText = sanitizeUntrusted(line.text);
+			const safeLineText = sanitizeUntrusted(stripLeadingDiffSigil(line.text, line.kind));
 			const clippedCode = truncateToWidth(safeLineText, codeW, "…");
 			let rendered: string;
-			if (isSelected) {
-				rendered = paintSelectedRow(padRight(truncateToWidth(`${gutter}${clippedCode}`, innerWidth, ""), innerWidth));
+			if (isHighlighted) {
+				rendered = paintSelectedRow(padRight(truncateToWidth(`${nums} ${prefix} ${clippedCode}`, innerWidth, ""), innerWidth));
 			} else {
-				const gutterStyled = paint(gutter, isCursor ? PALETTE.accent : PALETTE.inkMuted);
+				const numStyled = paint(nums, PALETTE.inkMuted);
 				const codeColor =
 					line.kind === "add" ? PALETTE.success : line.kind === "del" ? PALETTE.danger : PALETTE.ink;
+				const prefixStyled = line.kind === "ctx" ? " " : paint(prefix, codeColor);
 				const codeStyled = paint(clippedCode, codeColor);
-				rendered = padRight(truncateToWidth(`${gutterStyled}${codeStyled}`, innerWidth, ""), innerWidth);
+				rendered = padRight(truncateToWidth(`${numStyled} ${prefixStyled} ${codeStyled}`, innerWidth, ""), innerWidth);
 			}
 
 			bodyRows.push({

@@ -663,4 +663,46 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		assert.equal(exitAction.type, "exit_review");
 		assert.equal(ctrl.getState().active, false);
 	});
+
+
+	it("strips duplicate leading diff sigils and omits redundant cursor arrows in split & unified modes", () => {
+		const ctrl = new DiffReviewController([
+			{
+				path: "src/clean.ts",
+				status: "M",
+				added: 2,
+				removed: 1,
+				lines: [
+					{ kind: "hunk", text: "@@ -1,2 +1,3 @@" },
+					{ kind: "ctx", lineNo: 1, text: " const a = 1;" },
+					{ kind: "del", lineNo: 2, text: "-const oldVal = 2;" },
+					{ kind: "add", lineNo: 2, text: "+const newVal = 3;" },
+					{ kind: "add", lineNo: 3, text: "+const extra = 4;" },
+				],
+			},
+		]);
+
+		// Split mode: active cursor row highlighted via inverse SGR, no ▸ arrow, no "+ +" or "- -"
+		const splitRes = renderDiffReviewViewport({ controller: ctrl, width: 110, height: 14 });
+		const splitPlain = splitRes.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
+		assert.equal(splitPlain.includes("▸"), false, "Split diff gutter must not render redundant ▸ cursor arrow");
+		assert.equal(splitPlain.includes("+ +"), false, "Split diff must not duplicate + sigil");
+		assert.equal(splitPlain.includes("- -"), false, "Split diff must not duplicate - sigil");
+		assert.ok(splitPlain.includes("2 + const newVal = 3;"), `Expected clean "2 + const newVal = 3;" in:\n${splitPlain}`);
+		assert.ok(splitPlain.includes("2 - const oldVal = 2;"), `Expected clean "2 - const oldVal = 2;" in:\n${splitPlain}`);
+		assert.ok(splitRes.lines.some((l) => l.includes("\x1b[7m")), "Active cursor line must be highlighted");
+
+		// Unified mode: same clean gutter with no duplicate sigils
+		const uniRes = renderDiffReviewViewport({ controller: ctrl, width: 60, height: 14, layout: "unified" });
+		const uniPlain = uniRes.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
+		assert.equal(uniPlain.includes("+ +"), false, "Unified diff must not duplicate + sigil");
+		assert.equal(uniPlain.includes("- -"), false, "Unified diff must not duplicate - sigil");
+		assert.ok(uniPlain.includes("+ const newVal = 3;"));
+
+		// Batch snippet also avoids "++"
+		const range = ctrl.getSelectedLineRange();
+		assert.ok(range);
+		assert.equal(range.snippet.includes("++"), false, "Batch snippet must not double-prefix ++");
+		assert.equal(range.snippet.includes("--"), false, "Batch snippet must not double-prefix --");
+	});
 });
