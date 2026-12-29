@@ -51,6 +51,7 @@ import {
 	createClaudeQuotaAdapter,
 	createCodexQuotaAdapter,
 	createGenericHeaderQuotaAdapter,
+	createOpenCodeGoQuotaAdapter,
 	QuotaTracker,
 } from "./quota-tracker.ts";
 import { buildContextTreemapSnapshot } from "./context-treemap.ts";
@@ -301,9 +302,13 @@ export default function lazypi(pi: ExtensionAPI): void {
 		adapters: [
 			createClaudeQuotaAdapter(),
 			createAntigravityQuotaAdapter(),
+			createOpenCodeGoQuotaAdapter(),
 			createCodexQuotaAdapter(),
 			createGenericHeaderQuotaAdapter(),
 		],
+		onUpdate: () => {
+			overlayTui?.requestRender();
+		},
 	});
 
 	const getCurrentPresetSessionState = (): PresetSessionState => {
@@ -2356,6 +2361,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 								return {
 									cwd: c?.cwd ?? process.cwd(),
 									cwdLabel: formatCwdLabel(c?.cwd ?? process.cwd()),
+									modelProvider: c?.model?.provider,
 									modelLabel: c?.model ? c.model.id : "no-model",
 									thinkingLevel: pi.getThinkingLevel(),
 									contextLabel: `ctx ${pct}`,
@@ -3106,7 +3112,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("message_start", async (event) => {
 		const msg = event.message as unknown as Record<string, unknown>;
 		if (msg?.role === "user") {
-			checkpoints.onUserPrompt(extractPlainMessageText(msg.content));
+			const ckpt = checkpoints.onUserPrompt(extractPlainMessageText(msg.content));
+			bindTurnGitBaseline(ckpt.id, lastCtx?.cwd);
 			view?.onNewTurnStarted();
 			updateZenStatusBar();
 		} else if (msg?.role === "assistant") {

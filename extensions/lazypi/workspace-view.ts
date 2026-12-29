@@ -264,9 +264,13 @@ export function parseContextPercentFromMeta(meta: {
 
 /**
  * Renders a compact visual context fill bar (e.g. `██░░░░░░ 25%` or `░░░░░░░░ 0%`)
- * color-coded green (<60%), amber (60–84%), red (>=85%), adapting cleanly to Unicode / WT / ASCII.
+ * color-coded amber/yellow (<85%) and red (>=85%), adapting cleanly to Unicode / WT / ASCII.
  */
-export function renderContextFillBar(percent: number | undefined, barWidth = 8): string {
+export function renderContextFillBar(
+	percent: number | undefined,
+	barWidth = 8,
+	padPercent = false,
+): string {
 	const g = getGlyphs();
 	const isAscii = g.waveOn === "#";
 	const fillChar = isAscii ? "#" : "█";
@@ -275,11 +279,11 @@ export function renderContextFillBar(percent: number | undefined, barWidth = 8):
 	const w = Math.max(4, barWidth);
 
 	if (percent === undefined || !Number.isFinite(percent)) {
-		return `${paint(emptyChar.repeat(w), PALETTE.border)} ${paint("—", PALETTE.inkMuted)}`;
+		const dash = padPercent ? "—   " : "—";
+		return `${paint(emptyChar.repeat(w), PALETTE.border)} ${paint(dash, PALETTE.inkMuted)}`;
 	}
 	const clamped = Math.max(0, Math.min(100, percent));
-	const fillColor =
-		clamped >= 85 ? PALETTE.danger : clamped >= 60 ? PALETTE.accent : PALETTE.success;
+	const fillColor = clamped >= 85 ? PALETTE.danger : PALETTE.accent;
 	const filledCells = Math.round((clamped / 100) * w);
 	let bar: string;
 	if (filledCells > 0) {
@@ -290,9 +294,9 @@ export function renderContextFillBar(percent: number | undefined, barWidth = 8):
 	} else {
 		bar = paint(emptyChar.repeat(w), PALETTE.border);
 	}
-	const pctColor =
-		clamped >= 85 ? PALETTE.danger : clamped >= 60 ? PALETTE.accent : PALETTE.inkMuted;
-	return `${bar} ${paint(`${Math.round(clamped)}%`, pctColor)}`;
+	const pctColor = clamped >= 85 ? PALETTE.danger : PALETTE.accent;
+	const pctStr = padPercent ? `${Math.round(clamped)}%`.padEnd(4, " ") : `${Math.round(clamped)}%`;
+	return `${bar} ${paint(pctStr, pctColor)}`;
 }
 
 const THREAD_FILTERS: readonly ThreadFilter[] = ["global", "project", "history"];
@@ -4411,6 +4415,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			case "open_quickjump":
 				this.openQuickJump();
 				return;
+			case "open_quota":
+				this.openQuotaModal();
+				return;
 		}
 	}
 
@@ -4678,10 +4685,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const liveDot = meta.awaitingUserAnswer
 				? ` ${paint(`● Awaiting answer${askHeaders}`, PALETTE.danger, PALETTE.bold)}`
 				: attnTag;
-			const mcpTotal = counts.totalMcpServers ?? 0;
-			const mcpEnabled = counts.enabledMcpServers ?? 0;
-			const mcpCompact = mcpTotal > 0 ? ` ${mcpEnabled}/${mcpTotal}m` : "";
-			const mcpWide = mcpTotal > 0 ? ` · ${mcpEnabled}/${mcpTotal} mcp` : "";
+
 			const dockedHeaders =
 				meta.askUserHeaders && meta.askUserHeaders.length > 0
 					? ` · ${meta.askUserHeaders.join(" · ")}`
@@ -4704,8 +4708,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							: urgentAlert
 								? `${urgentAlert} ${paint(`· ${cwdShort}${branchPart}`, PALETTE.inkMuted)}`
 								: safeWidth < 96
-									? `${paint(`${cwdShort}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills}s ${counts.enabledPlugins}/${counts.totalPlugins}p${mcpCompact}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
-									: `${paint(`${meta.cwdLabel}${branchPart}`, PALETTE.inkMuted)} · ${paint(`${counts.enabledSkills}/${counts.totalSkills} skills · ${counts.enabledPlugins}/${counts.totalPlugins} plugins${mcpWide}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
+									? `${paint(`${cwdShort}${branchPart}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`
+									: `${paint(`${meta.cwdLabel}${branchPart}${pendingTag}`, PALETTE.inkMuted)}${liveDot}`;
 			const dockedRight =
 				`${paint("scroll above", PALETTE.inkMuted)}${paint(" · ", PALETTE.border)}` +
 				`${paint("Ctrl+]", PALETTE.ink, PALETTE.bold)} ${paint("collapse", PALETTE.inkMuted)}${paint(" · ", PALETTE.border)}` +
@@ -4728,24 +4732,40 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				}
 			}
 			const ctxPercent = parseContextPercentFromMeta(meta);
-			const ctxBar = renderContextFillBar(ctxPercent, safeWidth < 76 ? 6 : 8);
+			const sharedBarWidth = safeWidth < 76 ? 6 : 8;
+			const ctxBar = renderContextFillBar(ctxPercent, sharedBarWidth, true);
+			const ctxLabelled = `${paint("ctx", PALETTE.inkMuted)} ${ctxBar}`;
 			const dotSep = paint(" · ", PALETTE.border);
-			const cacheSep = cacheBadge ? `${dotSep}${cacheBadge}` : "";
+			const cacheBeforeCtx = cacheBadge ? `${cacheBadge}${dotSep}` : "";
 			const rightMeta = dockedAboveOverlay
 				? dockedRight
 				: safeWidth < 56
-					? `${ctxBar}${cacheBadge ? ` ${cacheBadge}` : ""}`
+					? `${cacheBadge ? `${cacheBadge} ` : ""}${ctxBar}`
 					: safeWidth < 76
-						? `${ctxBar}${cacheSep}`
+						? `${cacheBeforeCtx}${ctxBar}`
 						: safeWidth < 96
-							? `${paint(meta.modelLabel, PALETTE.ink)}${dotSep}${ctxBar}${cacheSep}`
-							: `${paint(`${meta.modelLabel} (${meta.thinkingLevel})`, PALETTE.ink)}${dotSep}${ctxBar}${dotSep}${paint(meta.costLabel, PALETTE.ink)}${cacheSep}`;
+							? `${paint(meta.modelLabel, PALETTE.ink)}${dotSep}${cacheBeforeCtx}${ctxLabelled}`
+							: `${paint(`${meta.modelLabel} (${meta.thinkingLevel})`, PALETTE.ink)}${dotSep}${paint(meta.costLabel, PALETTE.ink)}${dotSep}${cacheBeforeCtx}${ctxLabelled}`;
 			if (!dockedAboveOverlay && visibleWidth(rightMeta) + 1 <= safeWidth) {
 				const rightEndX = safeWidth - 1;
-				// Make cache badge clickable -> Context tab
+				// Rightmost: Context fill bar (clickable -> Context tab)
+				const activeCtxToken = safeWidth >= 76 ? ctxLabelled : ctxBar;
+				const barW = visibleWidth(activeCtxToken);
+				const barX = rightEndX - barW;
+				if (barX >= 0) {
+					this.hitRegions.push({
+						x: barX,
+						y: statusY,
+						width: barW,
+						height: 1,
+						action: { type: "select_output_tab", tab: "context" },
+					});
+				}
+				// Immediately to the left of Context bar: cache badge (clickable -> Context tab)
 				if (cacheBadge) {
+					const sepW = safeWidth < 56 ? 1 : visibleWidth(dotSep);
 					const badgeW = visibleWidth(cacheBadge);
-					const badgeX = rightEndX - badgeW;
+					const badgeX = barX - sepW - badgeW;
 					if (badgeX >= 0) {
 						this.hitRegions.push({
 							x: badgeX,
@@ -4756,26 +4776,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						});
 					}
 				}
-				// Make context fill bar clickable -> Context tab
-				const barW = visibleWidth(ctxBar);
-				const trailingW =
-					safeWidth < 56
-						? cacheBadge
-							? 1 + visibleWidth(cacheBadge)
-							: 0
-						: safeWidth < 96
-							? visibleWidth(cacheSep)
-							: visibleWidth(`${dotSep}${paint(meta.costLabel, PALETTE.ink)}${cacheSep}`);
-				const barX = rightEndX - trailingW - barW;
-				if (barX >= 0) {
-					this.hitRegions.push({
-						x: barX,
-						y: statusY,
-						width: barW,
-						height: 1,
-						action: { type: "select_output_tab", tab: "context" },
-					});
-				}
 			}
 			bottomMetaLines.push(fillRow(` ${leftMeta}`, `${rightMeta} `, safeWidth));
 		}
@@ -4783,10 +4783,22 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const footerLines: string[] = [];
 		if (!dockedAboveOverlay) {
 			const footerY = promptStartY + promptLines.length + bottomMetaLines.length;
+			const quotaSnapshots = this.callbacks.getQuotaSnapshots?.() ?? [];
+			const sharedBarWidth = safeWidth < 76 ? 6 : 8;
+			const footerQuotaBar =
+				quotaSnapshots.length > 0 && safeWidth >= 68
+					? formatActiveFiveHourQuotaBar(quotaSnapshots, {
+							provider: meta.modelProvider,
+							modelId: meta.modelLabel,
+							barWidth: sharedBarWidth,
+							padPercent: true,
+						})
+					: "";
 			const { left: navLeft, right: navRight } = this.buildNavInstructions(
 				safeWidth,
 				footerY,
 				selectedCkpt?.id,
+				footerQuotaBar,
 			);
 			footerLines.push(fillRow(` ${navLeft}`, `${navRight} `, safeWidth));
 		}
@@ -6507,6 +6519,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		width: number,
 		rowY: number,
 		activeCheckpointId?: string,
+		quotaBar?: string,
 	): { left: string; right: string } {
 		const k = (cap: string, label: string, accent = false) =>
 			`${paint(cap, accent ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${paint(label, PALETTE.inkMuted)}`;
@@ -6744,11 +6757,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		const sep = paint(" · ", PALETTE.border);
+		const sepW = visibleWidth(sep);
 		const baseLeft = items.join(sep);
-		const extrasBudget = Math.max(0, width - visibleWidth(baseLeft) - 32);
-		const statusExtras =
-			extrasBudget >= 10 ? this.taskboardHub.getStatusBarExtras(extrasBudget) : "";
-		const left = statusExtras ? `${baseLeft}${sep}${statusExtras}` : baseLeft;
 		const zenBtn = paint(
 			this.zenMode ? (this.subagentMode ? "z Full" : "z Sidebar") : "z Zen",
 			PALETTE.accent,
@@ -6757,42 +6767,67 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const jumpBtn = k("Ctrl+J", "jump");
 		const helpBtn = k("?", "help");
 		const showJump = width >= 64;
-		const right = showJump
+		const navRightCore = showJump
 			? `${zenBtn}${sep}${jumpBtn}${sep}${helpBtn}`
 			: `${zenBtn}${sep}${helpBtn}`;
+		const cleanQuotaBar = quotaBar?.trim() ?? "";
+		const showQuotaBar =
+			Boolean(cleanQuotaBar) &&
+			visibleWidth(baseLeft) + visibleWidth(navRightCore) + visibleWidth(cleanQuotaBar) + sepW + 4 <= width;
+		const right = showQuotaBar ? `${navRightCore}${sep}${cleanQuotaBar}` : navRightCore;
+
+		const extrasBudget = Math.max(0, width - visibleWidth(baseLeft) - visibleWidth(right) - 6);
+		const statusExtras =
+			extrasBudget >= 10
+				? this.taskboardHub.getStatusBarExtras(extrasBudget, {
+						includeQuota: !showQuotaBar,
+					})
+				: "";
+		const left = statusExtras ? `${baseLeft}${sep}${statusExtras}` : baseLeft;
 
 		const rightEndX = width - 1;
 		const rightW = visibleWidth(right);
 		const rightStartX = Math.max(0, rightEndX - rightW);
 		const zenW = visibleWidth(zenBtn);
-		const sepW = visibleWidth(sep);
 		const helpW = visibleWidth(helpBtn);
 
+		let cursorX = rightStartX;
 		this.hitRegions.push({
-			x: rightStartX,
+			x: cursorX,
 			y: rowY,
 			width: zenW,
 			height: 1,
 			action: { type: "toggle_zen" },
 		});
+		cursorX += zenW + sepW;
 		if (showJump) {
-			const jumpX = rightStartX + zenW + sepW;
 			const jumpW = visibleWidth(jumpBtn);
 			this.hitRegions.push({
-				x: jumpX,
+				x: cursorX,
 				y: rowY,
 				width: jumpW,
 				height: 1,
 				action: { type: "open_quickjump" },
 			});
+			cursorX += jumpW + sepW;
 		}
 		this.hitRegions.push({
-			x: Math.max(0, rightEndX - helpW),
+			x: cursorX,
 			y: rowY,
 			width: helpW,
 			height: 1,
 			action: { type: "open_help" },
 		});
+		if (showQuotaBar) {
+			const qBarW = visibleWidth(cleanQuotaBar);
+			this.hitRegions.push({
+				x: Math.max(0, rightEndX - qBarW),
+				y: rowY,
+				width: qBarW,
+				height: 1,
+				action: { type: "open_quota" },
+			});
+		}
 
 		return { left, right };
 	}

@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import { resolveAgentDir } from "./persistence.ts";
@@ -67,9 +69,21 @@ export type FetchLike = (
 
 export type ReadFileLike = (path: string, encoding?: BufferEncoding) => Promise<string>;
 
+export type ExecFileLike = (
+	file: string,
+	args: readonly string[],
+	options?: {
+		env?: NodeJS.ProcessEnv;
+		timeout?: number;
+		signal?: AbortSignal;
+		maxBuffer?: number;
+	},
+) => Promise<{ stdout: string; stderr?: string }>;
+
 export interface QuotaAdapterDeps {
 	fetchFn?: FetchLike;
 	readFileFn?: ReadFileLike;
+	execFileFn?: ExecFileLike;
 	env?: NodeJS.ProcessEnv;
 	nowFn?: () => number;
 	homeDir?: string;
@@ -231,6 +245,21 @@ function getDefaultReadFile(): ReadFileLike {
 
 function getDefaultFetch(): FetchLike {
 	return (input, init) => fetch(input, init) as ReturnType<FetchLike>;
+}
+
+const execFileAsync = promisify(execFile);
+
+function getDefaultExecFile(): ExecFileLike {
+	return async (file, args, options) => {
+		const res = await execFileAsync(file, [...args], {
+			env: options?.env,
+			timeout: options?.timeout,
+			signal: options?.signal,
+			maxBuffer: options?.maxBuffer ?? 1024 * 1024,
+			windowsHide: true,
+		});
+		return { stdout: String(res.stdout ?? ""), stderr: String(res.stderr ?? "") };
+	};
 }
 
 function isAbortOrTimeoutError(err: unknown): boolean {
@@ -725,6 +754,14 @@ export function createClaudeQuotaAdapter(deps: QuotaAdapterDeps = {}): QuotaProv
 // Antigravity (AGY) Quota Adapter
 // ============================================================================
 
+function windowSortRank(id: string): number {
+	const lower = id.toLowerCase();
+	if (lower === "5h" || lower.includes("5h") || lower.includes("five hour")) return 0;
+	if (lower === "daily" || lower === "24h" || lower === "day") return 1;
+	if (lower === "weekly" || lower === "7d" || lower.includes("week")) return 2;
+	return 3;
+}
+
 function parseAgyPayload(
 	data: Record<string, unknown>,
 	now: number,
@@ -733,29 +770,99 @@ function parseAgyPayload(
 	const windows: QuotaWindow[] = [];
 	const modelBuckets: ModelQuotaBucket[] = [];
 
-	const rawWindows = Array.isArray(data.windows) ? data.windows : [];
+	// Unwrap `agy usage --json` envelope (`{ status: "SUCCESS", command: { name: "usage", data: { groups: [...] } } }`)
+	const cmd =
+		data.command && typeof data.command === "object"
+			? (data.command as Record<string, unknown>)
+			: null;
+	const root =
+		cmd?.data && typeof cmd.data === "object"
+			? (cmd.data as Record<string, unknown>)
+			: data;
+
+	const rawWindows = Array.isArray(root.windows) ? root.windows : [];
 	for (const item of rawWindows) {
 		if (!item || typeof item !== "object") continue;
 		const rec = item as Record<string, unknown>;
 		const rem =
-			parseRemainingPercent(rec.remainingPercent) ??
-			parseRemainingFraction(rec.remainingFraction) ??
+			parseRemainingPercent(rec.remainingPercent ?? rec.remaining_percent) ??
+			parseRemainingFraction(rec.remainingFraction ?? rec.remaining_fraction) ??
 			parsePercentUtilization(rec.utilization);
 		windows.push({
 			id: String(rec.id ?? rec.label ?? `w-${windows.length}`),
 			label: String(rec.label ?? rec.id ?? "session"),
 			remainingPercent: rem,
-			resetsAt: parseResetTimestamp(rec.resetsAt ?? rec.resetTime ?? rec.reset_at, now),
+			resetsAt: parseResetTimestamp(rec.resetsAt ?? rec.resetTime ?? rec.reset_time ?? rec.reset_at, now),
 			severity: classifyQuotaSeverity(rem, thresholds),
 		});
 	}
 
-	const rawBuckets = Array.isArray(data.modelBuckets)
-		? data.modelBuckets
-		: Array.isArray(data.buckets)
-			? data.buckets
-			: Array.isArray(data.models)
-				? data.models
+	// Parse `agy usage --json` groups[].buckets[] structure
+	const rawGroups = Array.isArray(root.groups) ? root.groups : [];
+	if (rawGroups.length > 0) {
+		const aggByWindow = new Map<string, { label: string; remainingPercent: number | null; resetsAt?: number }>();
+		for (const groupItem of rawGroups) {
+			if (!groupItem || typeof groupItem !== "object") continue;
+			const group = groupItem as Record<string, unknown>;
+			const groupName = typeof group.name === "string" && group.name.trim() ? group.name.trim() : "Antigravity";
+			const groupBuckets = Array.isArray(group.buckets) ? group.buckets : [];
+			for (const bItem of groupBuckets) {
+				if (!bItem || typeof bItem !== "object") continue;
+				const b = bItem as Record<string, unknown>;
+				const winKey =
+					typeof b.window === "string" && b.window.trim()
+						? b.window.trim()
+						: typeof b.name === "string" && b.name.trim()
+							? b.name.trim()
+							: String(b.id ?? "session");
+				const modelId = String(b.id ?? `${groupName}-${winKey}`);
+				const rem =
+					parseRemainingPercent(b.remainingPercent ?? b.remaining_percent) ??
+					parseRemainingFraction(b.remainingFraction ?? b.remaining_fraction) ??
+					parsePercentUtilization(b.utilization);
+				const resetsAt = parseResetTimestamp(b.resetsAt ?? b.resetTime ?? b.reset_time ?? b.reset_at, now);
+
+				modelBuckets.push({
+					modelId,
+					label: `${groupName} (${winKey})`,
+					tier: winKey,
+					remainingPercent: rem,
+					resetsAt,
+					severity: classifyQuotaSeverity(rem, thresholds),
+				});
+
+				// Track tightest remaining % per window type across groups
+				const prev = aggByWindow.get(winKey);
+				if (!prev) {
+					aggByWindow.set(winKey, { label: winKey, remainingPercent: rem, resetsAt });
+				} else if (rem != null && (prev.remainingPercent == null || rem < prev.remainingPercent)) {
+					aggByWindow.set(winKey, { label: winKey, remainingPercent: rem, resetsAt });
+				}
+			}
+		}
+
+		if (windows.length === 0 && aggByWindow.size > 0) {
+			const sortedEntries = [...aggByWindow.entries()].sort(
+				([a], [b]) => windowSortRank(a) - windowSortRank(b),
+			);
+			for (const [id, agg] of sortedEntries) {
+				windows.push({
+					id,
+					label: agg.label,
+					remainingPercent: agg.remainingPercent,
+					resetsAt: agg.resetsAt,
+					severity: classifyQuotaSeverity(agg.remainingPercent, thresholds),
+				});
+			}
+		}
+	}
+
+	const rawBuckets = Array.isArray(root.modelBuckets)
+		? root.modelBuckets
+		: Array.isArray(root.buckets)
+			? root.buckets
+			: Array.isArray(root.models)
+				? root.models
 				: [];
 
 	for (const item of rawBuckets) {
@@ -768,17 +875,16 @@ function parseAgyPayload(
 				? (rec.quotaInfo as Record<string, unknown>)
 				: null;
 		const rem =
-			parseRemainingPercent(rec.remainingPercent) ??
-			parseRemainingFraction(rec.remainingFraction) ??
-			(quotaInfo ? parseRemainingFraction(quotaInfo.remainingFraction) : null) ??
+			parseRemainingPercent(rec.remainingPercent ?? rec.remaining_percent) ??
+			parseRemainingFraction(rec.remainingFraction ?? rec.remaining_fraction) ??
+			(quotaInfo ? parseRemainingFraction(quotaInfo.remainingFraction ?? quotaInfo.remaining_fraction) : null) ??
 			parsePercentUtilization(rec.utilization);
 		const resetsAt = parseResetTimestamp(
 			rec.resetsAt ??
 				rec.resetTime ??
+				rec.reset_time ??
 				rec.reset_at ??
-				(rec.quotaInfo && typeof rec.quotaInfo === "object"
-					? (rec.quotaInfo as Record<string, unknown>).resetTime
-					: undefined),
+				(quotaInfo ? quotaInfo.resetTime ?? quotaInfo.reset_time : undefined),
 			now,
 		);
 		modelBuckets.push({
@@ -811,9 +917,20 @@ function parseAgyPayload(
 	return { windows, modelBuckets };
 }
 
+function isEnoentError(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	const code = (err as { code?: string }).code;
+	return code === "ENOENT";
+}
+
+function isCliAuthError(text: string): boolean {
+	return /not logged in|unauthenticated|agy login|sign in|unauthorized|401|403/i.test(text);
+}
+
 export function createAntigravityQuotaAdapter(deps: QuotaAdapterDeps = {}): QuotaProviderAdapter {
 	const fetchFn = deps.fetchFn ?? getDefaultFetch();
 	const readFileFn = deps.readFileFn ?? getDefaultReadFile();
+	const execFileFn = deps.execFileFn ?? getDefaultExecFile();
 	const env = deps.env ?? process.env;
 	const nowFn = deps.nowFn ?? Date.now;
 	const home = deps.homeDir ?? homedir();
@@ -852,9 +969,108 @@ export function createAntigravityQuotaAdapter(deps: QuotaAdapterDeps = {}): Quot
 						}
 					}
 				}
+
+				// 2. Query installed `agy usage --json` CLI (when execFileFn is injected or PATH is present)
+				const canRunAgyCli = Boolean(deps.execFileFn) || Boolean(env.PATH || env.Path);
+				if (canRunAgyCli) {
+					const agyBin = env.AGY_BIN || "agy";
+					try {
+						const { stdout, stderr } = await execFileFn(agyBin, ["usage", "--json"], {
+							env,
+							timeout: timeoutMs,
+							signal,
+							maxBuffer: 1024 * 1024,
+						});
+						const trimmed = stdout.trim();
+						if (trimmed) {
+							let parsed: Record<string, unknown> | null = null;
+							try {
+								const raw = JSON.parse(trimmed);
+								if (raw && typeof raw === "object") parsed = raw as Record<string, unknown>;
+							} catch {
+								// non-JSON output handled below
+							}
+							if (parsed) {
+								const { windows, modelBuckets } = parseAgyPayload(parsed, now, thresholds);
+								if (windows.length > 0 || modelBuckets.length > 0) {
+									return {
+										providerId: "antigravity",
+										label: "Antigravity",
+										state: "live",
+										windows,
+										modelBuckets: modelBuckets.length > 0 ? modelBuckets : undefined,
+										fetchedAt: now,
+										source: "agy usage --json",
+									};
+								}
+								const status = typeof parsed.status === "string" ? parsed.status : "";
+								const errMsg =
+									typeof parsed.error === "string"
+										? parsed.error
+										: typeof parsed.response === "string"
+											? parsed.response
+											: "";
+								if (isCliAuthError(`${status} ${errMsg} ${stderr ?? ""}`)) {
+									return {
+										providerId: "antigravity",
+										label: "Antigravity",
+										state: "unauthenticated",
+										windows: [],
+										fetchedAt: now,
+										error: errMsg || "Not logged in",
+										source: "agy usage --json",
+									};
+								}
+							}
+						}
+						if (stderr && isCliAuthError(stderr)) {
+							return {
+								providerId: "antigravity",
+								label: "Antigravity",
+								state: "unauthenticated",
+								windows: [],
+								fetchedAt: now,
+								error: stderr.trim(),
+								source: "agy usage --json",
+							};
+						}
+					} catch (err) {
+						if (!isEnoentError(err)) {
+							const stderrStr =
+								err && typeof err === "object" && "stderr" in err
+									? String((err as { stderr?: unknown }).stderr ?? "")
+									: "";
+							const stdoutStr =
+								err && typeof err === "object" && "stdout" in err
+									? String((err as { stdout?: unknown }).stdout ?? "")
+									: "";
+							const msg = err instanceof Error ? err.message : String(err);
+							if (isCliAuthError(`${stderrStr} ${stdoutStr} ${msg}`)) {
+								return {
+									providerId: "antigravity",
+									label: "Antigravity",
+									state: "unauthenticated",
+									windows: [],
+									fetchedAt: now,
+									error: stderrStr.trim() || msg,
+									source: "agy usage --json",
+								};
+							}
+							return {
+								providerId: "antigravity",
+								label: "Antigravity",
+								state: "error",
+								windows: [],
+								fetchedAt: now,
+								error: isAbortOrTimeoutError(err) ? "Request timed out" : stderrStr.trim() || msg,
+								source: "agy usage --json",
+							};
+						}
+					}
+				}
 			}
 
-			// 2. Check auth in env or agent dir auth.json
+			// 3. Check auth in env or agent dir auth.json
 			const piAuth = await safeReadJson(readFileFn, resolveAuthPath(home, env));
 			const agyAuth = (piAuth?.antigravity ?? piAuth?.agy ?? piAuth?.["google-antigravity"]) as
 				| Record<string, unknown>
@@ -1151,6 +1367,323 @@ export function createCodexQuotaAdapter(deps: QuotaAdapterDeps = {}): QuotaProvi
 }
 
 // ============================================================================
+// OpenCode Go Quota Adapter
+// ============================================================================
+
+function extractOpenCodeGoKey(
+	piAuth: Record<string, unknown> | null,
+	env: NodeJS.ProcessEnv,
+): { token: string; source: string } | null {
+	if (env.OPENCODE_GO_API_KEY) {
+		return { token: env.OPENCODE_GO_API_KEY, source: "env:OPENCODE_GO_API_KEY" };
+	}
+	if (env.OPENCODE_API_KEY) {
+		return { token: env.OPENCODE_API_KEY, source: "env:OPENCODE_API_KEY" };
+	}
+	if (piAuth) {
+		const raw = piAuth["opencode-go"] ?? piAuth.opencode;
+		if (typeof raw === "string" && raw) {
+			return { token: raw, source: "~/.pi/agent/auth.json" };
+		}
+		if (raw && typeof raw === "object") {
+			const rec = raw as Record<string, unknown>;
+			const tok = rec.key ?? rec.apiKey ?? rec.access ?? rec.accessToken ?? rec.token;
+			if (typeof tok === "string" && tok) {
+				return { token: tok, source: "~/.pi/agent/auth.json" };
+			}
+		}
+	}
+	return null;
+}
+
+export function createOpenCodeGoQuotaAdapter(deps: QuotaAdapterDeps = {}): QuotaProviderAdapter {
+	const fetchFn = deps.fetchFn ?? getDefaultFetch();
+	const readFileFn = deps.readFileFn ?? getDefaultReadFile();
+	const env = deps.env ?? process.env;
+	const nowFn = deps.nowFn ?? Date.now;
+	const home = deps.homeDir ?? homedir();
+	const timeoutMs = deps.timeoutMs ?? 8000;
+	const thresholds = deps.thresholds;
+	const store = deps.observedStore ?? observedSnapshots;
+
+	return {
+		id: "opencode-go",
+		label: "OpenCode Go",
+		async fetchQuota(signal?: AbortSignal): Promise<ProviderQuotaSnapshot> {
+			const now = nowFn();
+			const piAuth = await safeReadJson(readFileFn, resolveAuthPath(home, env));
+			const auth = extractOpenCodeGoKey(piAuth, env);
+			if (!auth) {
+				const observed = store.get("opencode-go") ?? store.get("opencode");
+				if (observed) return { ...observed, providerId: "opencode-go", label: "OpenCode Go" };
+				return {
+					providerId: "opencode-go",
+					label: "OpenCode Go",
+					state: "unauthenticated",
+					windows: [],
+					fetchedAt: now,
+				};
+			}
+
+			const endpoint = env.OPENCODE_GO_USAGE_URL || "https://opencode.ai/zen/go/v1/usage";
+			try {
+				const res = await fetchWithTimeout(
+					fetchFn,
+					endpoint,
+					{
+						method: "GET",
+						headers: {
+							Authorization: `Bearer ${auth.token}`,
+							Accept: "application/json",
+						},
+						signal,
+					},
+					timeoutMs,
+				);
+
+				const headerWindows = parseRateLimitHeaders(res.headers as HeaderInput, now, thresholds);
+
+				if (res.status === 401 || res.status === 403) {
+					return {
+						providerId: "opencode-go",
+						label: "OpenCode Go",
+						state: "unauthenticated",
+						windows: headerWindows,
+						fetchedAt: now,
+						error: `HTTP ${res.status}`,
+						source: auth.source,
+					};
+				}
+
+				if (res.status === 404 || res.status === 501) {
+					return {
+						providerId: "opencode-go",
+						label: "OpenCode Go",
+						state: headerWindows.length > 0 ? "live" : "unsupported",
+						windows: headerWindows,
+						fetchedAt: now,
+						source: auth.source,
+					};
+				}
+
+				if (!res.ok) {
+					return {
+						providerId: "opencode-go",
+						label: "OpenCode Go",
+						state: "error",
+						windows: headerWindows,
+						fetchedAt: now,
+						error: `HTTP ${res.status}`,
+						source: auth.source,
+					};
+				}
+
+				const data = (res.json ? await res.json() : {}) as Record<string, unknown>;
+				const usageRoot =
+					data.usage && typeof data.usage === "object"
+						? (data.usage as Record<string, unknown>)
+						: data;
+				const windows: QuotaWindow[] = [];
+				const specs: Array<[string, string, string]> = [
+					["rolling", "5h", "5h"],
+					["weekly", "weekly", "weekly"],
+					["monthly", "monthly", "monthly"],
+				];
+				for (const [key, id, label] of specs) {
+					const raw = usageRoot[key];
+					if (!raw || typeof raw !== "object") continue;
+					const rec = raw as Record<string, unknown>;
+					let rem =
+						parseRemainingPercent(rec.remainingPercent ?? rec.remaining_percent) ??
+						parseRemainingFraction(rec.remainingFraction ?? rec.remaining_fraction) ??
+						parsePercentUtilization(rec.percent ?? rec.utilization);
+					if (rem == null && typeof rec.status === "string" && rec.status.toLowerCase() === "exhausted") {
+						rem = 0;
+					}
+					if (rem == null) continue;
+					windows.push({
+						id,
+						label,
+						remainingPercent: rem,
+						resetsAt: parseResetTimestamp(rec.resetsAt ?? rec.reset_at ?? rec.resetTime, now),
+						severity: classifyQuotaSeverity(rem, thresholds),
+					});
+				}
+
+				const finalWindows = windows.length > 0 ? windows : headerWindows;
+				return {
+					providerId: "opencode-go",
+					label: "OpenCode Go",
+					state: finalWindows.length > 0 ? "live" : "unsupported",
+					windows: finalWindows,
+					fetchedAt: now,
+					source: "opencode.ai/zen/go/v1/usage",
+				};
+			} catch (err) {
+				return {
+					providerId: "opencode-go",
+					label: "OpenCode Go",
+					state: "error",
+					windows: [],
+					fetchedAt: now,
+					error: isAbortOrTimeoutError(err)
+						? "Request timed out"
+						: err instanceof Error
+							? err.message
+							: String(err),
+					source: auth.source,
+				};
+			}
+		},
+	};
+}
+
+// ============================================================================
+// Active Harness/Provider Quota Selection & 5h Window Helpers
+// ============================================================================
+
+export function shortQuotaProviderLabel(providerId: string, label: string): string {
+	const idLower = providerId.toLowerCase();
+	const cleanLabel = stripForcedBg(sanitizeTerminalLine(label)).trim();
+	const labelLower = cleanLabel.toLowerCase();
+	if (idLower === "antigravity" || labelLower === "antigravity") return "AGY";
+	if (idLower === "opencode-go" || labelLower === "opencode go" || labelLower === "opencode-go") return "Go";
+	if (idLower === "claude" || labelLower === "claude") return "Claude";
+	if (idLower === "codex" || labelLower === "codex") return "Codex";
+	return visibleWidth(cleanLabel) > 6 ? truncateToWidth(cleanLabel, 3, "") : cleanLabel;
+}
+
+/**
+ * Maps the active Pi harness/provider and model ID to the corresponding quota adapter providerId.
+ * Harness/provider takes priority over model name (e.g. Claude running via Antigravity maps to "antigravity").
+ */
+export function resolveQuotaProviderId(
+	provider?: string,
+	modelId?: string,
+): string | undefined {
+	const p = (provider ?? "").trim().toLowerCase();
+	const m = (modelId ?? "").trim().toLowerCase();
+
+	if (p) {
+		if (p.includes("antigravity") || p === "agy" || p.startsWith("agy-") || p.startsWith("agy/")) {
+			return "antigravity";
+		}
+		if (p === "opencode-go" || p === "opencode_go" || p === "opencode") {
+			return "opencode-go";
+		}
+		if (p === "anthropic" || p === "claude" || p.startsWith("claude-")) {
+			return "claude";
+		}
+		if (p === "openai-codex" || p === "codex" || p === "openai" || p === "chatgpt") {
+			return "codex";
+		}
+		return p;
+	}
+
+	if (m) {
+		if (m.startsWith("antigravity/") || m.startsWith("agy/") || m.includes("gemini-4-") || m.includes("orchestrator")) {
+			return "antigravity";
+		}
+		if (m.startsWith("opencode-go/") || m.startsWith("opencode/")) {
+			return "opencode-go";
+		}
+		if (m.includes("claude") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku")) {
+			return "claude";
+		}
+		if (m.includes("codex") || m.startsWith("gpt-") || /^o[134](?:-|$)/.test(m)) {
+			return "codex";
+		}
+	}
+	return undefined;
+}
+
+export interface ActiveFiveHourQuotaSelection {
+	snapshot: ProviderQuotaSnapshot;
+	window: QuotaWindow;
+	shortLabel: string;
+}
+
+/**
+ * Selects the matching live/cached provider's 5-hour quota window for the active harness & model.
+ * For Antigravity, distinguishes between the Gemini 5h bucket and the 3P (Claude/GPT) 5h bucket.
+ */
+export function pickActiveFiveHourQuota(
+	snapshots: readonly ProviderQuotaSnapshot[],
+	opts?: { provider?: string; modelId?: string },
+): ActiveFiveHourQuotaSelection | null {
+	const activeSnaps = snapshots.filter(
+		(s) =>
+			(s.state === "live" || s.state === "cached") &&
+			(s.windows.some((w) => w.remainingPercent != null) ||
+				(s.modelBuckets?.some((b) => b.remainingPercent != null) ?? false)),
+	);
+	if (activeSnaps.length === 0) return null;
+
+	const targetProviderId = resolveQuotaProviderId(opts?.provider, opts?.modelId);
+	let snap: ProviderQuotaSnapshot | undefined;
+	if (targetProviderId) {
+		snap = activeSnaps.find((s) => s.providerId.toLowerCase() === targetProviderId);
+		if (!snap) return null;
+	} else {
+		snap = activeSnaps[0];
+	}
+	if (!snap) return null;
+
+	// For Antigravity, pick the exact model group's 5h bucket (Gemini vs Claude/GPT) when available
+	const modelLower = (opts?.modelId ?? "").toLowerCase();
+	if (snap.providerId === "antigravity" && snap.modelBuckets && snap.modelBuckets.length > 0 && modelLower) {
+		const isThirdParty = /claude|opus|sonnet|haiku|gpt|codex|o[134]/.test(modelLower);
+		const isGemini = /gemini|orchestrator/.test(modelLower);
+		const fiveHourBuckets = snap.modelBuckets.filter(
+			(b) =>
+				b.remainingPercent != null &&
+				((b.tier ?? "").toLowerCase() === "5h" ||
+					b.modelId.toLowerCase().includes("5h") ||
+					(b.label ?? "").toLowerCase().includes("5h")),
+		);
+		let matchedBucket: ModelQuotaBucket | undefined;
+		if (isThirdParty) {
+			matchedBucket = fiveHourBuckets.find((b) =>
+				/3p|claude|gpt/i.test(`${b.modelId} ${b.label ?? ""}`),
+			);
+		} else if (isGemini) {
+			matchedBucket = fiveHourBuckets.find((b) =>
+				/gemini/i.test(`${b.modelId} ${b.label ?? ""}`),
+			);
+		}
+		if (matchedBucket && matchedBucket.remainingPercent != null) {
+			return {
+				snapshot: snap,
+				window: {
+					id: "5h",
+					label: "5h",
+					remainingPercent: matchedBucket.remainingPercent,
+					resetsAt: matchedBucket.resetsAt,
+					severity: matchedBucket.severity,
+				},
+				shortLabel: shortQuotaProviderLabel(snap.providerId, snap.label),
+			};
+		}
+	}
+
+	const validWindows = snap.windows.filter((w) => w.remainingPercent != null);
+	if (validWindows.length === 0) return null;
+
+	const fiveHourWin =
+		validWindows.find((w) => /^(?:5h|five[- ]?hour|rolling)$/i.test(w.id) || /^(?:5h|five[- ]?hour|rolling)$/i.test(w.label)) ??
+		validWindows.find((w) => /5h|rolling|session/i.test(`${w.id} ${w.label}`)) ??
+		validWindows.reduce((a, b) =>
+			(a.remainingPercent ?? 100) <= (b.remainingPercent ?? 100) ? a : b,
+		);
+
+	return {
+		snapshot: snap,
+		window: fiveHourWin,
+		shortLabel: shortQuotaProviderLabel(snap.providerId, snap.label),
+	};
+}
+
+// ============================================================================
 // Warnings & Compact Status Bar Formatting
 // ============================================================================
 
@@ -1218,14 +1751,8 @@ export function formatCompactQuotaIndicator(
 					: primary.severity === "warning"
 						? "~"
 						: "";
-		const cleanLabel = stripForcedBg(sanitizeTerminalLine(snap.label)).trim();
 		const cleanWinLabel = stripForcedBg(sanitizeTerminalLine(primary.label)).trim();
-		const shortName =
-			cleanLabel.toLowerCase() === "antigravity"
-				? "AGY"
-				: visibleWidth(cleanLabel) > 6
-					? truncateToWidth(cleanLabel, 3, "")
-					: cleanLabel;
+		const shortName = shortQuotaProviderLabel(snap.providerId, snap.label);
 		parts.push(`${shortName} ${cleanWinLabel}:${pct}%${tag}`);
 	}
 	if (parts.length === 0) return "";

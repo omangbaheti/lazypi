@@ -9,18 +9,23 @@ import {
 	createClaudeQuotaAdapter,
 	createCodexQuotaAdapter,
 	createGenericHeaderQuotaAdapter,
+	createOpenCodeGoQuotaAdapter,
 	formatCompactQuotaIndicator,
 	formatResetCountdown,
 	getQuotaWarnings,
 	parseRateLimitHeaders,
 	parseResetTimestamp,
+	pickActiveFiveHourQuota,
 	recordObservedRateLimit,
+	resolveQuotaProviderId,
 	type ProviderQuotaSnapshot,
 	type QuotaProviderAdapter,
 } from "../extensions/lazypi/quota-tracker.ts";
 import {
+	formatActiveFiveHourQuotaBar,
 	QuotaModalController,
 	renderContextQuotaSection,
+	renderQuotaFillBar,
 } from "../extensions/lazypi/quota-view.ts";
 
 const FORCED_BG_RE = /\x1b\[[0-9;]*48[;:](?:2|5)[;:]/;
@@ -283,6 +288,116 @@ describe("Provider adapters", () => {
 			readFileFn: makeReadFile({}),
 		});
 		assert.equal((await unsupported.fetchQuota()).state, "unsupported");
+	});
+
+	it("Antigravity adapter queries `agy usage --json` and parses groups/buckets cleanly", async () => {
+		const cliPayload = {
+			conversation_id: "",
+			status: "SUCCESS",
+			command: {
+				name: "usage",
+				data: {
+					groups: [
+						{
+							name: "Gemini Models",
+							buckets: [
+								{
+									id: "gemini-weekly",
+									name: "Weekly Limit Remaining",
+									window: "weekly",
+									remaining_fraction: 0.885,
+									reset_time: "2027-01-01T08:40:43Z",
+								},
+								{
+									id: "gemini-5h",
+									name: "Five Hour Limit Remaining",
+									window: "5h",
+									remaining_fraction: 0.855,
+									reset_time: "2026-12-29T20:32:38Z",
+								},
+							],
+						},
+						{
+							name: "Claude and GPT models",
+							buckets: [
+								{ id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1 },
+								{ id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1 },
+							],
+						},
+					],
+				},
+			},
+		};
+
+		let calledBin = "";
+		let calledArgs: readonly string[] = [];
+		const cliAdapter = createAntigravityQuotaAdapter({
+			homeDir: "/empty",
+			nowFn: () => now,
+			env: {},
+			readFileFn: makeReadFile({}),
+			execFileFn: async (file, args) => {
+				calledBin = file;
+				calledArgs = args;
+				return { stdout: JSON.stringify(cliPayload) };
+			},
+		});
+
+		const snap = await cliAdapter.fetchQuota();
+		assert.equal(calledBin, "agy");
+		assert.deepEqual(calledArgs, ["usage", "--json"]);
+		assert.equal(snap.state, "live");
+		assert.equal(snap.source, "agy usage --json");
+		assert.equal(snap.windows.length, 2);
+		assert.equal(snap.windows[0]!.id, "5h");
+		assert.equal(snap.windows[0]!.remainingPercent, 85.5);
+		assert.equal(snap.windows[0]!.resetsAt, Date.parse("2026-12-29T20:32:38Z"));
+		assert.equal(snap.windows[1]!.id, "weekly");
+		assert.equal(snap.windows[1]!.remainingPercent, 88.5);
+		assert.equal(snap.modelBuckets?.length, 4);
+		assert.equal(formatCompactQuotaIndicator([snap], 40), "AGY 5h:86%");
+
+		// ENOENT falls through gracefully to unauthenticated
+		const missingCli = createAntigravityQuotaAdapter({
+			homeDir: "/empty",
+			nowFn: () => now,
+			env: {},
+			readFileFn: makeReadFile({}),
+			execFileFn: async () => {
+				const err = new Error("spawn agy ENOENT") as NodeJS.ErrnoException;
+				err.code = "ENOENT";
+				throw err;
+			},
+		});
+		assert.equal((await missingCli.fetchQuota()).state, "unauthenticated");
+
+		// Auth error maps to unauthenticated
+		const authErrCli = createAntigravityQuotaAdapter({
+			homeDir: "/empty",
+			nowFn: () => now,
+			env: {},
+			readFileFn: makeReadFile({}),
+			execFileFn: async () => {
+				throw Object.assign(new Error("Command failed"), { stderr: "Error: not logged in, run agy login" });
+			},
+		});
+		assert.equal((await authErrCli.fetchQuota()).state, "unauthenticated");
+
+		// Timeout maps to error
+		const timeoutCli = createAntigravityQuotaAdapter({
+			homeDir: "/empty",
+			nowFn: () => now,
+			env: {},
+			readFileFn: makeReadFile({}),
+			execFileFn: async () => {
+				const err = new Error("The operation was aborted");
+				err.name = "AbortError";
+				throw err;
+			},
+		});
+		const timedOut = await timeoutCli.fetchQuota();
+		assert.equal(timedOut.state, "error");
+		assert.match(timedOut.error ?? "", /timed out/i);
 	});
 
 	it("Codex adapter parses primary/secondary windows, headers, and errors", async () => {
@@ -906,5 +1021,134 @@ describe("Code review regression fixes", () => {
 			60,
 		);
 		assert.match(compact, /^AGY models:85%$/);
+	});
+
+	it("OpenCode Go adapter fetches live rolling/weekly/monthly usage from opencode.ai/zen/go/v1/usage", async () => {
+		const now = 1_700_000_000_000;
+		let authHeader = "";
+		const adapter = createOpenCodeGoQuotaAdapter({
+			homeDir: "/fakehome",
+			nowFn: () => now,
+			env: {},
+			readFileFn: makeReadFile({
+				"/fakehome/.pi/agent/auth.json": JSON.stringify({
+					"opencode-go": { type: "api_key", key: "oc-secret-key" },
+				}),
+			}),
+			fetchFn: async (url, init) => {
+				assert.equal(url, "https://opencode.ai/zen/go/v1/usage");
+				authHeader = init?.headers?.Authorization ?? "";
+				return {
+					ok: true,
+					status: 200,
+					json: async () => ({
+						usage: {
+							rolling: { status: "ok", percent: 28, resetsAt: "2026-12-29T22:40:35.140Z" },
+							weekly: { status: "ok", percent: 15, resetsAt: "2027-01-04T00:00:00.000Z" },
+							monthly: { status: "ok", percent: 12, resetsAt: "2027-01-02T14:39:55.000Z" },
+						},
+					}),
+				};
+			},
+		});
+
+		const snap = await adapter.fetchQuota();
+		assert.equal(authHeader, "Bearer oc-secret-key");
+		assert.equal(snap.state, "live");
+		assert.equal(snap.providerId, "opencode-go");
+		assert.equal(snap.windows.length, 3);
+		assert.equal(snap.windows[0]!.id, "5h");
+		assert.equal(snap.windows[0]!.remainingPercent, 72);
+		assert.equal(snap.windows[1]!.id, "weekly");
+		assert.equal(snap.windows[1]!.remainingPercent, 85);
+		assert.equal(snap.windows[2]!.id, "monthly");
+		assert.equal(snap.windows[2]!.remainingPercent, 88);
+		assert.equal(formatCompactQuotaIndicator([snap], 40), "Go 5h:72%");
+
+		const unauth = createOpenCodeGoQuotaAdapter({
+			homeDir: "/empty",
+			nowFn: () => now,
+			env: {},
+			readFileFn: makeReadFile({}),
+		});
+		assert.equal((await unauth.fetchQuota()).state, "unauthenticated");
+	});
+
+	it("renders context-style █/░ fill bars and picks the active harness/provider 5h bar for the bottom status bar", () => {
+		const now = 1_700_000_000_000;
+		const snapshots: ProviderQuotaSnapshot[] = [
+			{
+				providerId: "claude",
+				label: "Claude",
+				state: "live",
+				fetchedAt: now,
+				windows: [
+					{ id: "5h", label: "5h", remainingPercent: 60, severity: "ok" },
+					{ id: "weekly", label: "weekly", remainingPercent: 80, severity: "ok" },
+				],
+			},
+			{
+				providerId: "antigravity",
+				label: "Antigravity",
+				state: "live",
+				fetchedAt: now,
+				windows: [
+					{ id: "5h", label: "5h", remainingPercent: 85, severity: "ok" },
+					{ id: "weekly", label: "weekly", remainingPercent: 89, severity: "ok" },
+				],
+				modelBuckets: [
+					{ modelId: "gemini-5h", label: "Gemini Models (5h)", tier: "5h", remainingPercent: 85, severity: "ok" },
+					{ modelId: "3p-5h", label: "Claude and GPT models (5h)", tier: "5h", remainingPercent: 100, severity: "ok" },
+				],
+			},
+			{
+				providerId: "opencode-go",
+				label: "OpenCode Go",
+				state: "live",
+				fetchedAt: now,
+				windows: [{ id: "5h", label: "5h", remainingPercent: 100, severity: "ok" }],
+			},
+			{
+				providerId: "codex",
+				label: "Codex",
+				state: "live",
+				fetchedAt: now,
+				windows: [{ id: "5h", label: "5h", remainingPercent: 20, severity: "warning" }],
+			},
+		];
+
+		// Quota bar uses the exact same block fill style as Context (█/░) with zero forced RGB bg
+		const bar = renderQuotaFillBar(50, 8, "ok");
+		assert.equal(stripAnsi(bar), "████░░░░");
+		assert.equal(FORCED_BG_RE.test(bar), false);
+
+		const ctxSection = renderContextQuotaSection(snapshots, 80, { now });
+		assert.ok(ctxSection.some((l) => stripAnsi(l).includes("█")), "[4] Context quota section should use █/░ fill bars");
+
+		// Harness/provider resolution routes each active session to its matching 5h bar
+		assert.equal(resolveQuotaProviderId("antigravity", "claude-opus-5-5-high"), "antigravity");
+		assert.equal(resolveQuotaProviderId("opencode-go", "glm-5"), "opencode-go");
+		assert.equal(resolveQuotaProviderId("anthropic", "claude-sonnet-4-5"), "claude");
+		assert.equal(resolveQuotaProviderId("openai-codex", "gpt-5-codex"), "codex");
+
+		// Antigravity Gemini vs Antigravity Claude/GPT picks the exact group's 5h bucket!
+		const agyGemini = formatActiveFiveHourQuotaBar(snapshots, { provider: "antigravity", modelId: "gemini-4-neon", barWidth: 8 });
+		assert.equal(stripAnsi(agyGemini), "AGY 5h ███████░ 85%");
+		assert.equal(FORCED_BG_RE.test(agyGemini), false);
+
+		const agyClaude = formatActiveFiveHourQuotaBar(snapshots, { provider: "antigravity", modelId: "claude-opus-5-5-high", barWidth: 8 });
+		assert.equal(stripAnsi(agyClaude), "AGY 5h ████████ 100%");
+
+		const ocGo = formatActiveFiveHourQuotaBar(snapshots, { provider: "opencode-go", modelId: "glm-5", barWidth: 8 });
+		assert.equal(stripAnsi(ocGo), "Go 5h ████████ 100%");
+
+		const claudeDirect = formatActiveFiveHourQuotaBar(snapshots, { provider: "anthropic", modelId: "claude-sonnet-4-5", barWidth: 8 });
+		assert.equal(stripAnsi(claudeDirect), "Claude 5h █████░░░ 60%");
+
+		const codexDirect = formatActiveFiveHourQuotaBar(snapshots, { provider: "openai-codex", modelId: "gpt-5-codex", barWidth: 8 });
+		assert.equal(stripAnsi(codexDirect), "Codex 5h ██░░░░░░ 20%");
+
+		// Unmatched provider returns empty rather than mislabeling another provider as active
+		assert.equal(pickActiveFiveHourQuota(snapshots, { provider: "ollama", modelId: "llama3" }), null);
 	});
 });

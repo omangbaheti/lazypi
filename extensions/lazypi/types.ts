@@ -427,5 +427,6 @@ export interface HitRegion {
 		| { type: "noop" }
 		| { type: "close_modal" }
 		| { type: "open_help" }
-		| { type: "open_quickjump" };
+		| { type: "open_quickjump" }
+		| { type: "open_quota" };
 }

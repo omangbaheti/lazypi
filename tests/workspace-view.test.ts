@@ -2881,3 +2881,101 @@ test("TaskboardHub integration: [4] Context shows quota section when getQuotaSna
 	}
 });
 
+test("Bottom bars stack amber Context bar on top and green provider-matched 5h Usage bar on bottom", () => {
+	// Context fill bar is amber/yellow (<85%) and red (>=85%), NOT green
+	const ctxMid = renderContextFillBar(35, 8);
+	assert.ok(ctxMid.includes("\x1b[33m"), "Context bar below 85% should use amber/yellow (PALETTE.accent)");
+	assert.equal(ctxMid.includes("\x1b[32m"), false, "Context bar should not use green");
+	const ctxHigh = renderContextFillBar(90, 8);
+	assert.ok(ctxHigh.includes("\x1b[31m"), "Context bar at >=85% should turn red (PALETTE.danger)");
+
+	const checkpoints = new CheckpointStore();
+	const fakeTui = {
+		terminal: { columns: 140, rows: 32 },
+		requestRender() {},
+	} as any;
+	const fakeExtensions = {
+		getSkills: () => [],
+		getPlugins: () => [],
+		getMcpServers: () => [],
+		getSkillGroups: () => [],
+		getPendingChangeCount: () => 0,
+		getCounts: () => ({
+			totalSkills: 0,
+			enabledSkills: 0,
+			totalPlugins: 0,
+			enabledPlugins: 0,
+			totalMcpServers: 0,
+			enabledMcpServers: 0,
+		}),
+	} as any;
+
+	const view = new LazyPiWorkspaceView({
+		tui: fakeTui,
+		checkpoints,
+		extensions: fakeExtensions,
+		fuzzy: { search: () => [], getCommands: () => [] } as any,
+		callbacks: {
+			onSubmitPrompt: () => {},
+			onAbort: () => {},
+			onExitOverlay: () => {},
+			onSwitchSession: () => {},
+			onNewSession: () => {},
+			onForkCheckpoint: () => {},
+			onRenameSession: () => {},
+			onCopyText: () => {},
+			getQuotaSnapshots: () => [
+				{
+					providerId: "antigravity",
+					label: "Antigravity",
+					state: "live",
+					fetchedAt: Date.now(),
+					windows: [
+						{ id: "5h", label: "5h", remainingPercent: 83, severity: "ok" },
+						{ id: "weekly", label: "weekly", remainingPercent: 88, severity: "ok" },
+					],
+				},
+			],
+			getSessionMeta: () => ({
+				cwd: "/tmp",
+				cwdLabel: "/tmp",
+				modelProvider: "antigravity",
+				modelLabel: "gemini-4-neon",
+				thinkingLevel: "medium",
+				contextLabel: "ctx 35%",
+				contextPercent: 35,
+				costLabel: "$0.10",
+				streaming: false,
+				git: { branch: "dev", dirty: false, ahead: 0, behind: 0, diffs: [] },
+			}),
+		},
+	});
+
+	try {
+		const lines = view.render(140);
+		const topStatusRow = lines[lines.length - 2]!;
+		const bottomFooterRow = lines[lines.length - 1]!;
+
+		const plainTop = stripAnsi(topStatusRow);
+		const plainBottom = stripAnsi(bottomFooterRow);
+
+		// Top row: amber Context bar (35%) right-aligned and NO 5h usage bar
+		assert.ok(plainTop.includes("35%"), "Top status bar should render Context bar");
+		assert.ok(topStatusRow.includes("\x1b[33m"), "Top status Context bar should be amber/yellow");
+		assert.equal(plainTop.includes("AGY 5h"), false, "5h usage bar should be on bottom row, not top status row");
+
+		// Bottom row: green 5h Usage bar right-aligned directly below Context
+		assert.ok(plainBottom.includes("AGY 5h ███████░ 83% "), "Bottom row should render right-aligned active provider 5h bar");
+		assert.ok(bottomFooterRow.includes("\x1b[32m"), "5h usage bar should use green (PALETTE.success)");
+		assert.equal(plainBottom.includes("AGY 5h:83%"), false, "Bottom row must not duplicate plain-text quota");
+
+		// Exact column-for-column vertical alignment of both block bars at the right edge!
+		const topBarStart = plainTop.search(/[█░]/);
+		const bottomBarStart = plainBottom.search(/[█░]/);
+		assert.ok(topBarStart > 0 && bottomBarStart > 0);
+		assert.equal(topBarStart, bottomBarStart, `Context bar (col ${topBarStart}) and Usage bar (col ${bottomBarStart}) must align at the exact same column`);
+	} finally {
+		view.dispose();
+	}
+});
+

@@ -11,8 +11,10 @@ import {
 } from "./ansi.ts";
 import { getVerticalScrollCounts } from "./key-match.ts";
 import {
+	classifyQuotaSeverity,
 	formatResetCountdown,
 	getQuotaWarnings,
+	pickActiveFiveHourQuota,
 	type ModelQuotaBucket,
 	type ProviderQuotaSnapshot,
 	type QuotaSeverity,
@@ -86,21 +88,81 @@ function severityBadge(severity: QuotaSeverity): string {
 	}
 }
 
+/**
+ * Renders a quota remaining bar using the exact same block fill style as the Context bar
+ * (`████████` / `░░░░░░░░` in Unicode, `#`/`-` in ASCII, with sub-cell tiny indicator).
+ */
+export function renderQuotaFillBar(
+	remainingPercent: number | null,
+	barWidth = 8,
+	severity?: QuotaSeverity,
+): string {
+	const glyphs = getGlyphs();
+	const isAscii = glyphs.waveOn === "#";
+	const fillChar = isAscii ? "#" : "█";
+	const emptyChar = isAscii ? "-" : "░";
+	const tinyChar = glyphs.barTiny;
+	const w = Math.max(1, barWidth);
+	if (remainingPercent == null || !Number.isFinite(remainingPercent)) {
+		return paint(emptyChar.repeat(w), PALETTE.border);
+	}
+	const clamped = Math.max(0, Math.min(100, remainingPercent));
+	const sev = severity ?? classifyQuotaSeverity(clamped);
+	const color = severityColor(sev);
+	const filled = Math.round((clamped / 100) * w);
+	if (filled > 0) {
+		const n = Math.min(w, filled);
+		return `${paint(fillChar.repeat(n), color)}${n < w ? paint(emptyChar.repeat(w - n), PALETTE.border) : ""}`;
+	}
+	if (clamped > 0 && w >= 2) {
+		return `${paint(tinyChar, color)}${paint(emptyChar.repeat(w - 1), PALETTE.border)}`;
+	}
+	return paint(emptyChar.repeat(w), PALETTE.border);
+}
+
 function renderProgressBar(
 	remainingPercent: number | null,
 	barWidth: number,
 	severity: QuotaSeverity,
 ): string {
-	const glyphs = getGlyphs();
-	const w = Math.max(1, barWidth);
-	if (remainingPercent == null || !Number.isFinite(remainingPercent)) {
-		return paint(glyphs.waveOff.repeat(w), PALETTE.inkMuted);
-	}
-	const clamped = Math.max(0, Math.min(100, remainingPercent));
-	const filled = Math.round((clamped / 100) * w);
-	const empty = Math.max(0, w - filled);
-	const color = severityColor(severity);
-	return `${paint(glyphs.waveOn.repeat(filled), color)}${paint(glyphs.waveOff.repeat(empty), PALETTE.inkMuted)}`;
+	return renderQuotaFillBar(remainingPercent, barWidth, severity);
+}
+
+/**
+ * Formats the active harness/provider's 5-hour quota bar for the bottom status bar
+ * using the exact same block fill bar style as Context (e.g. `AGY 5h ███████░ 85%`).
+ */
+export function formatActiveFiveHourQuotaBar(
+	snapshots: readonly ProviderQuotaSnapshot[],
+	opts?: {
+		provider?: string;
+		modelId?: string;
+		barWidth?: number;
+		showProvider?: boolean;
+		padPercent?: boolean;
+	},
+): string {
+	const picked = pickActiveFiveHourQuota(snapshots, {
+		provider: opts?.provider,
+		modelId: opts?.modelId,
+	});
+	if (!picked || picked.window.remainingPercent == null) return "";
+	const barWidth = Math.max(4, opts?.barWidth ?? 8);
+	const pct = Math.round(picked.window.remainingPercent);
+	const pctStr = opts?.padPercent ? `${pct}%`.padEnd(4, " ") : `${pct}%`;
+	const bar = renderQuotaFillBar(picked.window.remainingPercent, barWidth, picked.window.severity);
+	const pctColor =
+		picked.window.severity === "exhausted" || picked.window.severity === "critical"
+			? PALETTE.danger
+			: picked.window.severity === "warning"
+				? PALETTE.accent
+				: PALETTE.inkMuted;
+	const winTag = sanitizeText(picked.window.label || "5h").trim() || "5h";
+	const prefix =
+		opts?.showProvider === false
+			? paint(winTag, PALETTE.inkMuted)
+			: paint(`${picked.shortLabel} ${winTag}`, PALETTE.inkMuted);
+	return stripForcedBg(sanitizeTerminalLine(`${prefix} ${bar} ${paint(pctStr, pctColor)}`));
 }
 
 function pickPrimaryWindow(snap: ProviderQuotaSnapshot): QuotaWindow | null {

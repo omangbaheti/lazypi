@@ -619,14 +619,14 @@ export class TaskboardHub {
 		height: number,
 	): string[] {
 		const res = this.renderDiffReview(files, width, height, 0, 0);
-		const lines = res.lines.map((l) => stripForcedBg(sanitizeTerminalLine(l)));
+		const lines = res.lines.map((l) => sanitizeTerminalLine(l));
 		while (lines.length < height) {
 			lines.push(" ".repeat(Math.max(0, width)));
 		}
 		return lines.slice(0, height);
 	}
 
-	public getStatusBarExtras(maxWidth: number): string {
+	public getStatusBarExtras(maxWidth: number, opts?: { includeQuota?: boolean }): string {
 		const budget = Math.max(0, Math.floor(maxWidth));
 		if (budget === 0) return "";
 
@@ -639,14 +639,16 @@ export class TaskboardHub {
 		).trim();
 		if (presetBadge) parts.push(presetBadge);
 
-		const quotaSnapshots = this.deps.getQuotaSnapshots?.() ?? [];
-		if (quotaSnapshots.length > 0) {
-			const quotaText = stripForcedBg(
-				sanitizeTerminalLine(
-					formatCompactQuotaIndicator(quotaSnapshots, Math.max(12, Math.floor(budget / 2))),
-				),
-			).trim();
-			if (quotaText) parts.push(quotaText);
+		if (opts?.includeQuota !== false) {
+			const quotaSnapshots = this.deps.getQuotaSnapshots?.() ?? [];
+			if (quotaSnapshots.length > 0) {
+				const quotaText = stripForcedBg(
+					sanitizeTerminalLine(
+						formatCompactQuotaIndicator(quotaSnapshots, Math.max(12, Math.floor(budget / 2))),
+					),
+				).trim();
+				if (quotaText) parts.push(quotaText);
+			}
 		}
 
 		if (parts.length === 0) return "";
