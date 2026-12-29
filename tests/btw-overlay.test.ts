@@ -146,16 +146,34 @@ test("BtwOverlayController streams deltas concurrently, supports abort, retains 
 	assert.equal(controller.isOpen(), true);
 	assert.equal(controller.getState().turns.length, 1);
 
-	// Multi-turn follow-up + abort mid-stream via Esc
-	const pending = controller.ask("second question");
+	// Multi-turn follow-up: Esc hides panel WITHOUT aborting the active stream
+	let bgCompleted = false;
+	const bgPending = controller.ask("second question");
 	assert.equal(controller.isStreaming(), true);
-	controller.handleKey("\x1b"); // Esc aborts active stream first
-	assert.equal(capturedSignal?.aborted, true);
-	await pending;
+	controller.handleKey("\x1b"); // Esc hides panel, stream keeps running in background
+	assert.equal(controller.isOpen(), false);
+	assert.equal(capturedSignal?.aborted, false, "Esc must NOT abort active /btw stream");
+	assert.equal(controller.isStreaming(), true, "stream must keep running in background");
+	await bgPending;
+	bgCompleted = controller.getState().turns[1]!.answer === "Echo: second question";
+	assert.equal(bgCompleted, true, "background stream should finish cleanly while hidden");
+	assert.equal(controller.hasUnreadBackgroundResult(), true);
+
+	// Re-opening clears unread badge and displays completed answer
+	controller.open();
+	assert.equal(controller.isOpen(), true);
+	assert.equal(controller.hasUnreadBackgroundResult(), false);
+
+	// Ctrl+C explicitly aborts an active stream and keeps panel open
+	const abortPending = controller.ask("third question");
+	assert.equal(controller.isStreaming(), true);
+	controller.handleKey("\x03"); // Ctrl+C stops stream explicitly
+	assert.equal(capturedSignal?.aborted, true, "Ctrl+C should explicitly abort active stream");
+	await abortPending;
 	assert.equal(controller.isStreaming(), false);
 	assert.equal(controller.isOpen(), true);
 
-	// Second Esc dismisses when idle
+	// Esc closes when idle
 	controller.handleKey("\x1b");
 	assert.equal(controller.isOpen(), false);
 });
@@ -196,13 +214,13 @@ test("BtwOverlayController supports copy, promote-to-fork, clear, keyboard, mous
 	await new Promise((r) => setTimeout(r, 5));
 	assert.match(promotedSeed, /Promoted from ephemeral \/btw side-chat/);
 
-	// Verify exact footer button hit-region x..x+width alignment against rendered text
+	// Verify exact footer button hit-region x..x+width alignment against rendered text (NAV mode)
 	const lines = controller.render(100, 20);
 	const expectedButtons: Array<[string, string]> = [
 		["copy", "[y Copy]"],
 		["promote", "[f Promote]"],
 		["clear", "[x Clear]"],
-		["close", "[Esc Close]"],
+		["close", "[Esc Hide]"],
 	];
 	for (const [type, label] of expectedButtons) {
 		const region = controller.getHitRegions().find((r) => r.action.type === type);
@@ -239,9 +257,9 @@ test("BtwOverlayController sanitizes CSI/OSC escapes in rendered output and past
 
 	await controller.open("Question\x1b[2J\x1b[Hhere");
 
-	// Bracketed paste with embedded CSI, CR, LF, and C0 controls
+	// Bracketed paste strips embedded CSI & C0 controls while preserving clean multiline newlines
 	controller.handleKey("\x1b[200~hello\x1b[2J\r\n\x07world\x1b[201~");
-	assert.equal(controller.getState().inputValue, "helloworld");
+	assert.equal(controller.getState().inputValue, "hello\nworld");
 
 	const lines = controller.render(80, 16);
 	for (const line of lines) {
@@ -409,4 +427,100 @@ test("BtwOverlayController accepts Kitty CSI-u printable input and invokes onCle
 	currentSessionId = "sess-b";
 	controller.open();
 	assert.equal(clearCount, 2);
+});
+
+test("BtwOverlayController supports regular-chat UI (boxed prompt, thinking, expandable tools) and full Vim/readline keybinds", async () => {
+	let copied = "";
+	let promoted = 0;
+	let bgToastTurnId = "";
+	const controller = new BtwOverlayController({
+		getContextInput: () => ({ sessionId: "sess-ux" }),
+		copyFn: (t) => {
+			copied = t;
+		},
+		promoteToForkFn: () => {
+			promoted++;
+		},
+		onBackgroundComplete: (turn) => {
+			bgToastTurnId = turn.id;
+		},
+		askFn: async ({ onThinking, onToolStart, onToolEnd, onDelta }) => {
+			onThinking?.("Checking workspace-view.ts key routing");
+			onToolStart?.({
+				id: "tool-1",
+				name: "read",
+				target: "extensions/lazypi/workspace-view.ts",
+				args: { path: "extensions/lazypi/workspace-view.ts" },
+			});
+			onToolEnd?.({
+				id: "tool-1",
+				status: "ok",
+				summary: "42 lines",
+				output: "line 1\nline 2\nline 3",
+				durationMs: 12,
+			});
+			onDelta(Array.from({ length: 24 }, (_, i) => `Paragraph line ${i + 1}`).join("\n\n"));
+		},
+	});
+
+	await controller.open("Where is Esc handled?");
+	// INSERT mode shortcuts: Ctrl+Y copies, Alt+F promotes, Shift+Enter inserts newline, Ctrl+W deletes word
+	controller.handleKey("\x19"); // Ctrl+Y
+	await new Promise((r) => setTimeout(r, 5));
+	assert.match(copied, /Paragraph line 1/);
+
+	controller.handleKey("\x1bf"); // Alt+F
+	await new Promise((r) => setTimeout(r, 5));
+	assert.equal(promoted, 1);
+
+	controller.handleKey("first second");
+	controller.handleKey("\x17"); // Ctrl+W deletes "second"
+	assert.equal(controller.getState().inputValue, "first ");
+	controller.handleKey("\x0a"); // Ctrl+J inserts newline
+	controller.handleKey("line2");
+	assert.equal(controller.getState().inputValue, "first \nline2");
+
+	// Ctrl+C when idle clears non-empty input instead of closing
+	controller.handleKey("\x03");
+	assert.equal(controller.getState().inputValue, "");
+	assert.equal(controller.isOpen(), true);
+
+	// Render wide frame -> boxed prompt + collapsible tool row present
+	const wideInsert = stripAnsi(controller.render(100, 24).join("\n"));
+	assert.match(wideInsert, /INSERT/);
+	assert.match(wideInsert, /Ctrl\+Y Copy/);
+	assert.match(wideInsert, /Alt\+F Promote/);
+
+	// Tab enters NAV mode; g jumps to top, Space expands tool call, i returns to INSERT, q hides
+	controller.handleKey("\t");
+	assert.equal(controller.getState().focus, "answer");
+	controller.handleKey("g");
+	assert.equal(controller.getState().scrollOffset, 0);
+
+	const navFrameTop = stripAnsi(controller.render(100, 24).join("\n"));
+	assert.match(navFrameTop, /NAV/);
+	assert.match(navFrameTop, /read/);
+	assert.match(navFrameTop, /workspace-view\.ts/);
+
+	// First Space jumps to tool row (or expands if already on it), second Space toggles expanded
+	controller.handleKey(" ");
+	controller.handleKey(" ");
+	assert.equal(controller.getState().turns[0]!.tools![0]!.expanded, true);
+
+	// Kitty CSI-u Shift+J scrolls down a full page; G jumps to bottom
+	controller.handleKey("\x1b[106;2u");
+	assert.ok(controller.getState().scrollOffset > 0, "Kitty Shift+J should scroll down");
+	controller.handleKey("G");
+	const atBottom = controller.getState().scrollOffset;
+	assert.ok(atBottom > 0);
+
+	// i returns to input mode
+	controller.handleKey("i");
+	assert.equal(controller.getState().focus, "input");
+
+	// Tab back to NAV, q hides cleanly
+	controller.handleKey("\t");
+	controller.handleKey("q");
+	assert.equal(controller.isOpen(), false);
+	assert.equal(bgToastTurnId, "", "already-open completion should not fire background toast");
 });

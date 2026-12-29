@@ -262,9 +262,52 @@ test("/btw opens side chat, streams answer, and dismisses cleanly", async () => 
 	assert.equal(hub.btwOverlay.getState().turns.length, 1);
 	assert.match(hub.btwOverlay.getState().turns[0]!.answer, /Answer to: what is x?/);
 
-	// Esc dismisses
+	// Esc hides modal cleanly
 	assert.equal(hub.handleKey("\x1b"), true);
 	assert.equal(hub.isAnyModalOpen(), false);
+});
+
+test("/btw keeps running in background after Esc or closeAllModals and exposes status bar badge & toast", async () => {
+	let finishStream: (() => void) | undefined;
+	const toasts: string[] = [];
+	const hub = new TaskboardHub({
+		showToast: (msg) => toasts.push(msg),
+		btwAskFn: async ({ onDelta, signal }) => {
+			onDelta("Part 1 ");
+			await new Promise<void>((resolve) => {
+				finishStream = () => {
+					if (!signal.aborted) onDelta("Part 2");
+					resolve();
+				};
+			});
+			return "Part 1 Part 2";
+		},
+	});
+
+	hub.openBtw("slow background question");
+	assert.equal(hub.btwOverlay.isOpen(), true);
+	assert.equal(hub.btwOverlay.isStreaming(), true);
+
+	// Esc closes panel without aborting background stream
+	assert.equal(hub.handleKey("\x1b"), true);
+	assert.equal(hub.isAnyModalOpen(), false);
+	assert.equal(hub.btwOverlay.isStreaming(), true);
+	const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+	assert.match(strip(hub.getBtwBackgroundBadge(0)), /\/btw/);
+
+	// Switching to another modal (closeAllModals) also preserves background stream
+	hub.openViewSwitcher();
+	assert.equal(hub.btwOverlay.isStreaming(), true);
+	hub.closeAllModals();
+
+	// Complete in background -> toast fires and ready badge appears
+	finishStream?.();
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(hub.btwOverlay.isStreaming(), false);
+	assert.equal(hub.btwOverlay.hasUnreadBackgroundResult(), true);
+	assert.match(strip(hub.getBtwBackgroundBadge(0)), /\/btw ready/);
+	assert.ok(toasts.some((t) => t.includes("/btw ready")));
+	assert.equal(hub.btwOverlay.getState().turns[0]!.answer, "Part 1 Part 2");
 });
 
 test("/apply-preset applies and reverts preset and updates status bar badge", async () => {

@@ -138,6 +138,13 @@ export class TaskboardHub {
 			promoteToForkFn: deps.btwPromoteToForkFn,
 			getContextInput: deps.getBtwContext,
 			onClear: deps.btwOnClear,
+			onBackgroundComplete: (turn) => {
+				if (turn.error) {
+					this.deps.showToast?.(`/btw failed: ${turn.error}`, "error");
+				} else {
+					this.deps.showToast?.("/btw ready — run /btw or click badge to view", "info");
+				}
+			},
 			onStateChange: () => {
 				if (!this.btwOverlay.isOpen() && this.activeModal === "btw") {
 					this.clearActiveModal();
@@ -452,7 +459,7 @@ export class TaskboardHub {
 				this.viewSwitcherModal.close();
 			}
 			if (this.btwOverlay.isOpen()) {
-				this.btwOverlay.closeImmediate();
+				this.btwOverlay.hide();
 			}
 			if (!this.quotaModal.isClosed()) {
 				this.quotaModal.handleKey("\x1b");
@@ -765,13 +772,41 @@ export class TaskboardHub {
 		return false;
 	}
 
-	public compositeActiveModal(screen: string[], width: number, height: number): void {
+	public dispose(): void {
+		this.btwOverlay.closeImmediate();
+	}
+
+	public getBtwBackgroundBadge(spinnerFrame = 0): string {
+		if (this.btwOverlay.isOpen()) return "";
+		const g = getGlyphs();
+		if (this.btwOverlay.isStreaming()) {
+			const safeIdx =
+				((spinnerFrame % STREAM_WAVE_POSITIONS.length) + STREAM_WAVE_POSITIONS.length) %
+				STREAM_WAVE_POSITIONS.length;
+			const active = STREAM_WAVE_POSITIONS[safeIdx]!;
+			let wave = "";
+			for (let i = 0; i < 3; i++) {
+				wave += active.includes(i as never)
+					? paint(g.waveOn, PALETTE.accent, PALETTE.bold)
+					: paint(g.waveOff, PALETTE.inkMuted);
+			}
+			return `${wave} ${paint("/btw", PALETTE.accent, PALETTE.bold)}`;
+		}
+		if (this.btwOverlay.hasUnreadBackgroundResult()) {
+			return paint(`${g.diamond} /btw ready`, PALETTE.success, PALETTE.bold);
+		}
+		return "";
+	}
+
+	public compositeActiveModal(screen: string[], width: number, height: number, spinnerFrame = 0): void {
 		if (!this.isAnyModalOpen() || width <= 0 || height <= 0 || screen.length === 0) {
 			return;
 		}
 
-		const boxW = Math.max(1, Math.min(width, Math.max(Math.min(width, 60), Math.floor(width * 0.84))));
-		const boxH = Math.max(1, Math.min(height, Math.max(Math.min(height, 14), Math.floor(height * 0.8))));
+		const wRatio = this.activeModal === "btw" ? 0.88 : 0.84;
+		const hRatio = this.activeModal === "btw" ? 0.84 : 0.8;
+		const boxW = Math.max(1, Math.min(width, Math.max(Math.min(width, 60), Math.floor(width * wRatio))));
+		const boxH = Math.max(1, Math.min(height, Math.max(Math.min(height, 14), Math.floor(height * hRatio))));
 		const xOffset = Math.max(0, Math.floor((width - boxW) / 2));
 		const yOffset = Math.max(0, Math.floor((height - boxH) / 2));
 		this.lastModalOffset = { x: xOffset, y: yOffset };
@@ -790,7 +825,7 @@ export class TaskboardHub {
 				break;
 			}
 			case "btw": {
-				lines = this.btwOverlay.render(boxW, boxH, { xOffset, yOffset });
+				lines = this.btwOverlay.render(boxW, boxH, { xOffset, yOffset, spinnerFrame });
 				break;
 			}
 			case "workflows": {
@@ -856,11 +891,20 @@ export class TaskboardHub {
 		return lines.slice(0, height);
 	}
 
-	public getStatusBarExtras(maxWidth: number, opts?: { includeQuota?: boolean }): string {
+	public getStatusBarExtras(
+		maxWidth: number,
+		opts?: { includeQuota?: boolean; includeBtw?: boolean; spinnerFrame?: number },
+	): string {
 		const budget = Math.max(0, Math.floor(maxWidth));
 		if (budget === 0) return "";
 
 		const parts: string[] = [];
+		if (opts?.includeBtw !== false) {
+			const btwBadge = stripForcedBg(
+				sanitizeTerminalLine(this.getBtwBackgroundBadge(opts?.spinnerFrame ?? 0)),
+			).trim();
+			if (btwBadge) parts.push(btwBadge);
+		}
 		const viewBadge = stripForcedBg(sanitizeTerminalLine(this.overlayHost.formatActiveViewBadge())).trim();
 		if (viewBadge) parts.push(viewBadge);
 

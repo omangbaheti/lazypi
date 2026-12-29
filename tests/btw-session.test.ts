@@ -328,3 +328,101 @@ test("BtwEphemeralSessionManager falls back to ctx.modelRegistry.streamSimple wi
 		/Rate limit exceeded/,
 	);
 });
+
+test("buildEphemeralForkEntries sanitizes dangling in-flight toolCall blocks without breaking parentId chain", () => {
+	const cwd = "/tmp/repo-mid-turn";
+	const entries: FileEntry[] = [
+		{
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "parent-mid-turn",
+			timestamp: "2026-12-29T10:00:00.000Z",
+			cwd,
+		},
+		{
+			type: "message",
+			id: "u1",
+			parentId: null,
+			timestamp: "2026-12-29T10:00:01.000Z",
+			message: { role: "user", content: "Run build", timestamp: 1000 },
+		},
+		{
+			type: "message",
+			id: "a1",
+			parentId: "u1",
+			timestamp: "2026-12-29T10:00:02.000Z",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "text", text: "Let me check..." },
+					{ type: "toolCall", id: "orphan-tc-1", name: "bash", arguments: { command: "npm test" } },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-6",
+				usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "toolUse",
+				timestamp: 2000,
+			},
+		},
+	];
+	const parent = SessionManager.inMemory(cwd, undefined, entries);
+	const forked = buildEphemeralForkEntries(parent, cwd, "btw-clean-fork");
+	const sm = SessionManager.inMemory(cwd, undefined, forked.entries);
+	const msgs = sm.buildSessionContext().messages;
+	assert.equal(msgs.length, 2);
+	const assistant = msgs[1] as { content: Array<{ type: string }> };
+	assert.equal(assistant.content.some((b) => b.type === "toolCall"), false, "dangling toolCall must be stripped");
+	assert.equal(assistant.content.some((b) => b.type === "text"), true, "text block should be preserved");
+});
+
+test("BtwEphemeralSessionManager routes bridged antigravity models with cacheRetention=none, context injection, and thinking_delta", async () => {
+	const parent = makeParentSessionManager(process.cwd());
+	const agyModel = {
+		...makeModel("gemini-4-neon", "antigravity"),
+		api: "agy-bridge",
+		baseUrl: "agy-bridge://antigravity",
+	};
+	let capturedOpts: Record<string, unknown> | undefined;
+	let capturedSystemPrompt = "";
+	const thinkingChunks: string[] = [];
+	const phases: Array<string | undefined> = [];
+
+	const fakeCtx = {
+		cwd: process.cwd(),
+		model: agyModel,
+		sessionManager: parent,
+		getSystemPrompt: () => "Host prompt",
+		modelRegistry: {
+			runtime: {}, // Even when host runtime exists, bridged provider must use isolated ephemeral streamSimple
+			streamSimple: (_m: unknown, ctxArg: { systemPrompt?: string }, opts: Record<string, unknown>) => {
+				capturedSystemPrompt = ctxArg.systemPrompt ?? "";
+				capturedOpts = opts;
+				return (async function* () {
+					yield { type: "thinking_delta", delta: "Analyzing context..." };
+					yield { type: "text_delta", delta: "Concise answer" };
+				})();
+			},
+		},
+	} as unknown as ExtensionContext;
+
+	const manager = new BtwEphemeralSessionManager();
+	const ans = await manager.ask(fakeCtx, {
+		question: "What are we refactoring?",
+		contextSnapshot: buildBtwContextSnapshot({
+			sessionId: "parent-session-1",
+			messages: [{ role: "user", content: "We are refactoring workspace-view.ts" }],
+		}),
+		history: [],
+		signal: new AbortController().signal,
+		onDelta: () => {},
+		onThinking: (d) => thinkingChunks.push(d),
+		onPhase: (p) => phases.push(p),
+	});
+
+	assert.equal(ans, "Concise answer");
+	assert.equal(capturedOpts?.cacheRetention, "none", "bridged provider must receive cacheRetention=none");
+	assert.match(capturedSystemPrompt, /workspace-view\.ts/, "context snapshot must be injected into systemPrompt");
+	assert.deepEqual(thinkingChunks, ["Analyzing context..."]);
+	assert.ok(phases.includes("thinking") && phases.includes("text"));
+});

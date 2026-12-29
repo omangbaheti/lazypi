@@ -719,6 +719,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			clearInterval(this.cursorBlinkTimer);
 			this.cursorBlinkTimer = undefined;
 		}
+		this.taskboardHub.dispose();
 		this.transcriptCache.clear();
 		this.skillContentCache.clear();
 	}
@@ -4518,6 +4519,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			case "open_quota":
 				this.openQuotaModal();
 				return;
+			case "open_btw":
+				this.openBtwOverlay();
+				return;
 		}
 	}
 
@@ -4538,7 +4542,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			: meta.bashRunning
 				? "bash"
 				: undefined;
-		this.syncStreamAnimation(Boolean(meta.streaming && !meta.awaitingUserAnswer));
+		const btwStreaming = this.taskboardHub.btwOverlay.isStreaming();
+		this.syncStreamAnimation(Boolean((meta.streaming && !meta.awaitingUserAnswer) || btwStreaming));
 
 		const narrow = safeWidth < 76;
 		const rawDockHeight = Math.max(
@@ -4956,7 +4961,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					dimBackdropScreen(screen);
 					this.presetsModal.composite(screen, safeWidth, termHeight, this.cursorBlinkVisible);
 				} else if (this.taskboardHub.isAnyModalOpen()) {
-					this.taskboardHub.compositeActiveModal(screen, safeWidth, termHeight);
+					this.taskboardHub.compositeActiveModal(screen, safeWidth, termHeight, this.streamSpinnerFrame);
 				} else if (this.taskboardHub.isDiffReviewActive()) {
 					this.hitRegions = [];
 					return this.taskboardHub.renderFullScreenDiffReview(
@@ -6871,10 +6876,15 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		);
 		const jumpBtn = k("Ctrl+J", "jump");
 		const helpBtn = k("?", "help");
+		const btwBadge = this.taskboardHub.getBtwBackgroundBadge(this.streamSpinnerFrame);
 		const showJump = width >= 64;
-		const navRightCore = showJump
+		const navRightBase = showJump
 			? `${zenBtn}${sep}${jumpBtn}${sep}${helpBtn}`
 			: `${zenBtn}${sep}${helpBtn}`;
+		const showBtwBadge =
+			Boolean(btwBadge) &&
+			visibleWidth(baseLeft) + visibleWidth(btwBadge) + sepW + visibleWidth(navRightBase) + 4 <= width;
+		const navRightCore = showBtwBadge ? `${btwBadge}${sep}${navRightBase}` : navRightBase;
 		const cleanQuotaBar = quotaBar?.trim() ?? "";
 		const showQuotaBar =
 			Boolean(cleanQuotaBar) &&
@@ -6886,6 +6896,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			extrasBudget >= 10
 				? this.taskboardHub.getStatusBarExtras(extrasBudget, {
 						includeQuota: !showQuotaBar,
+						includeBtw: !showBtwBadge,
+						spinnerFrame: this.streamSpinnerFrame,
 					})
 				: "";
 		const left = statusExtras ? `${baseLeft}${sep}${statusExtras}` : baseLeft;
@@ -6897,6 +6909,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const helpW = visibleWidth(helpBtn);
 
 		let cursorX = rightStartX;
+		if (showBtwBadge) {
+			const btwW = visibleWidth(btwBadge);
+			this.hitRegions.push({
+				x: cursorX,
+				y: rowY,
+				width: btwW,
+				height: 1,
+				action: { type: "open_btw" },
+			});
+			cursorX += btwW + sepW;
+		}
 		this.hitRegions.push({
 			x: cursorX,
 			y: rowY,
