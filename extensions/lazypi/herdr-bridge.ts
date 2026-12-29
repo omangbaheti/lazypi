@@ -409,6 +409,47 @@ export class HerdrBridge {
 		return { ok: true, tabId, paneId };
 	}
 
+	async spawnCommandInNewTab(options: {
+		workspaceId?: string;
+		cwd: string;
+		label: string;
+		command: string;
+		focus?: boolean;
+	}): Promise<{ ok: boolean; workspaceId?: string; tabId?: string; paneId?: string; error?: string }> {
+		const params: Record<string, unknown> = {
+			cwd: options.cwd,
+			label: options.label,
+			focus: options.focus ?? false,
+		};
+		if (options.workspaceId) params.workspace_id = options.workspaceId;
+
+		const created = await this.requestFn("tab.create", params, 5000);
+		if (!created.ok) {
+			return { ok: false, error: created.error.message };
+		}
+		const tabObj = created.result.tab as { tab_id?: string; workspace_id?: string } | undefined;
+		const rootPane = created.result.root_pane as { pane_id?: string } | undefined;
+		const paneId =
+			rootPane?.pane_id ??
+			(typeof created.result.pane_id === "string" ? created.result.pane_id : undefined);
+		const tabId =
+			tabObj?.tab_id ??
+			(typeof created.result.tab_id === "string" ? created.result.tab_id : undefined);
+		const workspaceId =
+			tabObj?.workspace_id ??
+			(typeof created.result.workspace_id === "string" ? created.result.workspace_id : options.workspaceId);
+
+		if (!paneId) {
+			return { ok: false, workspaceId, tabId, error: "Herdr tab.create did not return a pane_id" };
+		}
+
+		const sent = await this.sendTextToPane(paneId, options.command, true);
+		if (!sent) {
+			return { ok: false, workspaceId, tabId, paneId, error: "Created Herdr tab but failed to start command" };
+		}
+		return { ok: true, workspaceId, tabId, paneId };
+	}
+
 	/**
 	 * Spawn a Pi session in its own 1-tab Herdr workspace so each thread stays isolated
 	 * and switching threads feels like an instant in-place hotswap inside LazyPi.

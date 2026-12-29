@@ -27,6 +27,7 @@ export interface IterationLoopConfig {
 	maxDurationMs?: number;
 	freshContextHandoff: boolean;
 	stopOnConsecutiveFailures?: number;
+	preset?: string;
 	model?: string;
 	thinking?: string;
 	maxHandoffChars?: number;
@@ -421,7 +422,8 @@ export type TopologyKind =
 	| "pipeline"
 	| "fan-out-fan-in"
 	| "builder-reviewer"
-	| "org-kanban-dispatch";
+	| "org-kanban-dispatch"
+	| "custom";
 
 export type WorkflowNodeStatus =
 	| "pending"
@@ -453,6 +455,7 @@ export interface WorkflowNodeDef {
 	id: string;
 	name: string;
 	role?: string;
+	preset?: string;
 	prompt?: string;
 	dependsOn: string[];
 	continueOnError?: boolean;
@@ -477,6 +480,7 @@ export interface WorkflowNodeState {
 	id: string;
 	name: string;
 	role?: string;
+	preset?: string;
 	dependsOn: string[];
 	status: WorkflowNodeStatus;
 	startedAt?: number;
@@ -837,6 +841,29 @@ export function createTopologyTemplate(
 				],
 			};
 		}
+		case "custom": {
+			return {
+				id: options.id ?? "tpl-custom",
+				name: options.name ?? "Custom Topology",
+				description: "User-defined DAG topology with parallel branches, joins, and retry loops",
+				topology: "custom",
+				maxConcurrency: options.maxConcurrency ?? 4,
+				nodes: [
+					{
+						id: "plan",
+						name: "Plan",
+						role: "planner",
+						dependsOn: [],
+					},
+					{
+						id: "execute",
+						name: "Execute",
+						role: "builder",
+						dependsOn: ["plan"],
+					},
+				],
+			};
+		}
 	}
 }
 
@@ -917,6 +944,7 @@ export class WorkflowDagRunner {
 				id: def.id,
 				name: def.name,
 				role: def.role,
+				preset: def.preset,
 				dependsOn: [...def.dependsOn],
 				status: "pending",
 				costUsd: 0,
@@ -1324,6 +1352,7 @@ const VALID_TOPOLOGIES = new Set<TopologyKind>([
 	"fan-out-fan-in",
 	"builder-reviewer",
 	"org-kanban-dispatch",
+	"custom",
 ]);
 
 export function loadWorkflowDefinitions(
@@ -1380,4 +1409,70 @@ export function saveWorkflowDefinitions(
 		}
 		return false;
 	}
+}
+
+export function collectAncestorNodeIds(def: WorkflowDefinition, nodeId: string): string[] {
+	const byId = new Map<string, WorkflowNodeDef>();
+	for (const n of def.nodes) byId.set(n.id, n);
+	const target = byId.get(nodeId);
+	if (!target) return [];
+	const visited = new Set<string>();
+	const stack = [...target.dependsOn];
+	while (stack.length > 0) {
+		const cur = stack.pop()!;
+		if (visited.has(cur) || !byId.has(cur)) continue;
+		visited.add(cur);
+		for (const dep of byId.get(cur)!.dependsOn) stack.push(dep);
+	}
+	return Array.from(visited);
+}
+
+export function upsertWorkflowDefinition(
+	definition: WorkflowDefinition,
+	options?: { filePath?: string; originalId?: string },
+): { ok: boolean; errors?: string[]; definitions: WorkflowDefinition[] } {
+	const filePath = options?.filePath ?? resolveWorkflowDefinitionsPath();
+	const validation = validateWorkflowDag(definition);
+	if (!validation.valid) {
+		return { ok: false, errors: validation.errors, definitions: loadWorkflowDefinitions(filePath) };
+	}
+	const existing = loadWorkflowDefinitions(filePath);
+	const now = Date.now();
+	const cleanDef: WorkflowDefinition = {
+		...definition,
+		id: definition.id.trim(),
+		name: definition.name.trim() || definition.id.trim(),
+		description: definition.description?.trim() || undefined,
+		createdAt: definition.createdAt ?? now,
+		updatedAt: now,
+		nodes: definition.nodes.map((n) => ({
+			...n,
+			id: n.id.trim(),
+			name: n.name.trim() || n.id.trim(),
+			role: n.role?.trim() || undefined,
+			preset: n.preset?.trim() || undefined,
+			prompt: n.prompt?.trim() || undefined,
+			dependsOn: Array.from(new Set(n.dependsOn.map((d) => d.trim()).filter(Boolean))),
+			retryTargetNodeId: n.retryTargetNodeId?.trim() || undefined,
+			metadata: n.metadata && Object.keys(n.metadata).length > 0 ? { ...n.metadata } : undefined,
+		})),
+	};
+	const dropId = options?.originalId?.trim();
+	const next = existing.filter((d) => d.id !== cleanDef.id && (!dropId || d.id !== dropId));
+	next.push(cleanDef);
+	const saved = saveWorkflowDefinitions(next, filePath);
+	return { ok: saved, errors: saved ? undefined : ["Failed to write workflows file"], definitions: saved ? next : existing };
+}
+
+export function deleteWorkflowDefinition(
+	id: string,
+	filePath = resolveWorkflowDefinitionsPath(),
+): { ok: boolean; removed: boolean; definitions: WorkflowDefinition[] } {
+	const existing = loadWorkflowDefinitions(filePath);
+	const next = existing.filter((d) => d.id !== id);
+	if (next.length === existing.length) {
+		return { ok: true, removed: false, definitions: existing };
+	}
+	const saved = saveWorkflowDefinitions(next, filePath);
+	return { ok: saved, removed: saved, definitions: saved ? next : existing };
 }

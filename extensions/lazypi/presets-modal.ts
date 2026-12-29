@@ -200,6 +200,10 @@ export class PresetsModalController {
 
 	private openFlag = false;
 	private view: ModalView = "list";
+	private returnCreateCallbacks?: {
+		onSaved?: (preset: SubagentPreset) => void;
+		onCancel?: () => void;
+	};
 
 	// List view state
 	private listCursor = 0;
@@ -323,6 +327,7 @@ export class PresetsModalController {
 	}
 
 	open(initialArg?: string): void {
+		this.returnCreateCallbacks = undefined;
 		this.deps.store.reload();
 		this.openFlag = true;
 		this.view = "list";
@@ -353,7 +358,30 @@ export class PresetsModalController {
 		this.listScroll = 0;
 	}
 
+	openForCreate(
+		prefillName?: string,
+		callbacks?: { onSaved?: (preset: SubagentPreset) => void; onCancel?: () => void },
+	): void {
+		this.deps.store.reload();
+		this.openFlag = true;
+		this.applyConfirmPreset = undefined;
+		this.applyConfirmImpact = undefined;
+		this.confirmDeleteName = undefined;
+		this.formError = undefined;
+		this.formNote = undefined;
+		this.returnCreateCallbacks = callbacks;
+		const cleanSlug = (prefillName ?? "")
+			.trim()
+			.toLowerCase()
+			.replace(/[^a-z0-9_-]+/g, "-")
+			.replace(/^-+|-+$/g, "")
+			.slice(0, 40);
+		this.startCreateForm(cleanSlug);
+	}
+
 	close(): void {
+		const cancelCb = this.returnCreateCallbacks?.onCancel;
+		this.returnCreateCallbacks = undefined;
 		this.openFlag = false;
 		this.view = "list";
 		this.applyConfirmPreset = undefined;
@@ -370,6 +398,7 @@ export class PresetsModalController {
 		this.hitRegions = [];
 		this.modalBounds = undefined;
 		this.previewBounds = undefined;
+		cancelCb?.();
 	}
 
 	private findModelOption(modelStr: string): PresetModelOption | undefined {
@@ -857,6 +886,12 @@ export class PresetsModalController {
 				? `Updated preset @${result.preset.name}`
 				: `Created preset @${result.preset.name}`,
 		);
+		if (this.returnCreateCallbacks) {
+			const savedCb = this.returnCreateCallbacks.onSaved;
+			this.returnCreateCallbacks = undefined;
+			this.close();
+			savedCb?.(result.preset);
+		}
 		return true;
 	}
 
@@ -1131,6 +1166,10 @@ export class PresetsModalController {
 			this.editConfirmDelete = false;
 			this.formError = undefined;
 			this.formNote = undefined;
+			if (this.returnCreateCallbacks) {
+				this.close();
+				return;
+			}
 			this.view = "list";
 			return;
 		}

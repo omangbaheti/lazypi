@@ -7,7 +7,9 @@ import {
 	type TuiMouseEvent,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { dimBackdropScreen, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
+import { PALETTE, dimBackdropScreen, paint, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
+import { STREAM_WAVE_POSITIONS } from "./prompt-input.ts";
+import { getGlyphs } from "./terminal.ts";
 import {
 	BtwOverlayController,
 	type BtwAskFn,
@@ -75,6 +77,7 @@ export interface TaskboardHubDeps {
 	onHandoff?: (args?: string) => void | Promise<void>;
 	onEmacs?: (args?: string) => void | Promise<void>;
 	onPresets?: (args?: string) => void | Promise<void>;
+	onCreatePreset?: (prefillName?: string, onCreated?: (presetName: string) => void) => void;
 	onDiffReviewToggled?: (active: boolean) => void;
 	isNavMode?: () => boolean;
 	isDiffFocused?: () => boolean;
@@ -90,6 +93,7 @@ export interface TaskboardHubDeps {
 	btwOnClear?: () => void;
 	orgKanbanOptions?: OrgKanbanOptions;
 	workflowsOptions?: WorkflowsModalOptions;
+	onWorkflowsOpened?: () => void;
 	onWorkflowsCommand?: (args: string) => void | Promise<void>;
 	quotaOptions?: QuotaModalOptions;
 	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
@@ -158,6 +162,24 @@ export class TaskboardHub {
 			...deps.workflowsOptions,
 			callbacks: {
 				...wfCallbacks,
+				onOpenPresets: () => {
+					if (wfCallbacks.onOpenPresets) {
+						wfCallbacks.onOpenPresets();
+					} else {
+						void this.deps.onPresets?.();
+					}
+					this.deps.onRequestRender?.();
+				},
+				onCreatePreset: (prefillName, onCreated) => {
+					if (wfCallbacks.onCreatePreset) {
+						wfCallbacks.onCreatePreset(prefillName, onCreated);
+					} else if (this.deps.onCreatePreset) {
+						this.deps.onCreatePreset(prefillName, onCreated);
+					} else {
+						void this.deps.onPresets?.(prefillName || "new");
+					}
+					this.deps.onRequestRender?.();
+				},
 				onClose: () => {
 					wfCallbacks.onClose?.();
 					if (this.activeModal === "workflows") {
@@ -320,6 +342,7 @@ export class TaskboardHub {
 
 	public openWorkflows(args?: string): void {
 		this.closeAllModals();
+		this.deps.onWorkflowsOpened?.();
 		const trimmed = (args ?? "").trim();
 		const lower = trimmed.toLowerCase();
 		if (lower === "templates" || lower === "tpl") {
@@ -328,6 +351,18 @@ export class TaskboardHub {
 			this.workflowsModal.setActiveTab("runs");
 		} else if (lower === "loops") {
 			this.workflowsModal.setActiveTab("loops");
+		} else if (lower === "new" || lower === "create") {
+			this.workflowsModal.openNewWorkflowEditor();
+		} else if (lower === "edit" || lower.startsWith("edit ")) {
+			const query = trimmed.slice(4).trim();
+			if (!this.workflowsModal.openEditWorkflow(query || undefined)) {
+				this.workflowsModal.setActiveTab("templates");
+			}
+		} else if (lower === "inspect" || lower.startsWith("inspect ")) {
+			const query = trimmed.slice(7).trim();
+			if (!this.workflowsModal.openTemplateInspector(query || undefined)) {
+				this.workflowsModal.setActiveTab("templates");
+			}
 		} else if (trimmed.length > 0 && this.deps.onWorkflowsCommand) {
 			void this.deps.onWorkflowsCommand(trimmed);
 		} else if (this.workflowsModal.getRunsCount() === 0) {

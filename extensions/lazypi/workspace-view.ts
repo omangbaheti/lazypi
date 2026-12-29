@@ -218,6 +218,7 @@ export interface WorkspaceCallbacks {
 	onToggleRemoteHost?: RemoteHerdrModalCallbacks["onToggleHost"];
 	orgAgendaFiles?: string[];
 	workflowsOptions?: WorkflowsModalOptions;
+	onWorkflowsOpened?: () => void;
 	onWorkflowsCommand?: (args: string) => void | Promise<void>;
 	getSessionMeta(): {
 		cwd?: string;
@@ -587,6 +588,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 								: (this.callbacks.onOpenEmacsStatus ?? this.callbacks.onJumpToEmacs)?.(args)
 					: undefined,
 			onPresets: (args) => this.openPresetsModal(args),
+			onCreatePreset: (prefillName, onCreated) => this.openCreatePresetModal(prefillName, onCreated),
 			isNavMode: () =>
 				this.activeFocus !== "prompt" &&
 				!this.presetsModal.isOpen() &&
@@ -647,6 +649,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				files: this.callbacks.orgAgendaFiles,
 			},
 			workflowsOptions: this.callbacks.workflowsOptions,
+			onWorkflowsOpened: this.callbacks.onWorkflowsOpened,
 			onWorkflowsCommand: this.callbacks.onWorkflowsCommand,
 			quotaOptions: {
 				onRefresh: this.callbacks.onRefreshQuota
@@ -1075,6 +1078,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.quickJumpOpen = false;
 		this.helpOpen = false;
 		this.presetsModal.open(initialArg);
+		this.tui.requestRender();
+	}
+
+	openCreatePresetModal(prefillName?: string, onCreated?: (presetName: string) => void): void {
+		this.forkModalOpen = false;
+		this.quickJumpOpen = false;
+		this.helpOpen = false;
+		this.presetsModal.openForCreate(prefillName, {
+			onSaved: (preset) => {
+				this.taskboardHub.workflowsModal.setPresets(this.presets.getAll());
+				onCreated?.(preset.name);
+				this.tui.requestRender();
+			},
+			onCancel: () => {
+				this.tui.requestRender();
+			},
+		});
 		this.tui.requestRender();
 	}
 

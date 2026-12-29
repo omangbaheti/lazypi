@@ -65,7 +65,11 @@ import {
 	createOpenCodeGoQuotaAdapter,
 	QuotaTracker,
 } from "./quota-tracker.ts";
-import { WorkflowRuntimeManager } from "./workflows-runtime.ts";
+import {
+	buildWorkflowThreadNodes,
+	parseWorkflowThreadSessionPath,
+	WorkflowRuntimeManager,
+} from "./workflows-runtime.ts";
 import {
 	attachRemoteSession,
 	buildRemoteThreadNodes,
@@ -452,6 +456,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		modal.setTemplates(workflowRuntime.getTemplates());
 		modal.setRuns(workflowRuntime.getRuns());
 		modal.setLoops(workflowRuntime.getLoops());
+		modal.setPresets(presetStore.getAll());
 		overlayTui?.requestRender();
 	};
 
@@ -466,6 +471,19 @@ export default function lazypi(pi: ExtensionAPI): void {
 			lastCtx?.model
 				? { provider: lastCtx.model.provider, id: lastCtx.model.id }
 				: undefined,
+		getPresets: () => {
+			presetStore.reload(lastCtx?.cwd ?? process.cwd());
+			return presetStore.getAll();
+		},
+		getAvailableSkills: () => extensions.getSkills(),
+		getAvailableMcpServers: () => extensions.getMcpServers(),
+		herdr: {
+			isAvailable: () => herdrBridge.isAvailable(),
+			getWorkspaceId: () => herdrBridge.resolveCurrentWorkspaceId(herdrSnapshot),
+			spawnCommandInNewTab: (opts) => herdrBridge.spawnCommandInNewTab(opts),
+			closePane: (paneId) => herdrBridge.closePane(paneId),
+			focusPane: (paneId, wsId, tabId) => herdrBridge.focusThreadPane(paneId, wsId, tabId),
+		},
 		onUpdate: () => {
 			syncWorkflowsModal();
 		},
@@ -498,10 +516,16 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (loopMatch) {
 			const raw = loopMatch[1]!.trim();
 			const pipeIdx = raw.indexOf("|");
-			const goal = (pipeIdx >= 0 ? raw.slice(0, pipeIdx) : raw).trim();
+			let goal = (pipeIdx >= 0 ? raw.slice(0, pipeIdx) : raw).trim();
 			const verifyCommand = pipeIdx >= 0 ? raw.slice(pipeIdx + 1).trim() || undefined : undefined;
+			let preset: string | undefined;
+			const presetMatch = goal.match(/^@([a-z0-9][a-z0-9_-]{0,39})\s+(.+)$/i);
+			if (presetMatch) {
+				preset = presetMatch[1]!.toLowerCase();
+				goal = presetMatch[2]!.trim();
+			}
 			if (goal) {
-				workflowRuntime.startLoop({ goal, verifyCommand, maxIterations: 5 });
+				workflowRuntime.startLoop({ goal, verifyCommand, preset, maxIterations: 5 });
 				syncWorkflowsModal();
 				view?.taskboardHub.workflowsModal.setActiveTab("loops");
 				overlayTui?.requestRender();
@@ -1587,6 +1611,34 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	const activateThread = async (node: ThreadNode, ctx?: ExtensionContext) => {
 		const target = ctx ?? lastCtx;
+		const wfTarget = parseWorkflowThreadSessionPath(node.sessionPath);
+		if (wfTarget) {
+			if (wfTarget.kind === "node" && node.paneId && herdrBridge.isAvailable()) {
+				const focused = await herdrBridge.focusThreadPane(
+					node.paneId,
+					node.workspaceId,
+					node.tabId,
+				);
+				if (focused) {
+					view?.showToast(`Focused Herdr pane for ${node.name}`);
+					return;
+				}
+			}
+			syncWorkflowsModal();
+			if (wfTarget.kind === "loop") {
+				view?.taskboardHub.openWorkflows("loops");
+				view?.taskboardHub.workflowsModal.focusLoop(wfTarget.loopId, true);
+			} else {
+				view?.taskboardHub.openWorkflows("runs");
+				view?.taskboardHub.workflowsModal.focusRun(
+					wfTarget.runId,
+					wfTarget.kind === "node" ? wfTarget.nodeId : undefined,
+					wfTarget.kind === "node",
+				);
+			}
+			overlayTui?.requestRender();
+			return;
+		}
 		if (node.isCurrent) {
 			view?.showToast("Already on current thread");
 			return;
@@ -1722,6 +1774,18 @@ export default function lazypi(pi: ExtensionAPI): void {
 	};
 
 	const resolveThread = async (node: ThreadNode) => {
+		const wfTarget = parseWorkflowThreadSessionPath(node.sessionPath);
+		if (wfTarget) {
+			if (wfTarget.kind === "loop") {
+				workflowRuntime.dismissLoop(wfTarget.loopId);
+			} else {
+				workflowRuntime.dismissRun(wfTarget.runId);
+			}
+			syncWorkflowsModal();
+			view?.showToast(`Dismissed ${node.name}`);
+			overlayTui?.requestRender();
+			return;
+		}
 		threadStore = loadThreadStore(threadStorePath);
 		markThreadResolved(
 			threadStore,
@@ -2514,8 +2578,13 @@ export default function lazypi(pi: ExtensionAPI): void {
 							},
 							getThreadTree: () => {
 								const remoteSnaps = remoteManager.getSnapshots();
-								if (remoteSnaps.length === 0) return threadTree;
-								return [...threadTree, ...buildRemoteThreadNodes(remoteSnaps)];
+								const wfNodes = buildWorkflowThreadNodes(
+									workflowRuntime.getRuns(),
+									workflowRuntime.getLoops(),
+									{ cwd: lastCtx?.cwd ?? process.cwd() },
+								);
+								if (remoteSnaps.length === 0 && wfNodes.length === 0) return threadTree;
+								return [...threadTree, ...wfNodes, ...buildRemoteThreadNodes(remoteSnaps)];
 							},
 							isThreadsDelegated: () => !sharedThreadsLeader.isLeader,
 							onFocusSharedThreads: (opts) => {
@@ -2693,6 +2762,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 								templates: workflowRuntime.reloadTemplates(),
 								runs: workflowRuntime.getRuns(),
 								loops: workflowRuntime.getLoops(),
+								getPresets: () => presetStore.getAll(),
+								getTemplateSource: (id) => workflowRuntime.getTemplateSource(id),
 								callbacks: {
 									onStartTemplate: (tpl, goal) => {
 										workflowRuntime.startTemplate(tpl, goal);
@@ -2705,6 +2776,16 @@ export default function lazypi(pi: ExtensionAPI): void {
 										syncWorkflowsModal();
 										view?.taskboardHub.workflowsModal.setActiveTab("loops");
 										overlayTui?.requestRender();
+									},
+									onSaveTemplate: (def, originalId) => {
+										const res = workflowRuntime.saveTemplate(def, originalId);
+										if (res.ok) syncWorkflowsModal();
+										return res;
+									},
+									onDeleteTemplate: (tpl) => {
+										const res = workflowRuntime.deleteTemplate(tpl.id);
+										syncWorkflowsModal();
+										return res;
 									},
 									onPauseResumeRun: (run) => {
 										workflowRuntime.pauseOrResumeRun(run.runId);
@@ -2721,7 +2802,17 @@ export default function lazypi(pi: ExtensionAPI): void {
 									onCancelLoop: (loop) => {
 										workflowRuntime.cancelLoop(loop.config.id);
 									},
+									onFocusNodePane: (paneId, wsId, tabId) => {
+										if (herdrBridge.isAvailable()) {
+											void herdrBridge.focusThreadPane(paneId, wsId, tabId);
+										}
+									},
 								},
+							},
+							onWorkflowsOpened: () => {
+								presetStore.reload(lastCtx?.cwd ?? process.cwd());
+								workflowRuntime.reloadTemplates();
+								syncWorkflowsModal();
 							},
 							onWorkflowsCommand: (args) => {
 								handleWorkflowsCommand(args);
