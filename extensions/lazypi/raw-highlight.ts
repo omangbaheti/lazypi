@@ -32,6 +32,22 @@ const LANG_ALIASES: Record<string, string> = {
 	py: "python",
 	rs: "rust",
 	rb: "ruby",
+	el: "lisp",
+	elisp: "lisp",
+	org: "markdown",
+	svelte: "html",
+	vue: "html",
+	astro: "html",
+	proto: "protobuf",
+	tf: "hcl",
+	fish: "bash",
+	ps1: "powershell",
+	hs: "haskell",
+	ex: "elixir",
+	exs: "elixir",
+	conf: "ini",
+	cfg: "ini",
+	env: "ini",
 	patch: "diff",
 };
 
@@ -67,6 +83,15 @@ const KNOWN_TEXT_LANGS = new Set([
 	"diff",
 	"graphql",
 	"zig",
+	"lisp",
+	"protobuf",
+	"hcl",
+	"powershell",
+	"haskell",
+	"elixir",
+	"scala",
+	"r",
+	"vim",
 ]);
 
 function normalizeLanguage(raw: string | undefined): string | undefined {
@@ -181,9 +206,9 @@ export function highlightJsonLines(json: string): string[] {
 const CODE_TOKEN_RE =
 	/(\/\/.*$|#.*$)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(import|export|from|const|let|var|function|async|await|return|if|else|for|while|switch|case|break|continue|class|interface|type|extends|implements|new|try|catch|finally|throw|typeof|instanceof|in|of|def|elif|pass|with|as|fn|pub|struct|enum|impl|match|mut|mod|use|package|func|go|defer|select|chan)\b|\b(true|false|null|undefined|None|True|False|self|this|super|void|string|number|boolean|unknown|never|any)\b|\b(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b/g;
 
-function highlightCodeLineFallback(line: string): string {
+function highlightCodeLineFallback(line: string, allowReadPrefix = true): string {
 	// Keep leading read-tool line numbers subtly dimmed
-	const lnMatch = line.match(/^(\s*\d+[:|│]\s?)(.*)$/);
+	const lnMatch = allowReadPrefix ? line.match(/^(\s*\d+[:|│]\s?)(.*)$/) : null;
 	const prefix = lnMatch ? paint(lnMatch[1]!, PALETTE.inkMuted) : "";
 	const body = lnMatch ? lnMatch[2]! : line;
 
@@ -638,6 +663,316 @@ function highlightCodemodeOutput(tool: ToolCallRecord, text: string): string[] {
 /**
  * Colorize tool JSON arguments for the Raw transcript tab using terminal-native ANSI.
  */
+const ALL_ANSI_AND_CTRL_RE =
+	/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][\s\S]*?(?:\x07|\x1b\\)|\x1b[PX^_][\s\S]*?(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g;
+
+function cleanSourceLineForHighlighting(line: string): string {
+	if (!line) return "";
+	let out = line.replace(/\r/g, "").replace(/\t/g, "  ");
+	if (out.includes("\x1b") || /[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/.test(out)) {
+		ALL_ANSI_AND_CTRL_RE.lastIndex = 0;
+		out = out.replace(ALL_ANSI_AND_CTRL_RE, "");
+	}
+	return out;
+}
+
+export function detectCodeLanguageFromPath(filePath: string | undefined): string | undefined {
+	if (!filePath) return undefined;
+	const cleaned = filePath
+		.trim()
+		.replace(/^["'`]|["'`]$/g, "")
+		.replace(/\s*\([^)]*\)\s*$/, "")
+		.replace(/:\d+(?::\d+)?$/, "");
+	if (!cleaned) return undefined;
+	try {
+		const piLang = getLanguageFromPath(cleaned)?.trim().toLowerCase();
+		if (piLang) {
+			const mapped = LANG_ALIASES[piLang] ?? piLang;
+			if (mapped && mapped !== "diff") return mapped;
+		}
+	} catch {
+		// fall through to extension lookup
+	}
+	const fallback = languageFromFilePath(cleaned);
+	return fallback && fallback !== "diff" ? fallback : undefined;
+}
+
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 128;
+const MAX_HIGHLIGHT_CACHE_CHARS = 200_000;
+const highlightBlockCache = new Map<string, string[]>();
+
+function cacheGet(key: string): string[] | undefined {
+	const hit = highlightBlockCache.get(key);
+	if (!hit) return undefined;
+	// Refresh LRU recency
+	highlightBlockCache.delete(key);
+	highlightBlockCache.set(key, hit);
+	return hit;
+}
+
+function cacheSet(key: string, value: string[]): void {
+	if (highlightBlockCache.has(key)) {
+		highlightBlockCache.delete(key);
+	} else if (highlightBlockCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+		const oldest = highlightBlockCache.keys().next().value;
+		if (oldest !== undefined) highlightBlockCache.delete(oldest);
+	}
+	highlightBlockCache.set(key, value);
+}
+
+/**
+ * Syntax-highlights an array of source lines for the given file path.
+ * Uses Pi's theme-aware highlightCode() when initialized, falling back cleanly
+ * to adaptive terminal-native token highlighting (JSON / generic code).
+ * Returns null if no code language is detected for the path.
+ */
+export function highlightCodeLinesForPath(
+	filePath: string | undefined,
+	rawLines: readonly string[],
+): string[] | null {
+	const lang = detectCodeLanguageFromPath(filePath);
+	if (!lang) return null;
+	if (rawLines.length === 0) return [];
+
+	const cleaned = rawLines.map(cleanSourceLineForHighlighting);
+	const joined = cleaned.join("\n");
+	const cacheable = joined.length <= MAX_HIGHLIGHT_CACHE_CHARS;
+
+	const fitLength = (lines: string[]): string[] => {
+		if (lines.length === cleaned.length) return lines;
+		if (lines.length > cleaned.length) return lines.slice(0, cleaned.length);
+		const padded = [...lines];
+		while (padded.length < cleaned.length) padded.push(cleaned[padded.length]!);
+		return padded;
+	};
+
+	if (lang === "json") {
+		const jsonKey = `json\0${joined}`;
+		if (cacheable) {
+			const cached = cacheGet(jsonKey);
+			if (cached) return cached;
+		}
+		const out = fitLength(
+			cleaned.map((l) => stripForcedBg(sanitizeTerminalLine(highlightJsonLine(l)))),
+		);
+		if (cacheable) cacheSet(jsonKey, out);
+		return out;
+	}
+
+	const piKey = `pi\0${lang}\0${joined}`;
+	if (cacheable) {
+		const cached = cacheGet(piKey);
+		if (cached) return cached;
+	}
+
+	if (cleaned.length <= MAX_SYNTAX_HIGHLIGHT_LINES) {
+		const piHighlighted = tryPiHighlightCode(joined, lang);
+		if (piHighlighted) {
+			const out = fitLength(piHighlighted);
+			if (cacheable) cacheSet(piKey, out);
+			return out;
+		}
+	}
+
+	const fbKey = `fb\0${lang}\0${joined}`;
+	if (cacheable) {
+		const cached = cacheGet(fbKey);
+		if (cached) return cached;
+	}
+	const out = fitLength(
+		cleaned.map((l) => stripForcedBg(sanitizeTerminalLine(highlightCodeLineFallback(l, false)))),
+	);
+	if (cacheable) cacheSet(fbKey, out);
+	return out;
+}
+
+export interface DiffHighlightBg {
+	addBg: string;
+	delBg: string;
+	addCursorBg: string;
+	delCursorBg: string;
+	cursorBg: string;
+}
+
+export const DEFAULT_DIFF_ADD_BG = "\x1b[48;2;26;54;36m";
+export const DEFAULT_DIFF_DEL_BG = "\x1b[48;2;66;28;31m";
+export const DEFAULT_DIFF_CURSOR_BG = "\x1b[48;2;52;64;82m";
+
+/**
+ * Produces a noticeably brighter (on dark themes) or richer (on light themes)
+ * variant of an RGB background SGR sequence for the active cursor/selected diff row.
+ */
+export function brightenDiffBg(bgAnsi: string): string {
+	const m = bgAnsi.match(/\x1b\[48;2;(\d+);(\d+);(\d+)m/);
+	if (!m) return bgAnsi;
+	const r = Number(m[1]);
+	const g = Number(m[2]);
+	const b = Number(m[3]);
+	const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+	if (lum < 128) {
+		const nr = Math.min(255, Math.round(r * 1.45 + 10));
+		const ng = Math.min(255, Math.round(g * 1.45 + 10));
+		const nb = Math.min(255, Math.round(b * 1.45 + 10));
+		return `\x1b[48;2;${nr};${ng};${nb}m`;
+	}
+	const nr = Math.max(0, Math.round(r - (255 - r) * 0.75 - 12));
+	const ng = Math.max(0, Math.round(g - (255 - g) * 0.75 - 12));
+	const nb = Math.max(0, Math.round(b - (255 - b) * 0.75 - 12));
+	return `\x1b[48;2;${nr};${ng};${nb}m`;
+}
+
+export const DEFAULT_DIFF_ADD_CURSOR_BG = brightenDiffBg(DEFAULT_DIFF_ADD_BG);
+export const DEFAULT_DIFF_DEL_CURSOR_BG = brightenDiffBg(DEFAULT_DIFF_DEL_BG);
+
+/**
+ * Resolves subtle green/red diff line highlight backgrounds (and brighter cursor-row
+ * variants) from Pi's active Theme (adapting automatically to dark, light, and custom
+ * Pi themes), with readable dark-safe defaults when no theme is provided.
+ */
+export function resolveDiffHighlightBg(theme?: {
+	getBgAnsi?: (color: "toolSuccessBg" | "toolErrorBg" | "selectedBg") => string;
+}): DiffHighlightBg {
+	let addBg = "";
+	let delBg = "";
+	let cursorBg = "";
+	if (theme?.getBgAnsi) {
+		try {
+			addBg = theme.getBgAnsi("toolSuccessBg") ?? "";
+		} catch {
+			addBg = "";
+		}
+		try {
+			delBg = theme.getBgAnsi("toolErrorBg") ?? "";
+		} catch {
+			delBg = "";
+		}
+		try {
+			cursorBg = theme.getBgAnsi("selectedBg") ?? "";
+		} catch {
+			cursorBg = "";
+		}
+	}
+	const resolvedAdd = addBg || DEFAULT_DIFF_ADD_BG;
+	const resolvedDel = delBg || DEFAULT_DIFF_DEL_BG;
+	return {
+		addBg: resolvedAdd,
+		delBg: resolvedDel,
+		addCursorBg: brightenDiffBg(resolvedAdd),
+		delCursorBg: brightenDiffBg(resolvedDel),
+		cursorBg: cursorBg || DEFAULT_DIFF_CURSOR_BG,
+	};
+}
+
+/**
+ * Applies a continuous background tint underneath an already-padded ANSI-styled diff row
+ * (re-applying the background after any internal SGR reset so syntax colors stay intact
+ * with zero gaps, and terminating with \x1b[0m so the tint never bleeds past the row/half).
+ */
+export function applyDiffRowBg(styledPaddedText: string, bgAnsi: string): string {
+	if (!bgAnsi) return styledPaddedText;
+	const reapplied = styledPaddedText.replace(/\x1b\[([0-9;:]*)m/g, (seq, params: string) => {
+		if (params === "" || params === "0" || params === "49") {
+			return `${seq}${bgAnsi}`;
+		}
+		const parts = params.split(";");
+		if (parts.includes("0") || parts.includes("49")) {
+			return `${seq}${bgAnsi}`;
+		}
+		return seq;
+	});
+	return `${bgAnsi}${reapplied}\x1b[0m`;
+}
+
+export interface DiffHighlightLineInput {
+	kind: "hunk" | "ctx" | "add" | "del";
+	text: string;
+}
+
+function stripDiffLineSigil(text: string, kind: "ctx" | "add" | "del"): string {
+	if (kind === "add" && text.startsWith("+")) return text.slice(1);
+	if (kind === "del" && text.startsWith("-")) return text.slice(1);
+	if (kind === "ctx" && text.startsWith(" ")) return text.slice(1);
+	return text;
+}
+
+/**
+ * Syntax-highlights diff lines coherently per hunk by highlighting the OLD stream
+ * (ctx + del) and NEW stream (ctx + add) separately so multiline comments/strings
+ * never bleed across deleted and added code or across unrelated hunks.
+ *
+ * Returns an array aligned 1:1 with `lines`, containing ANSI-highlighted code
+ * (without leading +/- sigil and with zero forced RGB backgrounds), or undefined
+ * for hunk headers and unrecognized plain-text files.
+ */
+export function highlightDiffLinesForFile(
+	filePath: string | undefined,
+	lines: readonly DiffHighlightLineInput[],
+): Array<string | undefined> {
+	const result: Array<string | undefined> = new Array(lines.length).fill(undefined);
+	if (lines.length === 0 || !detectCodeLanguageFromPath(filePath)) {
+		return result;
+	}
+
+	const flushHunk = (start: number, end: number): void => {
+		if (start >= end) return;
+		const oldIndices: number[] = [];
+		const oldTexts: string[] = [];
+		const newIndices: number[] = [];
+		const newTexts: string[] = [];
+
+		for (let i = start; i < end; i++) {
+			const dl = lines[i]!;
+			if (dl.kind === "hunk") continue;
+			const body = stripDiffLineSigil(dl.text, dl.kind);
+			if (dl.kind === "del") {
+				oldIndices.push(i);
+				oldTexts.push(body);
+			} else if (dl.kind === "add") {
+				newIndices.push(i);
+				newTexts.push(body);
+			} else {
+				oldIndices.push(i);
+				oldTexts.push(body);
+				newIndices.push(i);
+				newTexts.push(body);
+			}
+		}
+
+		if (oldTexts.length > 0) {
+			const hlOld = highlightCodeLinesForPath(filePath, oldTexts);
+			if (hlOld) {
+				for (let k = 0; k < oldIndices.length; k++) {
+					const idx = oldIndices[k]!;
+					if (lines[idx]!.kind === "del" || result[idx] === undefined) {
+						result[idx] = hlOld[k];
+					}
+				}
+			}
+		}
+
+		if (newTexts.length > 0) {
+			const hlNew = highlightCodeLinesForPath(filePath, newTexts);
+			if (hlNew) {
+				for (let k = 0; k < newIndices.length; k++) {
+					const idx = newIndices[k]!;
+					result[idx] = hlNew[k];
+				}
+			}
+		}
+	};
+
+	let hunkStart = 0;
+	for (let i = 0; i < lines.length; i++) {
+		if (lines[i]!.kind === "hunk") {
+			flushHunk(hunkStart, i);
+			hunkStart = i + 1;
+		}
+	}
+	flushHunk(hunkStart, lines.length);
+
+	return result;
+}
+
 export function highlightRawToolArgs(argsJson: string): string[] {
 	if (!argsJson) return [];
 	return highlightJsonLines(argsJson);

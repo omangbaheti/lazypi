@@ -1,3 +1,4 @@
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
 	compositeTuiLine,
 	isKeyRelease,
@@ -10,6 +11,7 @@ import { sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import {
 	DiffReviewController,
 	type DiffReviewHitRegion,
+	type DiffReviewScopeInfo,
 	type DiffReviewViewportResult,
 	renderDiffReviewViewport,
 } from "./diff-review.ts";
@@ -53,8 +55,11 @@ export interface TaskboardHubDeps {
 	onDiffReviewToggled?: (active: boolean) => void;
 	isNavMode?: () => boolean;
 	isDiffFocused?: () => boolean;
+	getTheme?: () => Theme | undefined;
 	getDiffFiles?: () => FileDiffRecord[];
 	getSelectedDiffFile?: () => number | string | undefined;
+	getDiffScopeInfo?: () => DiffReviewScopeInfo | undefined;
+	onToggleDiffScope?: (targetScope?: "checkpoint" | "all") => FileDiffRecord[] | void;
 	orgKanbanOptions?: OrgKanbanOptions;
 	quotaOptions?: QuotaModalOptions;
 	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
@@ -410,6 +415,14 @@ export class TaskboardHub {
 		// Full-screen Diff Review mode key routing (consumes all keys while active)
 		if (this.isDiffReviewActive()) {
 			const action = this.diffReview.handleKey(data);
+			if (action.type === "toggle_scope") {
+				const prevFile = this.diffReview.getState().filePath;
+				const nextFiles =
+					this.deps.onToggleDiffScope?.(action.scope) ?? this.deps.getDiffFiles?.() ?? [];
+				this.diffReview.setFiles(nextFiles, prevFile);
+				this.deps.onRequestRender?.();
+				return true;
+			}
 			if (action.type === "submit_batch") {
 				this.submitDiffReviewBatch(
 					action.prompt,
@@ -506,7 +519,12 @@ export class TaskboardHub {
 						event.y < r.y + r.height
 					) {
 						const action = this.diffReview.handleHitAction(r);
-						if (action.type === "submit_batch") {
+						if (action.type === "toggle_scope") {
+							const prevFile = this.diffReview.getState().filePath;
+							const nextFiles =
+								this.deps.onToggleDiffScope?.(action.scope) ?? this.deps.getDiffFiles?.() ?? [];
+							this.diffReview.setFiles(nextFiles, prevFile);
+						} else if (action.type === "submit_batch") {
 							this.submitDiffReviewBatch(
 								action.prompt,
 								action.comments.map((c) => c.id),
@@ -588,6 +606,8 @@ export class TaskboardHub {
 			yOffset: startY,
 			focused: true,
 			layout: "auto",
+			theme: this.deps.getTheme?.(),
+			scopeInfo: this.deps.getDiffScopeInfo?.(),
 		});
 		this.lastDiffReviewHitRegions = result.hitRegions;
 		return result;

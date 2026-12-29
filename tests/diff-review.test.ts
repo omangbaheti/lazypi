@@ -2,6 +2,22 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
 import {
+	DEFAULT_DIFF_ADD_BG,
+	DEFAULT_DIFF_ADD_CURSOR_BG,
+	DEFAULT_DIFF_CURSOR_BG,
+	DEFAULT_DIFF_DEL_BG,
+	DEFAULT_DIFF_DEL_CURSOR_BG,
+} from "../extensions/lazypi/raw-highlight.ts";
+
+function stripAllowedDiffBg(line: string): string {
+	return line
+		.replaceAll(DEFAULT_DIFF_ADD_BG, "")
+		.replaceAll(DEFAULT_DIFF_DEL_BG, "")
+		.replaceAll(DEFAULT_DIFF_ADD_CURSOR_BG, "")
+		.replaceAll(DEFAULT_DIFF_DEL_CURSOR_BG, "")
+		.replaceAll(DEFAULT_DIFF_CURSOR_BG, "");
+}
+import {
 	DiffReviewController,
 	DiffReviewStore,
 	deserializeDiffReviewComments,
@@ -126,19 +142,30 @@ describe("parseHunkHeader & parseDiffHunks", () => {
 });
 
 describe("DiffReviewController navigation & visual selection", () => {
-	it("navigates across hunks and files seamlessly with ]/[ and j/k, skipping empty files", () => {
+	it("navigates hunks with ]/[ (skipping empty files) and moves line cursor with j/k", () => {
 		const ctrl = new DiffReviewController(makeSampleFiles());
 		ctrl.setActive(true);
 		assert.equal(ctrl.getState().filePath, "src/auth.ts");
 		assert.equal(ctrl.getState().hunkIndex, 0);
+		assert.equal(ctrl.getState().lineCursor, 0);
 
-		// ] -> auth.ts hunk 1
+		// j/k move lineCursor within the current hunk
+		ctrl.handleKey("j");
+		assert.equal(ctrl.getState().hunkIndex, 0);
+		assert.equal(ctrl.getState().lineCursor, 1);
+		ctrl.handleKey("j");
+		assert.equal(ctrl.getState().lineCursor, 2);
+		ctrl.handleKey("k");
+		assert.equal(ctrl.getState().lineCursor, 1);
+
+		// ] -> auth.ts hunk 1 (resets lineCursor to 0)
 		ctrl.handleKey("]");
 		assert.equal(ctrl.getState().filePath, "src/auth.ts");
 		assert.equal(ctrl.getState().hunkIndex, 1);
+		assert.equal(ctrl.getState().lineCursor, 0);
 
-		// j -> skips src/empty.ts -> router.ts hunk 0
-		ctrl.handleKey("j");
+		// ] -> skips src/empty.ts -> router.ts hunk 0
+		ctrl.handleKey("]");
 		assert.equal(ctrl.getState().filePath, "src/router.ts");
 		assert.equal(ctrl.getState().hunkIndex, 0);
 
@@ -150,8 +177,8 @@ describe("DiffReviewController navigation & visual selection", () => {
 		assert.equal(ctrl.getState().filePath, "src/auth.ts");
 		assert.equal(ctrl.getState().hunkIndex, 1);
 
-		// k -> auth.ts hunk 0
-		ctrl.handleKey("k");
+		// [ -> auth.ts hunk 0
+		ctrl.handleKey("[");
 		assert.equal(ctrl.getState().filePath, "src/auth.ts");
 		assert.equal(ctrl.getState().hunkIndex, 0);
 	});
@@ -371,7 +398,9 @@ describe("renderDiffReviewViewport", () => {
 		assert.ok(res.statusLine.includes("Hunk 1/2"));
 		for (const line of res.lines) {
 			assert.ok(visibleWidth(line) <= 80, `Line exceeded width 80: ${visibleWidth(line)}`);
-			assert.equal(/\x1b\[48;2;/.test(line), false, "Must not use hardcoded RGB backgrounds");
+			// Only intentional diff add/del/cursor row highlights may use tinted bg (never borders/headers/comments)
+			const strippedAllowed = stripAllowedDiffBg(line);
+			assert.equal(/\x1b\[48;2;/.test(strippedAllowed), false, "Only diff add/del rows may use tinted bg");
 		}
 		const plain = res.lines.map(stripAnsi).join("\n");
 		assert.ok(plain.includes("Hunk 1/2"));
@@ -386,7 +415,8 @@ describe("renderDiffReviewViewport", () => {
 		assert.equal(narrow.lines.length, 14);
 		for (const line of narrow.lines) {
 			assert.ok(visibleWidth(line) <= 40, `Narrow line exceeded width 40: ${visibleWidth(line)}`);
-			assert.equal(/\x1b\[48;2;/.test(line), false);
+			const strippedAllowed = stripAllowedDiffBg(line);
+			assert.equal(/\x1b\[48;2;/.test(strippedAllowed), false);
 		}
 		const narrowPlain = narrow.lines.map(stripAnsi).join("\n");
 		assert.ok(narrowPlain.includes("Hello"));
@@ -646,7 +676,8 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		assert.ok(wide.lines.some((l) => l.includes(" ▎ ") || l.includes(" │ ") || l.includes(" | ")), "wide viewport should render split divider");
 		for (const line of wide.lines) {
 			assert.ok(visibleWidth(line) <= 120, `Split line exceeded width 120: ${visibleWidth(line)}`);
-			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(line), false, "Split diff must not leak forced RGB/256 backgrounds");
+			const strippedAllowed = stripAllowedDiffBg(line);
+			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(strippedAllowed), false, "Split diff must not leak arbitrary forced RGB/256 backgrounds");
 		}
 
 		// Narrow viewport (< 72 innerWidth) falls back to unified layout cleanly
@@ -693,7 +724,25 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		assert.equal(splitPlain.includes("- -"), false, "Split diff must not duplicate - sigil");
 		assert.ok(splitPlain.includes("2 + const newVal = 3;"), `Expected clean "2 + const newVal = 3;" in:\n${splitPlain}`);
 		assert.ok(splitPlain.includes("2 - const oldVal = 2;"), `Expected clean "2 - const oldVal = 2;" in:\n${splitPlain}`);
-		assert.ok(splitRes.lines.some((l) => l.includes("\x1b[7m")), "Active cursor line must be highlighted");
+		assert.ok(splitRes.lines.some((l) => l.includes(DEFAULT_DIFF_CURSOR_BG)), "Active cursor line must be highlighted with cursor tint");
+		// Moving cursor onto the del/add pair brightens BOTH red and green highlights instead of hiding them under inverse video
+		ctrl.setActive(true);
+		ctrl.handleKey("\x1b[B"); // Down arrow moves lineCursor to line 1 (del/add pair)
+		const hoveredPair = renderDiffReviewViewport({ controller: ctrl, width: 110, height: 14, showFilePanel: false });
+		const hoveredRow = hoveredPair.lines.find((l) => l.includes("oldVal") && l.includes("newVal"));
+		assert.ok(hoveredRow, "Hovered paired del/add row must render");
+		assert.equal(hoveredRow.includes("\x1b[7m"), false, "Hovered diff line must not use inverse video that hides red/green highlights");
+		assert.ok(hoveredRow.includes(DEFAULT_DIFF_DEL_CURSOR_BG), "Hovered deleted half must use brighter red highlight");
+		assert.ok(hoveredRow.includes(DEFAULT_DIFF_ADD_CURSOR_BG), "Hovered added half must use brighter green highlight");
+
+		// Unified mode also brightens the hovered del/add line without wiping out syntax/diff colors
+		const hoveredUniDel = renderDiffReviewViewport({ controller: ctrl, width: 60, height: 14, layout: "unified" });
+		const uniDelRow = hoveredUniDel.lines.find((l) => l.includes("oldVal"));
+		assert.ok(uniDelRow?.includes(DEFAULT_DIFF_DEL_CURSOR_BG), "Unified hovered deleted line must use brighter red highlight");
+		ctrl.handleKey("\x1b[B"); // Down arrow moves lineCursor to line 2 (add)
+		const hoveredUniAdd = renderDiffReviewViewport({ controller: ctrl, width: 60, height: 14, layout: "unified" });
+		const uniAddRow = hoveredUniAdd.lines.find((l) => l.includes("newVal"));
+		assert.ok(uniAddRow?.includes(DEFAULT_DIFF_ADD_CURSOR_BG), "Unified hovered added line must use brighter green highlight");
 
 		// Unified mode: same clean gutter with no duplicate sigils
 		const uniRes = renderDiffReviewViewport({ controller: ctrl, width: 60, height: 14, layout: "unified" });
@@ -727,7 +776,8 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		assert.ok(railHit, "Collapsed rail must emit focus_files hit region");
 		for (const line of collapsed.lines) {
 			assert.ok(visibleWidth(line) <= 120);
-			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(line), false);
+			const strippedAllowed = stripAllowedDiffBg(line);
+			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(strippedAllowed), false);
 		}
 
 		// Clicking the rail (or pressing f / h / Tab) auto-expands the Files sidebar
@@ -739,7 +789,8 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		assert.ok(expandedPlain.includes("src/auth.ts") && expandedPlain.includes("src/router.ts"), "Expanded sidebar must list changed files");
 		for (const line of expanded.lines) {
 			assert.ok(visibleWidth(line) <= 120);
-			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(line), false);
+			const strippedAllowed = stripAllowedDiffBg(line);
+			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(strippedAllowed), false);
 		}
 
 		// j/k in expanded sidebar live-switches file; Enter auto-collapses back to diff on that file
@@ -770,5 +821,163 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		const exitAct = ctrl.handleKey("\x1b");
 		assert.equal(exitAct.type, "exit_review");
 		assert.equal(ctrl.getState().active, false);
+	});
+
+
+	it("renders the inline comment composer and saved comment right beneath the selected line instead of below all code", () => {
+		const ctrl = new DiffReviewController(makeSampleFiles());
+		ctrl.setActive(true);
+		// Cursor starts on line 0 (const token = req.headers.auth;), well above line 4 (return decoded.valid;)
+		ctrl.handleKey("c");
+		for (const ch of "Check auth header") ctrl.handleKey(ch);
+
+		// Split mode (width 120)
+		const withComposer = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 22 });
+		const plainComposerLines = withComposer.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, ""));
+		const firstCodeRow = plainComposerLines.findIndex((l) => l.includes("const token = req.headers.auth;"));
+		const composerRow = plainComposerLines.findIndex((l) => l.includes("Check auth header"));
+		const trailingCodeRow = plainComposerLines.findIndex((l) => l.includes("return decoded.valid;"));
+		assert.ok(firstCodeRow >= 0 && composerRow > firstCodeRow, "Composer must appear below the selected line");
+		assert.ok(trailingCodeRow > composerRow, "Composer must appear ABOVE the remaining code, not at the bottom of the hunk");
+		// Comment box title omits L123-L456 indicator and includes horizontal + vertical margins
+		const composerTitleRow = plainComposerLines.find((l) => l.includes("New comment"));
+		assert.ok(composerTitleRow, "Composer title should render 'New comment'");
+		assert.equal(/New comment \(L\d+/.test(composerTitleRow), false, "Composer box must not show (L...) line range indicator");
+		assert.equal(plainComposerLines[composerRow - 2]?.replace(/[│]/g, "").trim(), "", "Top vertical margin row above comment box");
+		assert.equal(plainComposerLines[composerRow + 2]?.replace(/[│]/g, "").trim(), "", "Bottom vertical margin row below comment box");
+
+		// Unified mode (width 60)
+		const unifiedComposer = renderDiffReviewViewport({ controller: ctrl, width: 60, height: 22, showFilePanel: false });
+		const plainUnifiedComposer = unifiedComposer.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, ""));
+		const uFirst = plainUnifiedComposer.findIndex((l) => l.includes("const token = req.headers.auth;"));
+		const uComp = plainUnifiedComposer.findIndex((l) => l.includes("Check auth header"));
+		const uTrail = plainUnifiedComposer.findIndex((l) => l.includes("return decoded.valid;"));
+		assert.ok(uFirst >= 0 && uComp > uFirst && uTrail > uComp, "Unified mode composer must also stay inline above trailing code");
+
+		// Save comment and verify saved callout also sits inline right beneath line 0, above trailing code
+		ctrl.handleKey("\r");
+		const savedComment = ctrl.store.getComments()[0];
+		assert.equal(savedComment?.anchorLineIndex, 0);
+
+		const withSaved = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 22 });
+		const plainSavedLines = withSaved.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, ""));
+		const savedFirstCodeRow = plainSavedLines.findIndex((l) => l.includes("const token = req.headers.auth;"));
+		const savedCommentRow = plainSavedLines.findIndex((l) => l.includes("Check auth header"));
+		const savedTrailingRow = plainSavedLines.findIndex((l) => l.includes("return decoded.valid;"));
+		assert.ok(savedCommentRow > savedFirstCodeRow && savedTrailingRow > savedCommentRow, "Saved comment must remain inline right below its annotated line");
+
+		// Editing the comment replaces the static callout in-place right beneath line 0
+		ctrl.handleKey("e");
+		const withEdit = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 22 });
+		const plainEditLines = withEdit.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, ""));
+		const editMatches = plainEditLines.filter((l) => l.includes("Check auth header"));
+		assert.equal(editMatches.length, 1, "Edit composer should replace static callout in-place without duplicating text");
+		const editFirst = plainEditLines.findIndex((l) => l.includes("const token = req.headers.auth;"));
+		const editRow = plainEditLines.findIndex((l) => l.includes("Check auth header"));
+		const editTrail = plainEditLines.findIndex((l) => l.includes("return decoded.valid;"));
+		assert.ok(editRow > editFirst && editTrail > editRow, "Edit composer must stay inline above trailing code");
+		ctrl.handleKey("\x1b"); // cancel edit
+
+		// JSON round-trip preserves anchorLineIndex
+		const restored = DiffReviewStore.fromJSON(ctrl.store.toJSON());
+		assert.equal(restored.getComments()[0]?.anchorLineIndex, 0);
+	});
+
+	it("applies syntax highlighting with subtle green/red added/removed row highlights in split and unified modes", () => {
+		const files: FileDiffRecord[] = [
+			{
+				path: "src/example.ts",
+				status: "M",
+				added: 2,
+				removed: 1,
+				lines: [
+					{ kind: "hunk", text: "@@ -1,3 +1,4 @@ export function demo" },
+					{ kind: "ctx", text: " // context comment" },
+					{ kind: "ctx", text: " const unchanged = true;" },
+					{ kind: "del", text: "-const oldCount = 42;" },
+					{ kind: "add", text: "+const nextCount: number = 99;" },
+					{ kind: "add", text: '+return "ok";' },
+				],
+			},
+		];
+		const ctrl = new DiffReviewController(files);
+		ctrl.setActive(true);
+		// Keep cursor on line 0 so context (line 1) and del/add (lines 2..4) render with normal diff styling
+		const split = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 14, showFilePanel: false });
+		const unified = renderDiffReviewViewport({ controller: ctrl, width: 60, height: 14, showFilePanel: false });
+
+		for (const [label, res, expectedW] of [
+			["split", split, 120],
+			["unified", unified, 60],
+		] as const) {
+			for (const l of res.lines) {
+				assert.equal(visibleWidth(l), expectedW, `${label} row width must equal ${expectedW}`);
+			}
+			const ctxRow = res.lines.find((l) => l.includes("unchanged"));
+			assert.ok(ctxRow, `${label} must render context line`);
+			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(ctxRow), false, `${label} context line must inherit terminal bg`);
+
+			const delRow = res.lines.find((l) => l.includes("oldCount"));
+			assert.ok(delRow, `${label} must render deleted line`);
+			assert.ok(delRow.includes(DEFAULT_DIFF_DEL_BG), `${label} deleted line must have red diff highlight`);
+			assert.ok(delRow.includes("\x1b[31m\x1b[1m-\x1b[0m"), `${label} should render bold red '-' marker`);
+
+			const addRow = res.lines.find((l) => l.includes("nextCount"));
+			assert.ok(addRow, `${label} must render the added line`);
+			assert.ok(addRow.includes(DEFAULT_DIFF_ADD_BG), `${label} added line must have green diff highlight`);
+			assert.ok(addRow.includes("\x1b[32m\x1b[1m+\x1b[0m"), `${label} should render bold green '+' marker`);
+			const sgrMatches = addRow.match(/\x1b\[[0-9;:]*m/g) ?? [];
+			assert.ok(sgrMatches.length >= 6, `${label} added code line should contain syntax token ANSI codes`);
+		}
+
+		// Respects Pi theme's toolSuccessBg / toolErrorBg when provided (e.g., light theme)
+		const lightTheme = {
+			getBgAnsi: (k: string) => (k === "toolSuccessBg" ? "\x1b[48;2;222;233;225m" : "\x1b[48;2;238;226;225m"),
+		} as unknown as Parameters<typeof renderDiffReviewViewport>[0]["theme"];
+		const lightRes = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 14, showFilePanel: false, theme: lightTheme });
+		const lightJoined = lightRes.lines.join("\n");
+		assert.ok(lightJoined.includes("\x1b[48;2;222;233;225m"), "Should use theme toolSuccessBg for added lines");
+		assert.ok(lightJoined.includes("\x1b[48;2;238;226;225m"), "Should use theme toolErrorBg for removed lines");
+	});
+
+	it("emits toggle_scope on lowercase 's' (diff & files focus) and clickable scope badge/footer hit regions", () => {
+		const ctrl = new DiffReviewController(makeSampleFiles());
+		ctrl.setActive(true);
+
+		// Lowercase 's' emits toggle_scope in diff focus; uppercase 'S' does not
+		assert.deepEqual(ctrl.handleKey("s"), { type: "toggle_scope" });
+		assert.equal(ctrl.handleKey("S").type, "handled");
+
+		// Lowercase 's' also emits toggle_scope while Files sidebar is expanded
+		ctrl.setFocus("files");
+		assert.deepEqual(ctrl.handleKey("s"), { type: "toggle_scope" });
+		ctrl.setFocus("diff");
+
+		// Renders active scope badge in header, [s] scope in footer, and clickable hit regions
+		const res = renderDiffReviewViewport({
+			controller: ctrl,
+			width: 120,
+			height: 16,
+			scopeInfo: { scope: "checkpoint", checkpointLabel: "c04", checkpointCount: 3, allCount: 7 },
+		});
+		const plain = res.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
+		assert.ok(plain.includes("c04 (3)"), "Header should show active checkpoint scope badge");
+		assert.ok(plain.includes("[s] scope"), "Footer should show [s] scope shortcut");
+		const scopeHits = res.hitRegions.filter((r) => r.action.type === "toggle_scope");
+		assert.ok(scopeHits.length >= 2, "Both header scope badge and footer [s] scope should be clickable");
+		assert.deepEqual(ctrl.handleHitAction(scopeHits[0]!), { type: "toggle_scope", scope: undefined });
+
+		// Empty scope renders helpful [s] switch hint and clickable scope controls
+		const emptyCtrl = new DiffReviewController([]);
+		const emptyRes = renderDiffReviewViewport({
+			controller: emptyCtrl,
+			width: 100,
+			height: 12,
+			scopeInfo: { scope: "checkpoint", checkpointLabel: "c05", checkpointCount: 0, allCount: 4 },
+		});
+		const emptyPlain = emptyRes.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
+		assert.ok(emptyPlain.includes("Press [s] to switch scope."), "Empty scope should explain pressing [s]");
+		assert.ok(emptyPlain.includes("c05 (0)"), "Empty scope header should show active scope badge");
+		assert.ok(emptyRes.hitRegions.some((r) => r.action.type === "toggle_scope"));
 	});
 });

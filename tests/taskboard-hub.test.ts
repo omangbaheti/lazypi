@@ -365,3 +365,74 @@ test("dispatchSlashCommand supports viewSwitcherRegistry aliases and does not sw
 	assert.equal(await hub.dispatchSlashCommand("/preset-apply fast"), true);
 	assert.equal(hub.presetApplyManager.isActive(), true);
 });
+
+test("Diff Review switches scopes via 's' and mouse click while preserving active file when present", () => {
+	const sharedFile: FileDiffRecord = {
+		path: "src/shared.ts",
+		status: "M",
+		added: 1,
+		removed: 0,
+		lines: [
+			{ kind: "hunk", text: "@@ -1,1 +1,2 @@" },
+			{ kind: "ctx", text: " const a = 1;" },
+			{ kind: "add", text: "+const b = 2;" },
+		],
+	};
+	const allOnlyFile: FileDiffRecord = {
+		path: "src/extra.ts",
+		status: "A",
+		added: 1,
+		removed: 0,
+		lines: [
+			{ kind: "hunk", text: "@@ -0,0 +1,1 @@" },
+			{ kind: "add", text: "+export const extra = true;" },
+		],
+	};
+	let scope: "checkpoint" | "all" = "checkpoint";
+	const getFiles = () => (scope === "checkpoint" ? [sharedFile] : [allOnlyFile, sharedFile]);
+	const hub = new TaskboardHub({
+		getDiffFiles: getFiles,
+		getDiffScopeInfo: () => ({
+			scope,
+			checkpointLabel: "c02",
+			checkpointCount: 1,
+			allCount: 2,
+		}),
+		onToggleDiffScope: (target) => {
+			scope = target ?? (scope === "checkpoint" ? "all" : "checkpoint");
+			return getFiles();
+		},
+	});
+
+	hub.toggleDiffReview(getFiles(), "src/shared.ts");
+	const ckptRender = hub.renderDiffReview(getFiles(), 110, 14, 0, 0);
+	assert.ok(ckptRender.lines.join("\n").includes("c02 (1)"));
+	assert.equal(hub.diffReview.getState().filePath, "src/shared.ts");
+
+	// Press 's' to switch to "all" scope — keeps src/shared.ts active while loading all 2 files
+	assert.equal(hub.handleKey("s"), true);
+	assert.equal(scope, "all");
+	assert.equal(hub.diffReview.getFiles().length, 2);
+	assert.equal(hub.diffReview.getState().filePath, "src/shared.ts");
+
+	const allRender = hub.renderDiffReview(getFiles(), 110, 14, 0, 0);
+	assert.ok(allRender.lines.join("\n").includes("All (2)"));
+	const scopeHit = allRender.hitRegions.find((r) => r.action.type === "toggle_scope");
+	assert.ok(scopeHit, "Rendered Diff Review must include clickable toggle_scope hit region");
+
+	// Clicking the scope badge switches back to checkpoint scope
+	assert.equal(
+		hub.handleMouse({
+			type: "press",
+			button: "left",
+			x: scopeHit!.x,
+			y: scopeHit!.y,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		}),
+		true,
+	);
+	assert.equal(scope, "checkpoint");
+	assert.equal(hub.diffReview.getFiles().length, 1);
+});

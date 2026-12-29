@@ -1,3 +1,4 @@
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	PALETTE,
@@ -12,6 +13,7 @@ import {
 	stripForcedBg,
 	wrapPlain,
 } from "./ansi.ts";
+import { applyDiffRowBg, highlightDiffLinesForFile, resolveDiffHighlightBg } from "./raw-highlight.ts";
 import { getGlyphs } from "./terminal.ts";
 import type { DiffHunkLine, FileDiffRecord } from "./types.ts";
 
@@ -47,6 +49,8 @@ export interface DiffReviewComment {
 	hunkHeader: string;
 	startLine: number;
 	endLine: number;
+	/** 0-based index within the parent hunk's lines array where this comment anchors inline. */
+	anchorLineIndex?: number;
 	snippet: string;
 	body: string;
 	createdAt: number;
@@ -62,6 +66,8 @@ export interface DiffReviewComposerState {
 	hunkHeader: string;
 	startLine: number;
 	endLine: number;
+	/** 0-based index within the parent hunk's lines array where the inline composer anchors. */
+	anchorLineIndex?: number;
 	snippet: string;
 	text: string;
 	cursor: number;
@@ -91,10 +97,21 @@ export interface SelectedLineRange {
 	snippet: string;
 }
 
+export interface DiffReviewScopeInfo {
+	scope: "checkpoint" | "all";
+	/** Active checkpoint ID/label (e.g. "c04") when a checkpoint is selected. */
+	checkpointLabel?: string;
+	/** Number of changed files in the active checkpoint scope. */
+	checkpointCount?: number;
+	/** Number of changed files in the "all" scope. */
+	allCount?: number;
+}
+
 export type DiffReviewKeyAction =
 	| { type: "none" }
 	| { type: "handled" }
 	| { type: "exit_review" }
+	| { type: "toggle_scope"; scope?: "checkpoint" | "all" }
 	| { type: "comment_saved"; comment: DiffReviewComment }
 	| { type: "comment_deleted"; commentId: string }
 	| { type: "submit_batch"; prompt: string; comments: DiffReviewComment[] };
@@ -117,6 +134,7 @@ export interface DiffReviewHitRegion {
 		| { type: "select_hunk"; fileIndex: number; hunkIndex: number }
 		| { type: "select_line"; lineIndex: number }
 		| { type: "edit_comment"; commentId: string }
+		| { type: "toggle_scope"; scope?: "checkpoint" | "all" }
 		| { type: "submit_batch" }
 		| { type: "exit_review" };
 }
@@ -140,6 +158,10 @@ export interface RenderDiffReviewViewportOptions {
 	layout?: DiffReviewLayoutMode;
 	/** Show auto-collapsing left Files rail/sidebar (defaults to true when width >= 56). */
 	showFilePanel?: boolean;
+	/** Optional Pi Theme for adaptive added/removed line highlight tints. */
+	theme?: Theme;
+	/** Optional active diff scope metadata (checkpoint vs all changed) for badge & scope switching. */
+	scopeInfo?: DiffReviewScopeInfo;
 }
 
 export interface DiffReviewViewportResult {
@@ -293,6 +315,9 @@ export class DiffReviewStore {
 			hunkHeader: input.hunkHeader,
 			startLine: input.startLine,
 			endLine: input.endLine,
+			...(input.anchorLineIndex !== undefined && Number.isInteger(input.anchorLineIndex) && input.anchorLineIndex >= 0
+				? { anchorLineIndex: input.anchorLineIndex }
+				: {}),
 			snippet: input.snippet,
 			body: input.body.trim(),
 			createdAt: input.createdAt ?? Date.now(),
@@ -388,6 +413,7 @@ export function serializeDiffReviewComments(comments: readonly DiffReviewComment
 				hunkHeader: c.hunkHeader,
 				startLine: c.startLine,
 				endLine: c.endLine,
+				...(c.anchorLineIndex !== undefined ? { anchorLineIndex: c.anchorLineIndex } : {}),
 				snippet: c.snippet,
 				body: c.body,
 				createdAt: c.createdAt,
@@ -431,6 +457,11 @@ export function deserializeDiffReviewComments(raw: string): DiffReviewComment[] 
 				hunkHeader: obj.hunkHeader,
 				startLine: obj.startLine,
 				endLine: obj.endLine,
+				...(typeof obj.anchorLineIndex === "number" &&
+				Number.isInteger(obj.anchorLineIndex) &&
+				obj.anchorLineIndex >= 0
+					? { anchorLineIndex: obj.anchorLineIndex }
+					: {}),
 				snippet: obj.snippet,
 				body: obj.body,
 				createdAt: obj.createdAt,
@@ -827,6 +858,18 @@ export class DiffReviewController {
 		const startLine = range?.startLine ?? hunk.newStart;
 		const endLine = range?.endLine ?? startLine;
 		const snippet = range?.snippet ?? "";
+		const anchorLineIndex =
+			hunk.lines.length > 0
+				? Math.max(
+						0,
+						Math.min(
+							this.state.visualMode && this.state.visualAnchorLine !== undefined
+								? Math.max(this.state.visualAnchorLine, this.state.lineCursor)
+								: this.state.lineCursor,
+							hunk.lines.length - 1,
+						),
+					)
+				: undefined;
 
 		this.state.composer = {
 			active: true,
@@ -836,6 +879,7 @@ export class DiffReviewController {
 			hunkHeader: hunk.header,
 			startLine,
 			endLine,
+			anchorLineIndex,
 			snippet,
 			text: "",
 			cursor: 0,
@@ -866,6 +910,7 @@ export class DiffReviewController {
 			hunkHeader: target.hunkHeader,
 			startLine: target.startLine,
 			endLine: target.endLine,
+			anchorLineIndex: target.anchorLineIndex,
 			snippet: target.snippet,
 			text: target.body,
 			cursor: target.body.length,
@@ -895,6 +940,7 @@ export class DiffReviewController {
 			hunkHeader: c.hunkHeader,
 			startLine: c.startLine,
 			endLine: c.endLine,
+			anchorLineIndex: c.anchorLineIndex,
 			snippet: c.snippet,
 			body,
 		});
@@ -940,6 +986,8 @@ export class DiffReviewController {
 			case "edit_comment":
 				this.openEditComposer(action.commentId);
 				return { type: "handled" };
+			case "toggle_scope":
+				return { type: "toggle_scope", scope: action.scope };
 			case "submit_batch": {
 				const pending = this.store.getComments({ includeSent: false });
 				if (pending.length === 0) return { type: "handled" };
@@ -1002,6 +1050,9 @@ export class DiffReviewController {
 				if (pending.length === 0) return { type: "handled" };
 				const prompt = formatReviewBatchPrompt(pending);
 				return { type: "submit_batch", prompt, comments: pending };
+			}
+			if (matchesKey(data, "s") && data !== "S") {
+				return { type: "toggle_scope" };
 			}
 			return { type: "handled" };
 		}
@@ -1067,6 +1118,10 @@ export class DiffReviewController {
 			return { type: "submit_batch", prompt, comments: pending };
 		}
 
+		if (matchesKey(data, "s") && data !== "S") {
+			return { type: "toggle_scope" };
+		}
+
 		if (matchesKey(data, "n")) {
 			this.nextCommentedHunk();
 			return { type: "handled" };
@@ -1087,30 +1142,12 @@ export class DiffReviewController {
 			return { type: "handled" };
 		}
 
-		if (matchesKey(data, "j")) {
-			if (this.state.visualMode) {
-				this.nextLine();
-			} else {
-				this.nextHunk();
-			}
-			return { type: "handled" };
-		}
-
-		if (matchesKey(data, "k")) {
-			if (this.state.visualMode) {
-				this.prevLine();
-			} else {
-				this.prevHunk();
-			}
-			return { type: "handled" };
-		}
-
-		if (matchesKey(data, "down")) {
+		if (matchesKey(data, "j") || matchesKey(data, "down")) {
 			this.nextLine();
 			return { type: "handled" };
 		}
 
-		if (matchesKey(data, "up")) {
+		if (matchesKey(data, "k") || matchesKey(data, "up")) {
 			this.prevLine();
 			return { type: "handled" };
 		}
@@ -1208,17 +1245,16 @@ function formatLineNumber(n: number | undefined, width: number): string {
 function renderComposerLines(
 	composer: DiffReviewComposerState,
 	innerWidth: number,
+	includeVerticalMargin = true,
 ): string[] {
 	const glyphs = getGlyphs();
-	const rangeLabel =
-		composer.startLine === composer.endLine
-			? `L${composer.startLine}`
-			: `L${composer.startLine}-L${composer.endLine}`;
-	const title = composer.mode === "edit" ? `Edit comment (${rangeLabel})` : `New comment (${rangeLabel})`;
+	const title = composer.mode === "edit" ? "Edit comment" : "New comment";
 	const safeText = sanitizeUntrusted(composer.text);
 	const cursor = Math.max(0, Math.min(composer.cursor, safeText.length));
-	const boxWidth = Math.max(0, innerWidth);
-	const contentWidth = Math.max(1, boxWidth - 2);
+	const marginX = innerWidth >= 32 ? 2 : innerWidth >= 14 ? 1 : 0;
+	const boxWidth = Math.max(0, innerWidth - marginX * 2);
+	const innerPadX = boxWidth >= 12 ? 1 : 0;
+	const contentWidth = Math.max(1, boxWidth - 2 - innerPadX * 2);
 
 	let inputDisplay: string;
 	if (safeText.length === 0) {
@@ -1246,20 +1282,60 @@ function renderComposerLines(
 	}
 
 	if (boxWidth < 3) {
-		return [truncateToWidth(inputDisplay, boxWidth, "")];
+		return [truncateToWidth(inputDisplay, innerWidth, "")];
 	}
 
+	const padStr = " ".repeat(innerPadX);
 	const rendered = renderBoxPane({
 		title: `${glyphs.pencil} ${title}`,
-		bottomLeft: "[Enter] save · [Esc] cancel",
 		width: boxWidth,
 		height: 3,
 		focused: true,
 		borderColor: PALETTE.info,
 		titleColor: PALETTE.info,
-		lines: [truncateToWidth(inputDisplay, contentWidth, "")],
+		lines: [`${padStr}${truncateToWidth(inputDisplay, contentWidth, "")}`],
 	});
-	return rendered.map((l) => (visibleWidth(l) > boxWidth ? truncateToWidth(l, boxWidth, "") : l));
+	const marginStr = " ".repeat(marginX);
+	const boxedLines = rendered.map((l) => {
+		const clipped = visibleWidth(l) > boxWidth ? truncateToWidth(l, boxWidth, "") : l;
+		return padRight(`${marginStr}${clipped}${marginStr}`, innerWidth);
+	});
+	if (!includeVerticalMargin) return boxedLines;
+	const blankRow = " ".repeat(innerWidth);
+	return [blankRow, ...boxedLines, blankRow];
+}
+
+function formatScopeBadge(scopeInfo: DiffReviewScopeInfo | undefined, fileCount: number): string | undefined {
+	if (!scopeInfo) return undefined;
+	if (scopeInfo.scope === "checkpoint" && scopeInfo.checkpointLabel) {
+		const label = sanitizeUntrusted(scopeInfo.checkpointLabel);
+		const cnt = scopeInfo.checkpointCount ?? fileCount;
+		return `${label} (${cnt})`;
+	}
+	const cnt = scopeInfo.allCount ?? fileCount;
+	return `All (${cnt})`;
+}
+
+function addHeaderScopeHitRegion(
+	hitRegions: DiffReviewHitRegion[],
+	topLine: string | undefined,
+	xOffset: number,
+	topY: number,
+	width: number,
+	scopeBadge: string | undefined,
+): void {
+	if (!topLine || !scopeBadge) return;
+	const plainTop = topLine.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+	const idx = plainTop.indexOf(scopeBadge);
+	if (idx >= 0 && idx < width) {
+		hitRegions.push({
+			x: xOffset + idx,
+			y: topY,
+			width: Math.min(scopeBadge.length, width - idx),
+			height: 1,
+			action: { type: "toggle_scope" },
+		});
+	}
 }
 
 function addFooterHitRegions(
@@ -1272,6 +1348,17 @@ function addFooterHitRegions(
 ): void {
 	if (!bottomLine) return;
 	const plainBottom = bottomLine.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+	const scopeLabel = "[s] scope";
+	const scopeIdx = plainBottom.indexOf(scopeLabel);
+	if (scopeIdx >= 0 && scopeIdx < width) {
+		hitRegions.push({
+			x: xOffset + scopeIdx,
+			y: bottomY,
+			width: Math.min(scopeLabel.length, width - scopeIdx),
+			height: 1,
+			action: { type: "toggle_scope" },
+		});
+	}
 	const submitLabel = `[S] send all (${pendingCount})`;
 	const submitIdx = plainBottom.indexOf(submitLabel);
 	if (submitIdx >= 0 && submitIdx < width) {
@@ -1546,11 +1633,13 @@ export function renderDiffReviewViewport(
 
 	const diffFocused = focused && !filesExpanded;
 	const useSplit = layout === "split" || (layout === "auto" && innerWidth >= 72);
+	const scopeBadge = formatScopeBadge(options.scopeInfo, allFiles.length);
+	const scopeHint = options.scopeInfo ? " · [s] scope" : "";
 	const footerText = filesExpanded
-		? `[j/k] file · [Enter/l/Tab] review · [Esc] back · [S] send all (${pendingCount}) · [q] exit`
+		? `[j/k] file${scopeHint} · [Enter/l/Tab] review · [Esc] back · [S] send all (${pendingCount}) · [q] exit`
 		: innerWidth >= 88
-			? `[f/h/Tab] files · [j/k] hunk · [↑/↓] line · [c] comment · [v] range · [S] send all (${pendingCount}) · [Esc] exit`
-			: `[c] comment · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`;
+			? `[f/h/Tab] files${scopeHint} · [j/k] line · [[/]] hunk · [c] comment · [v] range · [S] send all (${pendingCount}) · [Esc] exit`
+			: `[c] comment${scopeHint} · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`;
 
 	if (width === 0 || height === 0) {
 		const safePath = currentFile ? sanitizeUntrusted(currentFile.file.path) : "";
@@ -1562,15 +1651,22 @@ export function renderDiffReviewViewport(
 	}
 
 	if (!currentFile || !currentHunk) {
-		const emptyMsg = !currentFile ? "No changed files to review." : "No diff hunks in this file.";
+		const emptyMsg = !currentFile
+			? options.scopeInfo
+				? "No changed files in this scope. Press [s] to switch scope."
+				: "No changed files to review."
+			: "No diff hunks in this file.";
 		const statusLine = `Diff Review · 0 hunks · ${pendingCount} pending`;
 		if (width < 2 || height < 2) {
 			const lines = [truncateToWidth(paint(emptyMsg, PALETTE.inkMuted), width, "")].slice(0, height);
 			return { lines, hitRegions, statusLine, pendingCount };
 		}
+		const emptyRight = [scopeBadge, pendingCount > 0 ? `${pendingCount} pending` : undefined]
+			.filter(Boolean)
+			.join(" · ");
 		const rawLines = renderBoxPane({
 			title: currentFile ? sanitizeUntrusted(currentFile.file.path) : "Diff Review",
-			rightLabel: pendingCount > 0 ? `${pendingCount} pending` : undefined,
+			rightLabel: emptyRight || undefined,
 			bottomLeft: width > 6 ? truncateToWidth(footerText, width - 6, "…") : undefined,
 			width,
 			height,
@@ -1578,6 +1674,7 @@ export function renderDiffReviewViewport(
 			lines: innerHeight > 0 ? [truncateToWidth(paint(emptyMsg, PALETTE.inkMuted), innerWidth, "")] : [],
 		});
 		const bounded = rawLines.slice(0, height).map((l) => (visibleWidth(l) > width ? truncateToWidth(l, width, "") : l));
+		addHeaderScopeHitRegion(hitRegions, bounded[0], diffXOffset, yOffset, width, scopeBadge);
 		addFooterHitRegions(hitRegions, bounded[bounded.length - 1], diffXOffset, yOffset + bounded.length - 1, width, pendingCount);
 		return { lines: composeFinal(bounded), hitRegions, statusLine, pendingCount };
 	}
@@ -1597,7 +1694,8 @@ export function renderDiffReviewViewport(
 	const visualBadge = state.visualMode ? ` · VISUAL` : "";
 
 	const title = safeFilePath;
-	const rightLabel = `${hunkBadge} · ${fileBadge}${pendingBadge}${visualBadge}`;
+	const scopePrefix = scopeBadge ? `${scopeBadge} · ` : "";
+	const rightLabel = `${scopePrefix}${hunkBadge} · ${fileBadge}${pendingBadge}${visualBadge}`;
 	const statusLine = `${safeFilePath} · ${hunkBadge} · ${pendingCount} pending`;
 
 	if (width < 2 || height < 2) {
@@ -1636,97 +1734,11 @@ export function renderDiffReviewViewport(
 	);
 	const numW = Math.min(5, Math.max(2, String(maxLineNum).length));
 	let cursorBodyRow = 1;
+	let composerStartRow = -1;
+	let composerEndRow = -1;
+	let composerRendered = false;
 
-	if (useSplit) {
-		const sepW = 3;
-		const leftW = Math.max(6, Math.floor((innerWidth - sepW) / 2));
-		const rightW = Math.max(6, innerWidth - sepW - leftW);
-		const div = paint(` ${glyphs.leftBarThin} `, PALETTE.border);
-
-		const sideGutterW = numW + 3; // "<num> <marker> "
-		const leftCodeW = Math.max(1, leftW - sideGutterW);
-		const rightCodeW = Math.max(1, rightW - sideGutterW);
-		const splitRows = buildSplitDiffRows(currentHunk.lines);
-
-		const formatSplitHalf = (
-			line: DiffHunkLineWithNumbers | undefined,
-			side: "left" | "right",
-			halfW: number,
-			codeW: number,
-			isHighlightedRow: boolean,
-		): string => {
-			if (!line) {
-				return isHighlightedRow ? " ".repeat(halfW) : padRight(paint("·".repeat(Math.min(2, halfW)), PALETTE.border), halfW);
-			}
-			const lineNo = side === "left" ? line.oldLine : line.newLine;
-			const numStr = formatLineNumber(lineNo, numW);
-			const marker = line.kind === "del" ? "-" : line.kind === "add" ? "+" : " ";
-			const safeCode = sanitizeUntrusted(stripLeadingDiffSigil(line.text, line.kind));
-			const clipped = truncateToWidth(safeCode, codeW, "…");
-			if (isHighlightedRow) {
-				return padRight(truncateToWidth(`${numStr} ${marker} ${clipped}`, halfW, ""), halfW);
-			}
-			const numStyled = paint(numStr, PALETTE.inkMuted);
-			const codeColor =
-				line.kind === "add" ? PALETTE.success : line.kind === "del" ? PALETTE.danger : PALETTE.ink;
-			const markerStyled = line.kind === "ctx" ? " " : paint(marker, codeColor);
-			const codeStyled = paint(clipped, codeColor);
-			return padRight(truncateToWidth(`${numStyled} ${markerStyled} ${codeStyled}`, halfW, ""), halfW);
-		};
-
-		for (const row of splitRows) {
-			const isSelected = selStart !== -1 && row.lineIndices.some((idx) => idx >= selStart && idx <= selEnd);
-			const isCursor = row.lineIndices.includes(state.lineCursor);
-			const isHighlighted = isSelected || isCursor;
-			if (isCursor) cursorBodyRow = bodyRows.length;
-			const leftHalf = formatSplitHalf(row.left, "left", leftW, leftCodeW, isHighlighted);
-			const rightHalf = formatSplitHalf(row.right, "right", rightW, rightCodeW, isHighlighted);
-			const combined = isHighlighted
-				? paintSelectedRow(padRight(truncateToWidth(`${leftHalf} ${glyphs.leftBarThin} ${rightHalf}`, innerWidth, ""), innerWidth))
-				: padRight(truncateToWidth(`${leftHalf}${div}${rightHalf}`, innerWidth, ""), innerWidth);
-			bodyRows.push({
-				text: combined,
-				action: { type: "select_line", lineIndex: row.primaryLineIndex },
-			});
-		}
-	} else {
-		const compactGutter = innerWidth < 46;
-		const gutterW = compactGutter ? numW + 3 : numW * 2 + 4;
-		const codeW = Math.max(1, innerWidth - gutterW);
-
-		for (const line of currentHunk.lines) {
-			const isSelected = selStart !== -1 && line.lineIndex >= selStart && line.lineIndex <= selEnd;
-			const isCursor = line.lineIndex === state.lineCursor;
-			const isHighlighted = isSelected || isCursor;
-			if (isCursor) cursorBodyRow = bodyRows.length;
-			const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-			const nums = compactGutter
-				? formatLineNumber(line.newLine ?? line.oldLine, numW)
-				: `${formatLineNumber(line.oldLine, numW)} ${formatLineNumber(line.newLine, numW)}`;
-
-			const safeLineText = sanitizeUntrusted(stripLeadingDiffSigil(line.text, line.kind));
-			const clippedCode = truncateToWidth(safeLineText, codeW, "…");
-			let rendered: string;
-			if (isHighlighted) {
-				rendered = paintSelectedRow(padRight(truncateToWidth(`${nums} ${prefix} ${clippedCode}`, innerWidth, ""), innerWidth));
-			} else {
-				const numStyled = paint(nums, PALETTE.inkMuted);
-				const codeColor =
-					line.kind === "add" ? PALETTE.success : line.kind === "del" ? PALETTE.danger : PALETTE.ink;
-				const prefixStyled = line.kind === "ctx" ? " " : paint(prefix, codeColor);
-				const codeStyled = paint(clippedCode, codeColor);
-				rendered = padRight(truncateToWidth(`${numStyled} ${prefixStyled} ${codeStyled}`, innerWidth, ""), innerWidth);
-			}
-
-			bodyRows.push({
-				text: rendered,
-				action: { type: "select_line", lineIndex: line.lineIndex },
-			});
-		}
-	}
-
-	// 3. Inline rendered comment callouts beneath annotated hunk
-	for (const comment of hunkComments) {
+	const appendCommentCallout = (comment: DiffReviewComment) => {
 		const rangeLabel =
 			comment.startLine === comment.endLine
 				? `L${comment.startLine}`
@@ -1747,20 +1759,269 @@ export function renderDiffReviewViewport(
 				),
 			});
 		}
-	}
+	};
 
-	// 4. Inline composer box when active
-	if (state.composer?.active) {
-		const composerLines = renderComposerLines(state.composer, innerWidth);
+	const appendComposerInline = () => {
+		if (!state.composer?.active || composerRendered) return;
+		composerRendered = true;
+		composerStartRow = bodyRows.length;
+		const composerLines = renderComposerLines(state.composer, innerWidth, innerHeight >= 7);
 		for (const cl of composerLines) {
 			bodyRows.push({ text: cl });
 		}
+		composerEndRow = bodyRows.length - 1;
+	};
+
+	// Anchor inline comments and the active composer directly beneath their target diff line/range
+	const resolveLineAnchorIndex = (endLine: number): number => {
+		for (let i = currentHunk.lines.length - 1; i >= 0; i--) {
+			const l = currentHunk.lines[i]!;
+			if (l.newLine === endLine || l.oldLine === endLine) return l.lineIndex;
+		}
+		return currentHunk.lines.length > 0 ? currentHunk.lines[currentHunk.lines.length - 1]!.lineIndex : -1;
+	};
+
+	const resolveCommentAnchorIndex = (target: { anchorLineIndex?: number; endLine: number }): number => {
+		if (
+			target.anchorLineIndex !== undefined &&
+			Number.isInteger(target.anchorLineIndex) &&
+			target.anchorLineIndex >= 0 &&
+			target.anchorLineIndex < currentHunk.lines.length
+		) {
+			return target.anchorLineIndex;
+		}
+		return resolveLineAnchorIndex(target.endLine);
+	};
+
+	const editingCommentId =
+		state.composer?.active && state.composer.mode === "edit" ? state.composer.editingCommentId : undefined;
+	const commentsByAnchorIdx = new Map<number, DiffReviewComment[]>();
+	const unanchoredComments: DiffReviewComment[] = [];
+	const renderedCommentIds = new Set<string>();
+	for (const comment of hunkComments) {
+		if (editingCommentId && comment.id === editingCommentId) {
+			// Replace the static callout in-place with the active edit composer
+			renderedCommentIds.add(comment.id);
+			continue;
+		}
+		const anchorIdx = resolveCommentAnchorIndex(comment);
+		if (anchorIdx >= 0) {
+			const list = commentsByAnchorIdx.get(anchorIdx) ?? [];
+			list.push(comment);
+			commentsByAnchorIdx.set(anchorIdx, list);
+		} else {
+			unanchoredComments.push(comment);
+		}
 	}
 
-	// Compute scrollOffset to keep lineCursor (or active composer) visible inside innerHeight
+	const composerAnchorIdx =
+		state.composer?.active && currentHunk.lines.length > 0
+			? state.composer.mode === "edit"
+				? resolveCommentAnchorIndex(state.composer)
+				: state.composer.anchorLineIndex !== undefined
+					? Math.max(0, Math.min(state.composer.anchorLineIndex, currentHunk.lines.length - 1))
+					: selEnd !== -1
+						? selEnd
+						: state.lineCursor
+			: -1;
+
+	const highlightedLines = highlightDiffLinesForFile(currentFile.file.path, currentHunk.lines);
+	const diffBg = resolveDiffHighlightBg(options.theme);
+
+	if (useSplit) {
+		const sepW = 3;
+		const leftW = Math.max(6, Math.floor((innerWidth - sepW) / 2));
+		const rightW = Math.max(6, innerWidth - sepW - leftW);
+		const div = paint(` ${glyphs.leftBarThin} `, PALETTE.border);
+
+		const sideGutterW = numW + 3; // "<num> <marker> "
+		const leftCodeW = Math.max(1, leftW - sideGutterW);
+		const rightCodeW = Math.max(1, rightW - sideGutterW);
+		const splitRows = buildSplitDiffRows(currentHunk.lines);
+
+		const cursorDiv = applyDiffRowBg(
+			paint(` ${glyphs.leftBarThin} `, PALETTE.accent, PALETTE.bold),
+			diffBg.cursorBg,
+		);
+
+		const formatSplitHalf = (
+			line: DiffHunkLineWithNumbers | undefined,
+			side: "left" | "right",
+			halfW: number,
+			codeW: number,
+			isHighlightedRow: boolean,
+		): string => {
+			if (!line) {
+				const emptyPadded = padRight(paint("·".repeat(Math.min(2, halfW)), PALETTE.border), halfW);
+				return isHighlightedRow ? applyDiffRowBg(emptyPadded, diffBg.cursorBg) : emptyPadded;
+			}
+			const lineNo = side === "left" ? line.oldLine : line.newLine;
+			const numStr = formatLineNumber(lineNo, numW);
+			const marker = line.kind === "del" ? "-" : line.kind === "add" ? "+" : " ";
+			const safeCode = sanitizeUntrusted(stripLeadingDiffSigil(line.text, line.kind));
+			const clipped = truncateToWidth(safeCode, codeW, "…");
+			const codeColor =
+				line.kind === "add" ? PALETTE.success : line.kind === "del" ? PALETTE.danger : PALETTE.ink;
+			const hlCode = highlightedLines[line.lineIndex];
+			const numColor =
+				line.kind !== "ctx"
+					? hlCode !== undefined || isHighlightedRow
+						? codeColor
+						: PALETTE.inkMuted
+					: isHighlightedRow
+						? PALETTE.ink
+						: PALETTE.inkMuted;
+			const numStyled = isHighlightedRow
+				? paint(numStr, numColor, PALETTE.bold)
+				: paint(numStr, numColor);
+			const markerStyled =
+				line.kind === "ctx"
+					? " "
+					: hlCode !== undefined || isHighlightedRow
+						? paint(marker, codeColor, PALETTE.bold)
+						: paint(marker, codeColor);
+			const codeStyled =
+				hlCode !== undefined
+					? `${truncateToWidth(hlCode, codeW, "…")}\x1b[0m`
+					: paint(clipped, codeColor);
+			const padded = padRight(truncateToWidth(`${numStyled} ${markerStyled} ${codeStyled}`, halfW, ""), halfW);
+			if (line.kind === "add") {
+				return applyDiffRowBg(padded, isHighlightedRow ? diffBg.addCursorBg : diffBg.addBg);
+			}
+			if (line.kind === "del") {
+				return applyDiffRowBg(padded, isHighlightedRow ? diffBg.delCursorBg : diffBg.delBg);
+			}
+			return isHighlightedRow ? applyDiffRowBg(padded, diffBg.cursorBg) : padded;
+		};
+
+		for (const row of splitRows) {
+			const isSelected = selStart !== -1 && row.lineIndices.some((idx) => idx >= selStart && idx <= selEnd);
+			const isCursor = row.lineIndices.includes(state.lineCursor);
+			const isHighlighted = isSelected || isCursor;
+			if (isCursor) cursorBodyRow = bodyRows.length;
+			const leftHalf = formatSplitHalf(row.left, "left", leftW, leftCodeW, isHighlighted);
+			const rightHalf = formatSplitHalf(row.right, "right", rightW, rightCodeW, isHighlighted);
+			const activeDiv = isHighlighted ? cursorDiv : div;
+			const combined = padRight(truncateToWidth(`${leftHalf}${activeDiv}${rightHalf}`, innerWidth, ""), innerWidth);
+			bodyRows.push({
+				text: combined,
+				action: { type: "select_line", lineIndex: row.primaryLineIndex },
+			});
+
+			for (const idx of row.lineIndices) {
+				const anchored = commentsByAnchorIdx.get(idx);
+				if (anchored) {
+					for (const c of anchored) {
+						if (!renderedCommentIds.has(c.id)) {
+							renderedCommentIds.add(c.id);
+							appendCommentCallout(c);
+						}
+					}
+				}
+			}
+			if (composerAnchorIdx >= 0 && row.lineIndices.includes(composerAnchorIdx)) {
+				appendComposerInline();
+			}
+		}
+	} else {
+		const compactGutter = innerWidth < 46;
+		const gutterW = compactGutter ? numW + 3 : numW * 2 + 4;
+		const codeW = Math.max(1, innerWidth - gutterW);
+
+		for (const line of currentHunk.lines) {
+			const isSelected = selStart !== -1 && line.lineIndex >= selStart && line.lineIndex <= selEnd;
+			const isCursor = line.lineIndex === state.lineCursor;
+			const isHighlighted = isSelected || isCursor;
+			if (isCursor) cursorBodyRow = bodyRows.length;
+			const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+			const nums = compactGutter
+				? formatLineNumber(line.newLine ?? line.oldLine, numW)
+				: `${formatLineNumber(line.oldLine, numW)} ${formatLineNumber(line.newLine, numW)}`;
+
+			const safeLineText = sanitizeUntrusted(stripLeadingDiffSigil(line.text, line.kind));
+			const clippedCode = truncateToWidth(safeLineText, codeW, "…");
+			const codeColor =
+				line.kind === "add" ? PALETTE.success : line.kind === "del" ? PALETTE.danger : PALETTE.ink;
+			const hlCode = highlightedLines[line.lineIndex];
+			const numColor =
+				line.kind !== "ctx"
+					? hlCode !== undefined || isHighlighted
+						? codeColor
+						: PALETTE.inkMuted
+					: isHighlighted
+						? PALETTE.ink
+						: PALETTE.inkMuted;
+			const numStyled = isHighlighted
+				? paint(nums, numColor, PALETTE.bold)
+				: paint(nums, numColor);
+			const prefixStyled =
+				line.kind === "ctx"
+					? " "
+					: hlCode !== undefined || isHighlighted
+						? paint(prefix, codeColor, PALETTE.bold)
+						: paint(prefix, codeColor);
+			const codeStyled =
+				hlCode !== undefined
+					? `${truncateToWidth(hlCode, codeW, "…")}\x1b[0m`
+					: paint(clippedCode, codeColor);
+			const padded = padRight(truncateToWidth(`${numStyled} ${prefixStyled} ${codeStyled}`, innerWidth, ""), innerWidth);
+			const rendered =
+				line.kind === "add"
+					? applyDiffRowBg(padded, isHighlighted ? diffBg.addCursorBg : diffBg.addBg)
+					: line.kind === "del"
+						? applyDiffRowBg(padded, isHighlighted ? diffBg.delCursorBg : diffBg.delBg)
+						: isHighlighted
+							? applyDiffRowBg(padded, diffBg.cursorBg)
+							: padded;
+
+			bodyRows.push({
+				text: rendered,
+				action: { type: "select_line", lineIndex: line.lineIndex },
+			});
+
+			const anchored = commentsByAnchorIdx.get(line.lineIndex);
+			if (anchored) {
+				for (const c of anchored) {
+					if (!renderedCommentIds.has(c.id)) {
+						renderedCommentIds.add(c.id);
+						appendCommentCallout(c);
+					}
+				}
+			}
+			if (composerAnchorIdx >= 0 && line.lineIndex === composerAnchorIdx) {
+				appendComposerInline();
+			}
+		}
+	}
+
+	// Append any comments or composer not anchored to a specific line (e.g. 0-line synthetic hunks)
+	for (const c of unanchoredComments) {
+		if (!renderedCommentIds.has(c.id)) {
+			renderedCommentIds.add(c.id);
+			appendCommentCallout(c);
+		}
+	}
+	for (const c of hunkComments) {
+		if (!renderedCommentIds.has(c.id)) {
+			renderedCommentIds.add(c.id);
+			appendCommentCallout(c);
+		}
+	}
+	appendComposerInline();
+
+	// Compute scrollOffset to keep lineCursor and inline composer visible inside innerHeight
 	const maxScroll = Math.max(0, bodyRows.length - innerHeight);
 	let scrollOffset = Math.max(0, Math.min(state.scrollOffset ?? 0, maxScroll));
-	if (state.composer?.active) {
+	if (state.composer?.active && composerStartRow >= 0 && innerHeight > 0) {
+		const focusTop = Math.min(cursorBodyRow, composerStartRow);
+		if (composerEndRow >= scrollOffset + innerHeight) {
+			scrollOffset = composerEndRow - innerHeight + 1;
+		}
+		if (focusTop < scrollOffset) {
+			scrollOffset = focusTop;
+		}
+		scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
+	} else if (state.composer?.active) {
 		scrollOffset = maxScroll;
 	} else if (currentHunk.lines.length > 0 && innerHeight > 0) {
 		if (cursorBodyRow < scrollOffset) {
@@ -1802,6 +2063,7 @@ export function renderDiffReviewViewport(
 		return w > width ? truncateToWidth(l, width, "") : l;
 	});
 
+	addHeaderScopeHitRegion(hitRegions, bounded[0], diffXOffset, yOffset, width, scopeBadge);
 	addFooterHitRegions(hitRegions, bounded[bounded.length - 1], diffXOffset, yOffset + bounded.length - 1, width, pendingCount);
 
 	return {

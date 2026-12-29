@@ -440,6 +440,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	private hitRegions: HitRegion[] = [];
 	private panelRects: PanelContentRect[] = [];
+	private readonly theme?: Theme;
 	private lastRenderedScreen: string[] = [];
 	private panelSelection: PanelSelectionState | undefined;
 	private layoutMeta = {
@@ -481,6 +482,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		diffFilesWidthRatio?: number;
 	}) {
 		this.tui = options.tui;
+		this.theme = options.theme;
 		this.checkpoints = options.checkpoints;
 		this.extensions = options.extensions;
 		this.fuzzy = options.fuzzy;
@@ -550,12 +552,41 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				!this.threadPickerOpen &&
 				!this.quickJumpOpen &&
 				!this.helpOpen,
+			getTheme: () => this.theme,
 			isDiffFocused: () =>
 				this.outputTab === "diff" && (this.activeFocus === "output" || this.zenMode),
 			getDiffFiles: () => this.getActiveDiffFilesForReview(),
 			getSelectedDiffFile: () => {
 				const files = this.getActiveDiffFilesForReview();
 				return files[this.diffFileIdx]?.path ?? this.diffFileIdx;
+			},
+			getDiffScopeInfo: () => {
+				const meta = this.callbacks.getSessionMeta();
+				const selectedCkpt = this.checkpoints.getById(this.selectedCheckpointId);
+				const allFiles = getAllChangedFiles(this.checkpoints, meta.git, meta.cwd);
+				const ckptFiles = getCheckpointDiffFiles(selectedCkpt, meta.cwd, meta.git);
+				const effectiveScope: DiffScope =
+					this.diffScope === "checkpoint" && selectedCkpt ? "checkpoint" : "all";
+				return {
+					scope: effectiveScope,
+					checkpointLabel: selectedCkpt?.id,
+					checkpointCount: ckptFiles.length,
+					allCount: allFiles.length,
+				};
+			},
+			onToggleDiffScope: (targetScope) => {
+				const selectedCkpt = this.checkpoints.getById(this.selectedCheckpointId);
+				if (targetScope) {
+					this.diffScope = targetScope === "checkpoint" && !selectedCkpt ? "all" : targetScope;
+				} else if (selectedCkpt) {
+					this.diffScope = this.diffScope === "all" ? "checkpoint" : "all";
+				} else {
+					this.diffScope = "all";
+				}
+				this.diffFileIdx = 0;
+				this.diffListScroll = 0;
+				this.outputScroll = 0;
+				return this.getActiveDiffFilesForReview();
 			},
 			orgKanbanOptions: {
 				cwd: initialCwd,
@@ -6295,6 +6326,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				},
 				hitRegions: this.hitRegions,
 				panelRects: this.panelRects,
+				theme: this.theme,
 			});
 			this.diffFileIdx = res.diffFileIdx;
 			this.diffListScroll = res.diffListScroll;
