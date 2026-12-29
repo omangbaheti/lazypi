@@ -4812,6 +4812,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 							modelId: meta.modelLabel,
 							barWidth: sharedBarWidth,
 							padPercent: true,
+							showReset: true,
+						})
+					: "";
+			const footerQuotaBarCompact =
+				quotaSnapshots.length > 0 && safeWidth >= 68
+					? formatActiveFiveHourQuotaBar(quotaSnapshots, {
+							provider: meta.modelProvider,
+							modelId: meta.modelLabel,
+							barWidth: sharedBarWidth,
+							padPercent: true,
+							showReset: false,
 						})
 					: "";
 			const { left: navLeft, right: navRight } = this.buildNavInstructions(
@@ -4819,6 +4830,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				footerY,
 				selectedCkpt?.id,
 				footerQuotaBar,
+				footerQuotaBarCompact,
 			);
 			footerLines.push(fillRow(` ${navLeft}`, `${navRight} `, safeWidth));
 		}
@@ -6543,6 +6555,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		rowY: number,
 		activeCheckpointId?: string,
 		quotaBar?: string,
+		quotaBarCompact?: string,
 	): { left: string; right: string } {
 		const k = (cap: string, label: string, accent = false) =>
 			`${paint(cap, accent ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${paint(label, PALETTE.inkMuted)}`;
@@ -6793,10 +6806,17 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const navRightCore = showJump
 			? `${zenBtn}${sep}${jumpBtn}${sep}${helpBtn}`
 			: `${zenBtn}${sep}${helpBtn}`;
-		const cleanQuotaBar = quotaBar?.trim() ?? "";
-		const showQuotaBar =
-			Boolean(cleanQuotaBar) &&
-			visibleWidth(baseLeft) + visibleWidth(navRightCore) + visibleWidth(cleanQuotaBar) + sepW + 4 <= width;
+		const fullQuotaBar = quotaBar?.trim() ?? "";
+		const compactQuotaBar = quotaBarCompact?.trim() ?? "";
+		const fitsQuota = (bar: string) =>
+			Boolean(bar) &&
+			visibleWidth(baseLeft) + visibleWidth(navRightCore) + visibleWidth(bar) + sepW + 4 <= width;
+		const cleanQuotaBar = fitsQuota(fullQuotaBar)
+			? fullQuotaBar
+			: fitsQuota(compactQuotaBar)
+				? compactQuotaBar
+				: "";
+		const showQuotaBar = Boolean(cleanQuotaBar);
 		const right = showQuotaBar ? `${navRightCore}${sep}${cleanQuotaBar}` : navRightCore;
 
 		const extrasBudget = Math.max(0, width - visibleWidth(baseLeft) - visibleWidth(right) - 6);

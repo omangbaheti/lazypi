@@ -130,7 +130,9 @@ function renderProgressBar(
 
 /**
  * Formats the active harness/provider's 5-hour quota bar for the bottom status bar
- * using the exact same block fill bar style as Context (e.g. `AGY 5h ███████░ 85%`).
+ * using the exact same block fill bar style as Context (e.g. `AGY 5h (4h 23m) ███████░ 85%`).
+ * Placing the reset countdown beside the `5h` label preserves right-edge vertical alignment
+ * with the stacked Context fill bar above it.
  */
 export function formatActiveFiveHourQuotaBar(
 	snapshots: readonly ProviderQuotaSnapshot[],
@@ -140,6 +142,8 @@ export function formatActiveFiveHourQuotaBar(
 		barWidth?: number;
 		showProvider?: boolean;
 		padPercent?: boolean;
+		showReset?: boolean;
+		now?: number;
 	},
 ): string {
 	const picked = pickActiveFiveHourQuota(snapshots, {
@@ -158,10 +162,12 @@ export function formatActiveFiveHourQuotaBar(
 				? PALETTE.accent
 				: PALETTE.inkMuted;
 	const winTag = sanitizeText(picked.window.label || "5h").trim() || "5h";
+	const reset = opts?.showReset !== false ? formatResetCountdown(picked.window.resetsAt, opts?.now) : "";
+	const winWithReset = reset ? `${winTag} (${reset})` : winTag;
 	const prefix =
 		opts?.showProvider === false
-			? paint(winTag, PALETTE.inkMuted)
-			: paint(`${picked.shortLabel} ${winTag}`, PALETTE.inkMuted);
+			? paint(winWithReset, PALETTE.inkMuted)
+			: paint(`${picked.shortLabel} ${winWithReset}`, PALETTE.inkMuted);
 	return stripForcedBg(sanitizeTerminalLine(`${prefix} ${bar} ${paint(pctStr, pctColor)}`));
 }
 

@@ -1151,4 +1151,77 @@ describe("Code review regression fixes", () => {
 		// Unmatched provider returns empty rather than mislabeling another provider as active
 		assert.equal(pickActiveFiveHourQuota(snapshots, { provider: "ollama", modelId: "llama3" }), null);
 	});
+
+	it("formatActiveFiveHourQuotaBar displays hours/minutes left beside 5h for all providers and supports showReset: false", () => {
+		const now = Date.UTC(2026, 11, 29, 16, 0, 0);
+		const snapshots: ProviderQuotaSnapshot[] = [
+			{
+				providerId: "antigravity",
+				label: "Antigravity",
+				state: "live",
+				fetchedAt: now,
+				windows: [
+					{ id: "5h", label: "5h", remainingPercent: 85, resetsAt: now + (4 * 60 + 23) * 60_000, severity: "ok" },
+				],
+				modelBuckets: [
+					{ modelId: "gemini-5h", label: "Gemini Models (5h)", tier: "5h", remainingPercent: 85, resetsAt: now + (4 * 60 + 23) * 60_000, severity: "ok" },
+					{ modelId: "3p-5h", label: "Claude and GPT models (5h)", tier: "5h", remainingPercent: 100, severity: "ok" },
+				],
+			},
+			{
+				providerId: "claude",
+				label: "Claude",
+				state: "live",
+				fetchedAt: now,
+				windows: [
+					{ id: "5h", label: "5h", remainingPercent: 60, resetsAt: now + (3 * 60 + 15) * 60_000, severity: "ok" },
+				],
+			},
+			{
+				providerId: "codex",
+				label: "Codex",
+				state: "live",
+				fetchedAt: now,
+				windows: [
+					{ id: "5h", label: "5h", remainingPercent: 20, resetsAt: now + 2 * 60 * 60_000, severity: "warning" },
+				],
+			},
+			{
+				providerId: "opencode-go",
+				label: "OpenCode Go",
+				state: "live",
+				fetchedAt: now,
+				windows: [
+					{ id: "5h", label: "5h", remainingPercent: 90, resetsAt: now + 45 * 60_000, severity: "ok" },
+				],
+			},
+		];
+
+		assert.equal(
+			stripAnsi(formatActiveFiveHourQuotaBar(snapshots, { provider: "antigravity", modelId: "gemini-4-neon", barWidth: 8, now })),
+			"AGY 5h (4h 23m) ███████░ 85%",
+		);
+		// Bucket without resetsAt (100% unused) omits empty parens cleanly
+		assert.equal(
+			stripAnsi(formatActiveFiveHourQuotaBar(snapshots, { provider: "antigravity", modelId: "claude-opus-5-5-high", barWidth: 8, now })),
+			"AGY 5h ████████ 100%",
+		);
+		assert.equal(
+			stripAnsi(formatActiveFiveHourQuotaBar(snapshots, { provider: "anthropic", modelId: "claude-sonnet-4-5", barWidth: 8, now })),
+			"Claude 5h (3h 15m) █████░░░ 60%",
+		);
+		assert.equal(
+			stripAnsi(formatActiveFiveHourQuotaBar(snapshots, { provider: "openai-codex", modelId: "gpt-5-codex", barWidth: 8, now })),
+			"Codex 5h (2h) ██░░░░░░ 20%",
+		);
+		assert.equal(
+			stripAnsi(formatActiveFiveHourQuotaBar(snapshots, { provider: "opencode-go", modelId: "glm-5", barWidth: 8, now })),
+			"Go 5h (45m) ███████░ 90%",
+		);
+		// showReset: false produces compact bar without countdown
+		assert.equal(
+			stripAnsi(formatActiveFiveHourQuotaBar(snapshots, { provider: "anthropic", modelId: "claude-sonnet-4-5", barWidth: 8, showReset: false, now })),
+			"Claude 5h █████░░░ 60%",
+		);
+	});
 });
