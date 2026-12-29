@@ -248,7 +248,114 @@ function formatCwdLabel(cwd: string): string {
 	return basename(cwd) || cwd;
 }
 
+export interface AutoCompactionWarningInfo {
+	reason?: string;
+	tokensBefore?: number;
+	willRetry?: boolean;
+	errorMessage?: string;
+	aborted?: boolean;
+}
+
+/**
+ * Formats a user-facing warning message for Pi auto-compaction lifecycle events
+ * (`reason === "threshold" | "overflow"`). Returns null for manual `/compact`
+ * or aborted compactions.
+ */
+export function formatAutoCompactionWarning(
+	phase: "start" | "done" | "failed",
+	info: AutoCompactionWarningInfo,
+): { message: string; level: "warning" | "error" } | null {
+	if (info.reason !== "threshold" && info.reason !== "overflow") return null;
+	if (phase === "failed" && info.aborted) return null;
+
+	const reasonLabel = info.reason === "overflow" ? "context overflow" : "context threshold";
+	const tokPart =
+		typeof info.tokensBefore === "number" && Number.isFinite(info.tokensBefore) && info.tokensBefore > 0
+			? info.tokensBefore >= 1000
+				? ` · ${Math.round(info.tokensBefore / 1000)}k tok`
+				: ` · ${Math.round(info.tokensBefore)} tok`
+			: "";
+	const retryPart = info.willRetry ? " · retrying turn" : "";
+
+	if (phase === "start") {
+		return {
+			level: "warning",
+			message: `⚠ Auto-compacting (${reasonLabel}${tokPart})…`,
+		};
+	}
+	if (phase === "failed") {
+		const errDetail = info.errorMessage?.trim();
+		const suffix = errDetail ? `: ${errDetail.slice(0, 80)}` : "";
+		return {
+			level: "error",
+			message: `⚠ Auto-compaction failed (${reasonLabel})${suffix}`,
+		};
+	}
+	return {
+		level: "warning",
+		message: `⚠ Auto-compaction occurred (${reasonLabel}${tokPart}${retryPart}) — earlier context summarized`,
+	};
+}
+
+export interface HarnessCompactionDropOptions {
+	minPrevTokens?: number;
+	minDropRatio?: number;
+	minDropTokens?: number;
+	provider?: string;
+}
+
+export interface HarnessCompactionDropWarning {
+	prevTokens: number;
+	nextTokens: number;
+	droppedTokens: number;
+	message: string;
+	level: "warning";
+}
+
+/**
+ * Heuristic detector for silent harness/server-side auto-compaction (such as
+ * `agy acp` internal context truncation where no `session_compact` event fires):
+ * flags a sharp drop in occupied context tokens across consecutive turns on the
+ * same session (default: >=50k previous tokens, >=35% drop, >=25k tokens dropped).
+ */
+export function detectHarnessCompactionDrop(
+	prevTokens: number | undefined,
+	nextTokens: number | undefined,
+	opts?: HarnessCompactionDropOptions,
+): HarnessCompactionDropWarning | null {
+	if (
+		typeof prevTokens !== "number" ||
+		typeof nextTokens !== "number" ||
+		!Number.isFinite(prevTokens) ||
+		!Number.isFinite(nextTokens) ||
+		prevTokens <= 0 ||
+		nextTokens <= 0
+	) {
+		return null;
+	}
+	const minPrev = opts?.minPrevTokens ?? 50_000;
+	const minRatio = opts?.minDropRatio ?? 0.35;
+	const minDropped = opts?.minDropTokens ?? 25_000;
+	if (prevTokens < minPrev) return null;
+	const dropped = prevTokens - nextTokens;
+	if (dropped < minDropped || dropped / prevTokens < minRatio) return null;
+
+	const fmt = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}k` : `${Math.round(n)}`);
+	const prov = opts?.provider?.trim();
+	const scope = prov ? `${prov}: ${fmt(prevTokens)} → ${fmt(nextTokens)} tok` : `${fmt(prevTokens)} → ${fmt(nextTokens)} tok`;
+	return {
+		prevTokens,
+		nextTokens,
+		droppedTokens: dropped,
+		level: "warning",
+		message: `⚠ Harness auto-compaction detected (${scope}) — earlier context likely summarized`,
+	};
+}
+
 export default function lazypi(pi: ExtensionAPI): void {
+	if (process.env.LAZYPI_DISABLE === "1" || process.env.LAZYPI_DISABLE === "true") {
+		return;
+	}
 	let config: PersistedLazyPiConfig = loadLazyPiConfig();
 	const checkpoints = new CheckpointStore();
 	const askUser = new AskUserQuestionTracker();
@@ -493,6 +600,40 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let forkTree: ForkTreeNode[] = [];
 	let forkRefreshSeq = 0;
 	let gitSummary: GitSummary = emptyGitSummary();
+	let lastObservedContextTokens: number | undefined;
+	let lastObservedContextSessionId: string | undefined;
+	let suppressNextContextDropWarning = false;
+
+	const resetObservedContextBaseline = (suppressNext = false, sessionId?: string): void => {
+		lastObservedContextTokens = undefined;
+		if (sessionId !== undefined) lastObservedContextSessionId = sessionId;
+		if (suppressNext) suppressNextContextDropWarning = true;
+	};
+
+	const checkHarnessContextCompactionDrop = (ctx: ExtensionContext): void => {
+		const sid = ctx.sessionManager?.getSessionId?.();
+		if (sid && lastObservedContextSessionId && sid !== lastObservedContextSessionId) {
+			lastObservedContextTokens = undefined;
+		}
+		const curTokens = ctx.getContextUsage?.()?.tokens;
+		if (typeof curTokens !== "number" || !Number.isFinite(curTokens) || curTokens <= 0) {
+			return;
+		}
+		if (!suppressNextContextDropWarning && lastObservedContextTokens !== undefined) {
+			const drop = detectHarnessCompactionDrop(lastObservedContextTokens, curTokens, {
+				provider: ctx.model?.provider,
+			});
+			if (drop) {
+				checkpoints.recordCompaction();
+				view?.showToast(drop.message, 8000, drop.level);
+				ctx.ui?.notify?.(drop.message, drop.level);
+			}
+		}
+		suppressNextContextDropWarning = false;
+		lastObservedContextTokens = curTokens;
+		if (sid) lastObservedContextSessionId = sid;
+	};
+
 	let pendingTurnGitBaseline:
 		| { cwd: string; promise: Promise<TurnGitSnapshot | null> }
 		| undefined;
@@ -2870,6 +3011,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 	// ── Lifecycle Events (Always active, even when collapsed / in Zen Mode!) ──
 
 	pi.on("session_start", async (_event, ctx) => {
+		const nextSid = ctx.sessionManager?.getSessionId?.();
+		resetObservedContextBaseline(false, nextSid);
+		const initialTokens = ctx.getContextUsage?.()?.tokens;
+		if (typeof initialTokens === "number" && Number.isFinite(initialTokens) && initialTokens > 0) {
+			lastObservedContextTokens = initialTokens;
+		}
 		lastCtx = ctx;
 		config = loadLazyPiConfig();
 		presetStore.reload(ctx.cwd);
@@ -2981,17 +3128,55 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	pi.on("session_tree", async (_event, ctx) => {
 		lastCtx = ctx;
+		resetObservedContextBaseline(false, ctx.sessionManager?.getSessionId?.());
 		restoreSessionState(ctx);
 		view?.onCheckpointsChanged();
 		await refreshAll(ctx);
 	});
 
-	pi.on("session_compact", async (_event, ctx) => {
+	pi.on("session_before_compact", async (event, ctx) => {
 		lastCtx = ctx;
+		const warn = formatAutoCompactionWarning("start", {
+			reason: event.reason,
+			tokensBefore: event.preparation?.tokensBefore,
+			willRetry: event.willRetry,
+		});
+		if (warn) {
+			view?.showToast(warn.message, 8000, warn.level);
+			ctx.ui?.notify?.(warn.message, warn.level);
+		}
+	});
+
+	pi.on("session_compact", async (event, ctx) => {
+		lastCtx = ctx;
+		resetObservedContextBaseline(true, ctx.sessionManager?.getSessionId?.());
 		restoreSessionState(ctx);
 		checkpoints.recordCompaction();
 		view?.onCheckpointsChanged();
+		const warn = formatAutoCompactionWarning("done", {
+			reason: event.reason,
+			tokensBefore: event.compactionEntry?.tokensBefore,
+			willRetry: event.willRetry,
+		});
+		if (warn) {
+			view?.showToast(warn.message, 8000, warn.level);
+			ctx.ui?.notify?.(warn.message, warn.level);
+		}
 		await refreshAll(ctx);
+	});
+
+	pi.on("session_compact_failed", async (event, ctx) => {
+		lastCtx = ctx;
+		const warn = formatAutoCompactionWarning("failed", {
+			reason: event.reason,
+			errorMessage: event.errorMessage,
+			aborted: event.aborted,
+			willRetry: event.willRetry,
+		});
+		if (warn) {
+			view?.showToast(warn.message, 8000, warn.level);
+			ctx.ui?.notify?.(warn.message, warn.level);
+		}
 	});
 
 	pi.on("input", async (event, ctx) => {
@@ -3102,6 +3287,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		isStreaming = false;
 		askUser.clear();
 		checkpoints.onAgentEnd();
+		checkHarnessContextCompactionDrop(ctx);
 		flushStreamRender();
 		updateZenStatusBar(ctx);
 		void finalizeTurnGitDiff(ctx);

@@ -3,7 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import lazypi from "../extensions/lazypi/index.ts";
+import lazypi, {
+	detectHarnessCompactionDrop,
+	formatAutoCompactionWarning,
+} from "../extensions/lazypi/index.ts";
 
 function createMockHarness(cwd: string, sessionDir: string) {
 	const handlers = new Map<string, Array<(...args: any[]) => any>>();
@@ -156,7 +159,7 @@ test("taskboard integration: registers org_kanban tool, 10 slash commands, in-pl
 			"utf8",
 		);
 
-		const { handlers, tools, commands, mockCtx } = createMockHarness(
+		const { handlers, tools, commands, notifications, mockCtx } = createMockHarness(
 			tempProjectDir,
 			tempSessionDir,
 		);
@@ -259,7 +262,73 @@ test("taskboard integration: registers org_kanban tool, 10 slash commands, in-pl
 		assert.ok(afterFiles.length >= 1, "@handoff must create a real sibling JSONL file");
 		assert.ok(existsSync(join(tempSessionDir, afterFiles[0]!)));
 
-		// 5. Verify session_shutdown cleanly tears down without errors
+		// 5. Verify auto-compaction warnings fire for threshold/overflow (and stay quiet on manual /compact)
+		assert.equal(formatAutoCompactionWarning("done", { reason: "manual", tokensBefore: 50_000 }), null);
+		assert.equal(formatAutoCompactionWarning("failed", { reason: "threshold", aborted: true }), null);
+
+		const beforeNotifyCount = notifications.length;
+		for (const fn of handlers.get("session_before_compact") ?? []) {
+			await fn({ reason: "threshold", preparation: { tokensBefore: 182_000 }, willRetry: false }, mockCtx);
+		}
+		assert.equal(notifications.length, beforeNotifyCount + 1);
+		assert.equal(notifications[notifications.length - 1]!.level, "warning");
+		assert.ok(notifications[notifications.length - 1]!.msg.includes("Auto-compacting") && notifications[notifications.length - 1]!.msg.includes("182k tok"));
+
+		for (const fn of handlers.get("session_compact") ?? []) {
+			await fn({ reason: "overflow", compactionEntry: { tokensBefore: 195_000 }, willRetry: true }, mockCtx);
+		}
+		assert.equal(notifications.length, beforeNotifyCount + 2);
+		assert.equal(notifications[notifications.length - 1]!.level, "warning");
+		assert.ok(notifications[notifications.length - 1]!.msg.includes("Auto-compaction occurred") && notifications[notifications.length - 1]!.msg.includes("retrying turn"));
+
+		// Manual /compact must NOT emit an auto-compaction warning
+		for (const fn of handlers.get("session_compact") ?? []) {
+			await fn({ reason: "manual", compactionEntry: { tokensBefore: 90_000 }, willRetry: false }, mockCtx);
+		}
+		assert.equal(notifications.length, beforeNotifyCount + 2);
+
+		// Failed auto-compaction emits error notification
+		for (const fn of handlers.get("session_compact_failed") ?? []) {
+			await fn({ reason: "overflow", aborted: false, errorMessage: "network timeout", willRetry: false }, mockCtx);
+		}
+		assert.equal(notifications.length, beforeNotifyCount + 3);
+		assert.equal(notifications[notifications.length - 1]!.level, "error");
+		assert.ok(notifications[notifications.length - 1]!.msg.includes("Auto-compaction failed") && notifications[notifications.length - 1]!.msg.includes("network timeout"));
+
+		// 6. Verify silent harness compaction context-drop heuristic (e.g. agy ACP truncation)
+		assert.equal(detectHarnessCompactionDrop(30_000, 10_000), null, "Small sessions below 50k must not false-alarm");
+		assert.equal(detectHarnessCompactionDrop(100_000, 85_000), null, "Small <35% fluctuations must not false-alarm");
+		assert.equal(detectHarnessCompactionDrop(180_000, 0), null, "Zero/missing usage must not false-alarm");
+		const dropCheck = detectHarnessCompactionDrop(185_000, 42_000, { provider: "antigravity" });
+		assert.ok(dropCheck && dropCheck.message.includes("antigravity: 185k → 42k tok"));
+
+		let simulatedTokens = 180_000;
+		const prevGetUsage = mockCtx.getContextUsage;
+		mockCtx.getContextUsage = () => ({ tokens: simulatedTokens, contextWindow: 200_000, percent: Math.round((simulatedTokens / 200_000) * 100) });
+
+		// Establish baseline after prior session_compact suppression clears on turn 1
+		const countBeforeDrop = notifications.length;
+		for (const fn of handlers.get("agent_end") ?? []) await fn({}, mockCtx);
+		assert.equal(notifications.length, countBeforeDrop, "First turn after session_compact must not double-warn");
+
+		// Turn 2: silent harness compaction drops 180k -> 45k without session_compact!
+		simulatedTokens = 45_000;
+		for (const fn of handlers.get("agent_end") ?? []) await fn({}, mockCtx);
+		assert.equal(notifications.length, countBeforeDrop + 1, "Sharp unannounced context drop must emit warning");
+		assert.equal(notifications[notifications.length - 1]!.level, "warning");
+		assert.ok(notifications[notifications.length - 1]!.msg.includes("Harness auto-compaction detected"));
+		assert.ok(notifications[notifications.length - 1]!.msg.includes("180k → 45k tok"));
+
+		// Turn 3 grows to 170k, then session_tree (rewind/branch) resets baseline -> Turn 4 at 40k must NOT false-alarm
+		simulatedTokens = 170_000;
+		for (const fn of handlers.get("agent_end") ?? []) await fn({}, mockCtx);
+		for (const fn of handlers.get("session_tree") ?? []) await fn({}, mockCtx);
+		simulatedTokens = 40_000;
+		for (const fn of handlers.get("agent_end") ?? []) await fn({}, mockCtx);
+		assert.equal(notifications.length, countBeforeDrop + 1, "session_tree rewind must reset baseline without false alarm");
+		mockCtx.getContextUsage = prevGetUsage;
+
+		// 7. Verify session_shutdown cleanly tears down without errors
 		for (const fn of handlers.get("session_shutdown") ?? []) {
 			await fn({}, mockCtx);
 		}

@@ -437,6 +437,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	private contextSnapshotDirty = true;
 
 	private toastMessage = "";
+	private toastLevel: "info" | "warning" | "error" = "info";
 	private toastUntil = 0;
 	private toastTimer: ReturnType<typeof setTimeout> | undefined;
 	private streamSpinnerFrame = 0;
@@ -531,7 +532,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			onPresetsChanged: () => {
 				this.prompt.refreshSuggestions();
 			},
-			showToast: (msg) => this.showToast(msg),
+			showToast: (msg, level) => this.showToast(msg, 3500, level),
 			getCurrentSessionState: this.callbacks.getCurrentSessionState,
 			getAppliedPresetName: this.callbacks.getAppliedPresetName,
 			onApplyPresetInPlace: this.callbacks.onApplyPresetInPlace,
@@ -776,8 +777,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.showToast("Nothing to copy", 1500);
 	}
 
-	showToast(message: string, durationMs = 3500): void {
+	showToast(
+		message: string,
+		durationMs = 3500,
+		level: "info" | "warning" | "error" = "info",
+	): void {
 		this.toastMessage = message;
+		this.toastLevel = level;
 		this.toastUntil = Date.now() + durationMs;
 		if (this.toastTimer) {
 			clearTimeout(this.toastTimer);
@@ -786,6 +792,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			this.toastTimer = undefined;
 			if (Date.now() >= this.toastUntil) {
 				this.toastMessage = "";
+				this.toastLevel = "info";
 				this.tui.requestRender();
 			}
 		}, durationMs + 20);
@@ -4668,9 +4675,10 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			const pendingTag = pendingExt > 0 ? ` (${pendingExt} pending)` : "";
 			const branchPart = meta.git.branch ? ` (${meta.git.branch})` : "";
 			const cwdShort = meta.cwdLabel.split("/").filter(Boolean).at(-1) ?? meta.cwdLabel;
+			const toastColor = this.toastLevel === "error" ? PALETTE.danger : PALETTE.accent;
 			const toastText =
 				this.toastMessage && Date.now() < this.toastUntil
-					? paint(this.toastMessage, PALETTE.accent, PALETTE.bold)
+					? paint(this.toastMessage, toastColor, PALETTE.bold)
 					: "";
 			const toast = toastText ? ` · ${toastText}` : "";
 			const askHeaders =
