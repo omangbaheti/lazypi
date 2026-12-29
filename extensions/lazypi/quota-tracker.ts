@@ -678,7 +678,7 @@ export function createClaudeQuotaAdapter(deps: QuotaAdapterDeps = {}): QuotaProv
 						id,
 						label,
 						remainingPercent: rem,
-						resetsAt: parseResetTimestamp(rec.resets_at ?? rec.reset_at, now),
+						resetsAt: parseResetTimestamp(rec.resets_at ?? rec.reset_at ?? rec.resetsAt ?? rec.resetAt ?? rec.reset_after_seconds, now),
 						severity: classifyQuotaSeverity(rem, thresholds),
 					});
 				};
@@ -698,7 +698,7 @@ export function createClaudeQuotaAdapter(deps: QuotaAdapterDeps = {}): QuotaProv
 						label,
 						tier,
 						remainingPercent: rem,
-						resetsAt: parseResetTimestamp(rec.resets_at ?? rec.reset_at, now),
+						resetsAt: parseResetTimestamp(rec.resets_at ?? rec.reset_at ?? rec.resetsAt ?? rec.resetAt ?? rec.reset_after_seconds, now),
 						severity: classifyQuotaSeverity(rem, thresholds),
 					});
 				};
@@ -835,7 +835,12 @@ function parseAgyPayload(
 				const prev = aggByWindow.get(winKey);
 				if (!prev) {
 					aggByWindow.set(winKey, { label: winKey, remainingPercent: rem, resetsAt });
-				} else if (rem != null && (prev.remainingPercent == null || rem < prev.remainingPercent)) {
+				} else if (
+					rem != null &&
+					(prev.remainingPercent == null ||
+						rem < prev.remainingPercent ||
+						(rem === prev.remainingPercent && prev.resetsAt == null && resetsAt != null))
+				) {
 					aggByWindow.set(winKey, { label: winKey, remainingPercent: rem, resetsAt });
 				}
 			}
@@ -1325,7 +1330,7 @@ export function createCodexQuotaAdapter(deps: QuotaAdapterDeps = {}): QuotaProvi
 						parseRemainingPercent(rec.remaining_percent) ??
 						parsePercentUtilization(rec.used_percent);
 					if (rem == null) return;
-					const resetsAt = parseResetTimestamp(rec.reset_at ?? rec.reset_after_seconds, now);
+					const resetsAt = parseResetTimestamp(rec.reset_at ?? rec.resets_at ?? rec.resetsAt ?? rec.reset_after_seconds, now);
 					windows.push({
 						id,
 						label,
@@ -1505,7 +1510,7 @@ export function createOpenCodeGoQuotaAdapter(deps: QuotaAdapterDeps = {}): Quota
 						id,
 						label,
 						remainingPercent: rem,
-						resetsAt: parseResetTimestamp(rec.resetsAt ?? rec.reset_at ?? rec.resetTime, now),
+						resetsAt: parseResetTimestamp(rec.resetsAt ?? rec.resets_at ?? rec.reset_at ?? rec.resetTime ?? rec.reset_time ?? rec.resetInSec ?? rec.reset_in_sec ?? rec.reset_after_seconds, now),
 						severity: classifyQuotaSeverity(rem, thresholds),
 					});
 				}

@@ -3051,7 +3051,7 @@ test("Bottom bars stack amber Context bar on top and green provider-matched 5h U
 					state: "live",
 					fetchedAt: Date.now(),
 					windows: [
-						{ id: "5h", label: "5h", remainingPercent: 83, severity: "ok" },
+						{ id: "5h", label: "5h", remainingPercent: 83, resetsAt: Date.now() + (4 * 60 + 23) * 60_000, severity: "ok" },
 						{ id: "weekly", label: "weekly", remainingPercent: 88, severity: "ok" },
 					],
 				},
@@ -3084,8 +3084,11 @@ test("Bottom bars stack amber Context bar on top and green provider-matched 5h U
 		assert.ok(topStatusRow.includes("\x1b[33m"), "Top status Context bar should be amber/yellow");
 		assert.equal(plainTop.includes("AGY 5h"), false, "5h usage bar should be on bottom row, not top status row");
 
-		// Bottom row: green 5h Usage bar right-aligned directly below Context
-		assert.ok(plainBottom.includes("AGY 5h ███████░ 83% "), "Bottom row should render right-aligned active provider 5h bar");
+		// Bottom row: green 5h Usage bar with reset countdown right-aligned directly below Context
+		assert.ok(
+			/AGY 5h \(4h 2[23]m\) ███████░ 83% /.test(plainBottom),
+			`Bottom row should render reset countdown beside 5h bar, got: ${plainBottom}`,
+		);
 		assert.ok(bottomFooterRow.includes("\x1b[32m"), "5h usage bar should use green (PALETTE.success)");
 		assert.equal(plainBottom.includes("AGY 5h:83%"), false, "Bottom row must not duplicate plain-text quota");
 
