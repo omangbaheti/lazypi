@@ -2,6 +2,7 @@ import { CURSOR_MARKER, isKeyRelease, matchesKey, truncateToWidth, visibleWidth 
 import {
 	PALETTE,
 	fillRow,
+	joinColumns,
 	padRight,
 	paint,
 	paintSelectedRow,
@@ -66,10 +67,14 @@ export interface DiffReviewComposerState {
 	cursor: number;
 }
 
+export type DiffReviewFocus = "diff" | "files";
+
 export interface DiffReviewState {
 	active: boolean;
+	focus: DiffReviewFocus;
 	fileIndex: number;
 	filePath: string | undefined;
+	fileListScroll: number;
 	hunkIndex: number;
 	lineCursor: number;
 	scrollOffset: number;
@@ -106,6 +111,9 @@ export interface DiffReviewHitRegion {
 	width: number;
 	height: number;
 	action:
+		| { type: "focus_files" }
+		| { type: "focus_diff" }
+		| { type: "select_file"; fileIndex: number }
 		| { type: "select_hunk"; fileIndex: number; hunkIndex: number }
 		| { type: "select_line"; lineIndex: number }
 		| { type: "edit_comment"; commentId: string }
@@ -130,6 +138,8 @@ export interface RenderDiffReviewViewportOptions {
 	xOffset?: number;
 	yOffset?: number;
 	layout?: DiffReviewLayoutMode;
+	/** Show auto-collapsing left Files rail/sidebar (defaults to true when width >= 56). */
+	showFilePanel?: boolean;
 }
 
 export interface DiffReviewViewportResult {
@@ -497,8 +507,10 @@ export class DiffReviewController {
 	private parsedFiles: ParsedFileDiff[] = [];
 	private state: DiffReviewState = {
 		active: false,
+		focus: "diff",
 		fileIndex: 0,
 		filePath: undefined,
+		fileListScroll: 0,
 		hunkIndex: 0,
 		lineCursor: 0,
 		scrollOffset: 0,
@@ -597,10 +609,19 @@ export class DiffReviewController {
 
 	setActive(active: boolean): void {
 		this.state.active = active;
+		this.state.focus = "diff";
 		if (!active) {
 			this.state.visualMode = false;
 			this.state.visualAnchorLine = undefined;
 			this.state.composer = undefined;
+		}
+	}
+
+	setFocus(focus: DiffReviewFocus): void {
+		this.state.focus = focus;
+		if (focus === "files") {
+			this.state.visualMode = false;
+			this.state.visualAnchorLine = undefined;
 		}
 	}
 
@@ -611,6 +632,10 @@ export class DiffReviewController {
 
 	setScrollOffset(offset: number): void {
 		this.state.scrollOffset = Math.max(0, Math.floor(offset));
+	}
+
+	setFileListScroll(offset: number): void {
+		this.state.fileListScroll = Math.max(0, Math.floor(offset));
 	}
 
 	selectFile(indexOrPath: number | string): boolean {
@@ -891,7 +916,18 @@ export class DiffReviewController {
 	handleHitAction(region: DiffReviewHitRegion): DiffReviewKeyAction {
 		const { action } = region;
 		switch (action.type) {
+			case "focus_files":
+				this.setFocus("files");
+				return { type: "handled" };
+			case "focus_diff":
+				this.setFocus("diff");
+				return { type: "handled" };
+			case "select_file":
+				this.selectFile(action.fileIndex);
+				this.setFocus("diff");
+				return { type: "handled" };
 			case "select_hunk":
+				this.setFocus("diff");
 				this.selectHunk(action.fileIndex, action.hunkIndex);
 				return { type: "handled" };
 			case "select_line": {
@@ -927,7 +963,50 @@ export class DiffReviewController {
 			return this.handleComposerKey(data);
 		}
 
-		// 2. Normal review navigation mode
+		// 2. Expanded Files side-panel navigation mode (auto-collapses back to diff on Enter/l/Right/Tab/Esc)
+		if (this.state.focus === "files") {
+			if (matchesKey(data, "q")) {
+				this.setActive(false);
+				return { type: "exit_review" };
+			}
+			if (
+				matchesKey(data, "escape") ||
+				matchesKey(data, "enter") ||
+				matchesKey(data, "return") ||
+				matchesKey(data, "l") ||
+				matchesKey(data, "right") ||
+				matchesKey(data, "tab") ||
+				matchesKey(data, "f")
+			) {
+				this.setFocus("diff");
+				return { type: "handled" };
+			}
+			if (matchesKey(data, "j") || matchesKey(data, "down")) {
+				this.nextFile();
+				return { type: "handled" };
+			}
+			if (matchesKey(data, "k") || matchesKey(data, "up")) {
+				this.prevFile();
+				return { type: "handled" };
+			}
+			if (matchesKey(data, "g")) {
+				this.selectFile(0);
+				return { type: "handled" };
+			}
+			if (matchesKey(data, "shift+g") || data === "G") {
+				if (this.parsedFiles.length > 0) this.selectFile(this.parsedFiles.length - 1);
+				return { type: "handled" };
+			}
+			if (matchesKey(data, "shift+s") || data === "S") {
+				const pending = this.store.getComments({ includeSent: false });
+				if (pending.length === 0) return { type: "handled" };
+				const prompt = formatReviewBatchPrompt(pending);
+				return { type: "submit_batch", prompt, comments: pending };
+			}
+			return { type: "handled" };
+		}
+
+		// 3. Normal diff review navigation mode
 		if (matchesKey(data, "escape") || (matchesKey(data, "q") && !this.state.visualMode)) {
 			if (this.state.visualMode) {
 				this.state.visualMode = false;
@@ -936,6 +1015,19 @@ export class DiffReviewController {
 			}
 			this.setActive(false);
 			return { type: "exit_review" };
+		}
+
+		if (
+			matchesKey(data, "f") ||
+			matchesKey(data, "h") ||
+			matchesKey(data, "left") ||
+			matchesKey(data, "tab") ||
+			data === "1"
+		) {
+			if (this.parsedFiles.length > 0) {
+				this.setFocus("files");
+			}
+			return { type: "handled" };
 		}
 
 		if (matchesKey(data, "shift+l") || data === "L" || matchesKey(data, "shift+right")) {
@@ -1251,26 +1343,214 @@ export function buildSplitDiffRows(lines: readonly DiffHunkLineWithNumbers[]): S
 	return rows;
 }
 
+function paintFileStatus(status: FileDiffRecord["status"]): string {
+	switch (status) {
+		case "A":
+		case "?":
+			return paint(status, PALETTE.success, PALETTE.bold);
+		case "D":
+			return paint(status, PALETTE.danger, PALETTE.bold);
+		case "R":
+			return paint(status, PALETTE.info, PALETTE.bold);
+		default:
+			return paint(status, PALETTE.warning, PALETTE.bold);
+	}
+}
+
+function formatCompactFilePath(filePath: string, maxWidth: number): string {
+	if (maxWidth <= 0) return "";
+	const safe = sanitizeUntrusted(filePath);
+	if (visibleWidth(safe) <= maxWidth) return safe;
+	const slash = safe.lastIndexOf("/");
+	if (slash >= 0) {
+		const base = safe.slice(slash + 1);
+		if (visibleWidth(base) + 2 <= maxWidth) {
+			return truncateToWidth(`…/${base}`, maxWidth, "…");
+		}
+		return truncateToWidth(base, maxWidth, "…");
+	}
+	return truncateToWidth(safe, maxWidth, "…");
+}
+
+function renderMinimizedFilesRail(
+	controller: DiffReviewController,
+	width: number,
+	height: number,
+	xOffset: number,
+	yOffset: number,
+	hitRegions: DiffReviewHitRegion[],
+): string[] {
+	hitRegions.push({
+		x: xOffset,
+		y: yOffset,
+		width,
+		height,
+		action: { type: "focus_files" },
+	});
+	const glyphs = getGlyphs();
+	const state = controller.getState();
+	const totalFiles = controller.getFiles().length;
+	const pendingCount = controller.store.getPendingCount();
+	const contentW = Math.max(1, width - 1);
+	const divider = paint("│", PALETTE.border);
+	const blankCell = " ".repeat(contentW);
+
+	const centerCell = (styled: string): string => {
+		const w = visibleWidth(styled);
+		if (w >= contentW) return padRight(truncateToWidth(styled, contentW, ""), contentW);
+		const leftPad = Math.ceil((contentW - w) / 2);
+		return `${" ".repeat(leftPad)}${styled}${" ".repeat(Math.max(0, contentW - leftPad - w))}`;
+	};
+
+	const caretColor = pendingCount > 0 ? PALETTE.accent : PALETTE.inkMuted;
+	const cells: string[] = [
+		centerCell(paint("[F]", PALETTE.ink, PALETTE.bold)),
+		centerCell(paint(glyphs.caretRight, caretColor)),
+		centerCell(paint(`${Math.min(totalFiles, state.fileIndex + 1)}/${totalFiles}`, PALETTE.inkMuted)),
+	];
+	if (pendingCount > 0) {
+		cells.push(centerCell(paint(`${glyphs.pencil}${pendingCount}`, PALETTE.accent, PALETTE.bold)));
+	}
+
+	const lines: string[] = [];
+	for (let i = 0; i < height; i++) {
+		lines.push(`${cells[i] ?? blankCell}${divider}`);
+	}
+	return lines;
+}
+
+function renderExpandedFilesPanel(
+	controller: DiffReviewController,
+	width: number,
+	height: number,
+	xOffset: number,
+	yOffset: number,
+	hitRegions: DiffReviewHitRegion[],
+): string[] {
+	const glyphs = getGlyphs();
+	const files = controller.getFiles();
+	const state = controller.getState();
+	const innerW = Math.max(0, width - 2);
+	const innerH = Math.max(0, height - 2);
+
+	let scroll = Math.max(0, Math.min(state.fileListScroll ?? 0, Math.max(0, files.length - innerH)));
+	if (innerH > 0) {
+		if (state.fileIndex < scroll) scroll = state.fileIndex;
+		else if (state.fileIndex >= scroll + innerH) scroll = state.fileIndex - innerH + 1;
+		scroll = Math.max(0, Math.min(scroll, Math.max(0, files.length - innerH)));
+	}
+	controller.setFileListScroll(scroll);
+
+	const rows: string[] = [];
+	const end = Math.min(files.length, scroll + innerH);
+	for (let i = scroll; i < end; i++) {
+		const pf = files[i]!;
+		const isSel = i === state.fileIndex;
+		const filePending = controller.store.getPendingCount(pf.file.path);
+		const badgePlain = filePending > 0 ? ` ${glyphs.pencil}${filePending}` : "";
+		const statsPlain =
+			innerW >= 24 && (pf.file.added > 0 || pf.file.removed > 0)
+				? ` +${pf.file.added}/-${pf.file.removed}`
+				: "";
+		const rightPlain = `${badgePlain}${statsPlain}`;
+		const nameBudget = Math.max(1, innerW - 2 - visibleWidth(rightPlain));
+		const shortName = formatCompactFilePath(pf.file.path, nameBudget);
+
+		let rowText: string;
+		if (isSel) {
+			rowText = paintSelectedRow(
+				padRight(truncateToWidth(`${pf.file.status} ${shortName}${rightPlain}`, innerW, ""), innerW),
+			);
+		} else {
+			const statusStyled = paintFileStatus(pf.file.status);
+			const badgeStyled = filePending > 0 ? paint(badgePlain, PALETTE.accent, PALETTE.bold) : "";
+			const statsStyled = statsPlain ? paint(statsPlain, PALETTE.inkMuted) : "";
+			const leftStyled = `${statusStyled} ${paint(shortName, PALETTE.ink)}`;
+			rowText = fillRow(leftStyled, `${badgeStyled}${statsStyled}`, innerW);
+		}
+		rows.push(rowText);
+		if (innerW > 0) {
+			hitRegions.push({
+				x: xOffset + 1,
+				y: yOffset + 1 + (i - scroll),
+				width: innerW,
+				height: 1,
+				action: { type: "select_file", fileIndex: i },
+			});
+		}
+	}
+
+	const rendered = renderBoxPane({
+		title: `Files (${files.length})`,
+		bottomLeft: width > 10 ? truncateToWidth("[Enter/l] review", width - 6, "…") : undefined,
+		width,
+		height,
+		focused: true,
+		lines: rows,
+	});
+	return rendered.slice(0, height).map((l) => (visibleWidth(l) > width ? truncateToWidth(l, width, "") : l));
+}
+
 export function renderDiffReviewViewport(
 	options: RenderDiffReviewViewportOptions,
 ): DiffReviewViewportResult {
 	const { controller, focused = true, xOffset = 0, yOffset = 0, layout = "auto" } = options;
-	const width = Math.max(0, Math.floor(options.width));
+	const totalWidth = Math.max(0, Math.floor(options.width));
 	const height = Math.max(0, Math.floor(options.height));
-	const innerWidth = Math.max(0, width - 2);
-	const innerHeight = Math.max(0, height - 2);
 	const glyphs = getGlyphs();
 
 	const state = controller.getState();
+	const allFiles = controller.getFiles();
 	const currentFile = controller.getCurrentFile();
 	const currentHunk = controller.getCurrentHunk();
 	const pendingCount = controller.store.getPendingCount();
 	const hitRegions: DiffReviewHitRegion[] = [];
 
+	// Auto-collapsing left Files rail (matches [1] Threads: 6-col minimized rail when unfocused, expanded sidebar when focused)
+	const enableFilePanel =
+		options.showFilePanel !== false && allFiles.length > 0 && height >= 4 && totalWidth >= 56;
+	const filesExpanded = enableFilePanel && state.focus === "files";
+	const sideWidth = !enableFilePanel
+		? 0
+		: filesExpanded
+			? Math.max(20, Math.min(34, Math.floor(totalWidth * 0.25), totalWidth - 28))
+			: 6;
+	const gap = enableFilePanel ? 1 : 0;
+	const width = Math.max(0, totalWidth - sideWidth - gap);
+	const diffXOffset = xOffset + sideWidth + gap;
+	const innerWidth = Math.max(0, width - 2);
+	const innerHeight = Math.max(0, height - 2);
+
+	let sideLines: string[] | undefined;
+	if (enableFilePanel) {
+		sideLines = filesExpanded
+			? renderExpandedFilesPanel(controller, sideWidth, height, xOffset, yOffset, hitRegions)
+			: renderMinimizedFilesRail(controller, sideWidth, height, xOffset, yOffset, hitRegions);
+		if (filesExpanded && width > 0) {
+			// Clicking anywhere in the diff pane while Files sidebar is expanded auto-collapses it back to diff
+			hitRegions.push({
+				x: diffXOffset,
+				y: yOffset,
+				width,
+				height,
+				action: { type: "focus_diff" },
+			});
+		}
+	}
+
+	const composeFinal = (diffLines: string[]): string[] => {
+		if (!sideLines) return diffLines;
+		const joined = joinColumns(sideLines, diffLines, sideWidth, width, gap);
+		return joined.slice(0, height).map((l) => (visibleWidth(l) > totalWidth ? truncateToWidth(l, totalWidth, "") : l));
+	};
+
+	const diffFocused = focused && !filesExpanded;
 	const useSplit = layout === "split" || (layout === "auto" && innerWidth >= 72);
-	const footerText = innerWidth >= 86
-		? `[j/k] hunk · [↑/↓] line · [H/L] file · [c] comment · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`
-		: `[c] comment · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`;
+	const footerText = filesExpanded
+		? `[j/k] file · [Enter/l/Tab] review · [Esc] back · [S] send all (${pendingCount}) · [q] exit`
+		: innerWidth >= 88
+			? `[f/h/Tab] files · [j/k] hunk · [↑/↓] line · [c] comment · [v] range · [S] send all (${pendingCount}) · [Esc] exit`
+			: `[c] comment · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`;
 
 	if (width === 0 || height === 0) {
 		const safePath = currentFile ? sanitizeUntrusted(currentFile.file.path) : "";
@@ -1289,17 +1569,17 @@ export function renderDiffReviewViewport(
 			return { lines, hitRegions, statusLine, pendingCount };
 		}
 		const rawLines = renderBoxPane({
-			title: "Diff Review",
+			title: currentFile ? sanitizeUntrusted(currentFile.file.path) : "Diff Review",
 			rightLabel: pendingCount > 0 ? `${pendingCount} pending` : undefined,
 			bottomLeft: width > 6 ? truncateToWidth(footerText, width - 6, "…") : undefined,
 			width,
 			height,
-			focused,
+			focused: diffFocused,
 			lines: innerHeight > 0 ? [truncateToWidth(paint(emptyMsg, PALETTE.inkMuted), innerWidth, "")] : [],
 		});
 		const bounded = rawLines.slice(0, height).map((l) => (visibleWidth(l) > width ? truncateToWidth(l, width, "") : l));
-		addFooterHitRegions(hitRegions, bounded[bounded.length - 1], xOffset, yOffset + bounded.length - 1, width, pendingCount);
-		return { lines: bounded, hitRegions, statusLine, pendingCount };
+		addFooterHitRegions(hitRegions, bounded[bounded.length - 1], diffXOffset, yOffset + bounded.length - 1, width, pendingCount);
+		return { lines: composeFinal(bounded), hitRegions, statusLine, pendingCount };
 	}
 
 	const filePending = controller.store.getPendingCount(currentFile.file.path);
@@ -1495,9 +1775,9 @@ export function renderDiffReviewViewport(
 	const visibleRows = innerHeight > 0 ? bodyRows.slice(scrollOffset, scrollOffset + innerHeight) : [];
 	for (let i = 0; i < visibleRows.length; i++) {
 		const row = visibleRows[i]!;
-		if (row.action && innerWidth > 0) {
+		if (row.action && innerWidth > 0 && !filesExpanded) {
 			hitRegions.push({
-				x: xOffset + 1,
+				x: diffXOffset + 1,
 				y: yOffset + 1 + i,
 				width: innerWidth,
 				height: 1,
@@ -1512,7 +1792,7 @@ export function renderDiffReviewViewport(
 		bottomLeft: width > 6 ? truncateToWidth(footerText, width - 6, "…") : undefined,
 		width,
 		height,
-		focused,
+		focused: diffFocused,
 		lines: visibleRows.map((r) => r.text),
 	});
 
@@ -1522,10 +1802,10 @@ export function renderDiffReviewViewport(
 		return w > width ? truncateToWidth(l, width, "") : l;
 	});
 
-	addFooterHitRegions(hitRegions, bounded[bounded.length - 1], xOffset, yOffset + bounded.length - 1, width, pendingCount);
+	addFooterHitRegions(hitRegions, bounded[bounded.length - 1], diffXOffset, yOffset + bounded.length - 1, width, pendingCount);
 
 	return {
-		lines: bounded,
+		lines: composeFinal(bounded),
 		hitRegions,
 		statusLine,
 		pendingCount,

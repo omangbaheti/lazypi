@@ -685,8 +685,8 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 			},
 		]);
 
-		// Split mode: active cursor row highlighted via inverse SGR, no ▸ arrow, no "+ +" or "- -"
-		const splitRes = renderDiffReviewViewport({ controller: ctrl, width: 110, height: 14 });
+		// Split mode: active cursor row highlighted via inverse SGR, no ▸ arrow in diff gutter, no "+ +" or "- -"
+		const splitRes = renderDiffReviewViewport({ controller: ctrl, width: 110, height: 14, showFilePanel: false });
 		const splitPlain = splitRes.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
 		assert.equal(splitPlain.includes("▸"), false, "Split diff gutter must not render redundant ▸ cursor arrow");
 		assert.equal(splitPlain.includes("+ +"), false, "Split diff must not duplicate + sigil");
@@ -707,5 +707,68 @@ describe("Edge cases: Markdown fences, line ranges, no-newline markers & setFile
 		assert.ok(range);
 		assert.equal(range.snippet.includes("++"), false, "Batch snippet must not double-prefix ++");
 		assert.equal(range.snippet.includes("--"), false, "Batch snippet must not double-prefix --");
+	});
+
+
+	it("renders an auto-collapsing Files side panel (minimized [F] rail when unfocused, expanded Files sidebar when focused)", () => {
+		const files = makeSampleFiles();
+		const ctrl = new DiffReviewController(files);
+		ctrl.setActive(true);
+		assert.equal(ctrl.getState().focus, "diff");
+
+		// Unfocused (diff focus): auto-collapsed 6-col [F] rail with clickable focus_files hit region
+		const collapsed = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 18 });
+		assert.equal(collapsed.lines.length, 18);
+		const collapsedPlain = collapsed.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
+		assert.ok(collapsedPlain.includes("[F]"), "Collapsed review mode should show [F] rail");
+		assert.ok(collapsedPlain.includes("1/3"), "Collapsed [F] rail should show file index/count");
+		assert.equal(collapsedPlain.includes("Files (3)"), false, "Files sidebar must be collapsed when diff is focused");
+		const railHit = collapsed.hitRegions.find((r) => r.action.type === "focus_files");
+		assert.ok(railHit, "Collapsed rail must emit focus_files hit region");
+		for (const line of collapsed.lines) {
+			assert.ok(visibleWidth(line) <= 120);
+			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(line), false);
+		}
+
+		// Clicking the rail (or pressing f / h / Tab) auto-expands the Files sidebar
+		ctrl.handleHitAction(railHit!);
+		assert.equal(ctrl.getState().focus, "files");
+		const expanded = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 18 });
+		const expandedPlain = expanded.lines.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")).join("\n");
+		assert.ok(expandedPlain.includes("Files (3)"), "Expanded sidebar must render Files (3) header");
+		assert.ok(expandedPlain.includes("src/auth.ts") && expandedPlain.includes("src/router.ts"), "Expanded sidebar must list changed files");
+		for (const line of expanded.lines) {
+			assert.ok(visibleWidth(line) <= 120);
+			assert.equal(/\x1b\[[0-9;]*48[;:]/.test(line), false);
+		}
+
+		// j/k in expanded sidebar live-switches file; Enter auto-collapses back to diff on that file
+		ctrl.handleKey("j"); // src/empty.ts
+		ctrl.handleKey("j"); // src/router.ts
+		assert.equal(ctrl.getState().filePath, "src/router.ts");
+		ctrl.handleKey("\r");
+		assert.equal(ctrl.getState().focus, "diff", "Enter must auto-collapse Files sidebar back to diff");
+		assert.equal(ctrl.getState().filePath, "src/router.ts");
+
+		// f expands again, clicking a file row selects & auto-collapses
+		ctrl.handleKey("f");
+		assert.equal(ctrl.getState().focus, "files");
+		const expanded2 = renderDiffReviewViewport({ controller: ctrl, width: 120, height: 18 });
+		const authHit = expanded2.hitRegions.find((r) => r.action.type === "select_file" && r.action.fileIndex === 0);
+		assert.ok(authHit, "Expanded sidebar must emit select_file hit regions");
+		ctrl.handleHitAction(authHit!);
+		assert.equal(ctrl.getState().filePath, "src/auth.ts");
+		assert.equal(ctrl.getState().focus, "diff");
+
+		// h expands, Esc collapses back to diff without exiting; second Esc exits review
+		ctrl.handleKey("h");
+		assert.equal(ctrl.getState().focus, "files");
+		const collapseAct = ctrl.handleKey("\x1b");
+		assert.equal(collapseAct.type, "handled");
+		assert.equal(ctrl.getState().focus, "diff");
+		assert.equal(ctrl.getState().active, true);
+		const exitAct = ctrl.handleKey("\x1b");
+		assert.equal(exitAct.type, "exit_review");
+		assert.equal(ctrl.getState().active, false);
 	});
 });

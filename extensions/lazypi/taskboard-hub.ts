@@ -486,8 +486,13 @@ export class TaskboardHub {
 		if (this.isDiffReviewActive()) {
 			if (event.type === "wheel") {
 				const delta = event.wheelDelta ?? 0;
-				if (delta < 0) this.diffReview.prevLine();
-				else if (delta > 0) this.diffReview.nextLine();
+				if (this.diffReview.getState().focus === "files") {
+					if (delta < 0) this.diffReview.prevFile();
+					else if (delta > 0) this.diffReview.nextFile();
+				} else {
+					if (delta < 0) this.diffReview.prevLine();
+					else if (delta > 0) this.diffReview.nextLine();
+				}
 				this.deps.onRequestRender?.();
 				return true;
 			}
