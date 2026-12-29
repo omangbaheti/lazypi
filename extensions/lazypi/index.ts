@@ -25,6 +25,7 @@ import {
 	isAskUserQuestionTool,
 } from "./ask-user-question.ts";
 import {
+	CHECKPOINT_DIFF_ENTRY_TYPE,
 	CHECKPOINT_ENTRY_TYPE,
 	CheckpointStore,
 	PIN_ENTRY_TYPE,
@@ -32,6 +33,7 @@ import {
 	extractPlainMessageText,
 	formatDurationCompact,
 	resolveCheckpointForkEntryId,
+	sanitizePersistedDiffs,
 } from "./checkpoints.ts";
 import { getGlyphs } from "./terminal.ts";
 import { parseHandoffTrigger, spawnHandoffSibling } from "./handoff.ts";
@@ -59,7 +61,13 @@ import {
 	loadForkPreviewCheckpoints,
 	renameForkSession,
 } from "./forks.ts";
-import { emptyGitSummary, readGitSummary } from "./git.ts";
+import {
+	captureTurnTreeSnapshot,
+	diffTurnTreeSnapshots,
+	emptyGitSummary,
+	readGitSummary,
+	type TurnGitSnapshot,
+} from "./git.ts";
 import {
 	configureHerdrForLazyPi,
 	HerdrBridge,
@@ -480,6 +488,96 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let forkTree: ForkTreeNode[] = [];
 	let forkRefreshSeq = 0;
 	let gitSummary: GitSummary = emptyGitSummary();
+	let pendingTurnGitBaseline:
+		| { cwd: string; promise: Promise<TurnGitSnapshot | null> }
+		| undefined;
+	let activeTurnGitBaseline:
+		| {
+				checkpointId: string;
+				cwd: string;
+				promise: Promise<TurnGitSnapshot | null>;
+			}
+		| undefined;
+	let liveTurnDiffInFlight = false;
+
+	const primePendingTurnGitBaseline = (cwd: string | undefined) => {
+		if (!cwd) return;
+		if (!pendingTurnGitBaseline) {
+			pendingTurnGitBaseline = { cwd, promise: captureTurnTreeSnapshot(cwd) };
+		}
+	};
+
+	const bindTurnGitBaseline = (ckptId: string, cwd: string | undefined) => {
+		const targetCwd = cwd ?? pendingTurnGitBaseline?.cwd;
+		if (!targetCwd) return;
+		if (activeTurnGitBaseline && activeTurnGitBaseline.checkpointId === ckptId) return;
+		const promise =
+			pendingTurnGitBaseline && pendingTurnGitBaseline.cwd === targetCwd
+				? pendingTurnGitBaseline.promise
+				: captureTurnTreeSnapshot(targetCwd);
+		pendingTurnGitBaseline = undefined;
+		activeTurnGitBaseline = { checkpointId: ckptId, cwd: targetCwd, promise };
+	};
+
+	const syncLiveTurnDiff = async (cwd: string | undefined) => {
+		const baseline = activeTurnGitBaseline;
+		if (!baseline || !cwd || liveTurnDiffInFlight) return;
+		liveTurnDiffInFlight = true;
+		try {
+			const pre = await baseline.promise;
+			if (!pre) return;
+			const turnDiffs = await diffTurnTreeSnapshots(cwd, pre);
+			if (turnDiffs.length > 0) {
+				checkpoints.applyTurnDiffs(baseline.checkpointId, turnDiffs, cwd);
+				view?.onCheckpointsChanged();
+				flushStreamRender();
+			}
+		} catch {
+			// ignore
+		} finally {
+			liveTurnDiffInFlight = false;
+		}
+	};
+
+	const finalizeTurnGitDiff = async (ctx: ExtensionContext) => {
+		const baseline = activeTurnGitBaseline;
+		const pending = pendingTurnGitBaseline;
+		activeTurnGitBaseline = undefined;
+		pendingTurnGitBaseline = undefined;
+		const ckpt =
+			(baseline ? checkpoints.getById(baseline.checkpointId) : undefined) ??
+			checkpoints.getLatest();
+		if (!ckpt) return;
+		const cwd = baseline?.cwd ?? pending?.cwd ?? ctx.cwd;
+		try {
+			const snapPromise = baseline?.promise ?? pending?.promise;
+			if (snapPromise && cwd) {
+				const pre = await snapPromise;
+				if (pre) {
+					const turnDiffs = await diffTurnTreeSnapshots(cwd, pre);
+					if (turnDiffs.length > 0) {
+						checkpoints.applyTurnDiffs(ckpt.id, turnDiffs, cwd);
+					}
+				}
+			}
+			if (ckpt.diffs.length > 0) {
+				const persisted = sanitizePersistedDiffs(ckpt.diffs);
+				try {
+					pi.appendEntry(CHECKPOINT_DIFF_ENTRY_TYPE, {
+						checkpointId: ckpt.id,
+						diffs: persisted,
+						capturedAt: Date.now(),
+					});
+				} catch {
+					// ignore persistence errors in mock/read-only contexts
+				}
+				view?.onCheckpointsChanged();
+				flushStreamRender();
+			}
+		} catch {
+			// ignore
+		}
+	};
 	let capturedEditor: EditorComponent | undefined;
 	let editorContainer: { children: Component[] } | undefined;
 	let lastSubmenuCommand = "";
@@ -2981,6 +3079,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("agent_start", async (_event, ctx) => {
 		lastCtx = ctx;
 		isStreaming = true;
+		if (!activeTurnGitBaseline) {
+			const latest = checkpoints.getLatest();
+			if (latest?.streaming) {
+				bindTurnGitBaseline(latest.id, ctx.cwd);
+			} else {
+				primePendingTurnGitBaseline(ctx.cwd);
+			}
+		}
 		overlayTui?.requestRender();
 		void refreshThreads(ctx);
 	});
@@ -2992,6 +3098,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		checkpoints.onAgentEnd();
 		flushStreamRender();
 		updateZenStatusBar(ctx);
+		void finalizeTurnGitDiff(ctx);
 		void refreshGitNow(ctx);
 		void refreshThreads(ctx);
 	});
@@ -3097,6 +3204,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			lower.includes("edit") ||
 			lower.includes("write")
 		) {
+			void syncLiveTurnDiff(ctx.cwd);
 			scheduleGitRefresh(ctx, 200);
 		}
 		if (

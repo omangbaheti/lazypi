@@ -307,6 +307,12 @@ export interface SessionPinEntry {
 	pinned: boolean;
 }
 
+export interface SessionCheckpointDiffEntry {
+	checkpointId: string;
+	diffs: FileDiffRecord[];
+	capturedAt: number;
+}
+
 export interface SessionUiStateEntry {
 	zenMode?: boolean;
 	extensionsCollapsed?: boolean;

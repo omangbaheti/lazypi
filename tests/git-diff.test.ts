@@ -7,7 +7,12 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { buildDiffFromToolCall, parseUnifiedDiff } from "../extensions/lazypi/checkpoints.ts";
 import { renderDiffViewport } from "../extensions/lazypi/diff-view.ts";
-import { parseMultiFileGitDiff, readGitSummary } from "../extensions/lazypi/git.ts";
+import {
+	captureTurnTreeSnapshot,
+	diffTurnTreeSnapshots,
+	parseMultiFileGitDiff,
+	readGitSummary,
+} from "../extensions/lazypi/git.ts";
 import { wrapDiffLine } from "../extensions/lazypi/transcript-renderer.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -231,4 +236,50 @@ test("wrapDiffLine and renderDiffViewport wrap overflowing diff lines without cl
 	const plainViewport = strip(res.lines.join("\n"));
 	assert.ok(plainViewport.includes("143"), "Real file line number should appear once");
 	assert.ok(plainViewport.includes("thirdArgumentName);"), "Wrapped tail must remain visible in viewport");
+});
+
+test("captureTurnTreeSnapshot + diffTurnTreeSnapshots preserve exact per-turn diffs even when git commit runs mid-turn", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "lazypi-turn-diff-"));
+	try {
+		git(dir, ["init", "-b", "main"]);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+		writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");
+		git(dir, ["add", "-A"]);
+		git(dir, ["commit", "-m", "initial"]);
+
+		// Turn 1: edit a.ts and leave it uncommitted
+		const pre1 = await captureTurnTreeSnapshot(dir);
+		assert.ok(pre1, "Should capture pre-turn 1 tree snapshot");
+		writeFileSync(join(dir, "a.ts"), "export const a = 2;\n", "utf8");
+		const turn1Diffs = await diffTurnTreeSnapshots(dir, pre1!);
+		assert.equal(turn1Diffs.length, 1);
+		assert.equal(turn1Diffs[0]!.path, "a.ts");
+		assert.ok(turn1Diffs[0]!.lines.some((l) => l.text.includes("+export const a = 2;")));
+
+		// Turn 2: edit b.ts, add c.ts, AND commit everything (wiping git diff HEAD!)
+		const pre2 = await captureTurnTreeSnapshot(dir);
+		assert.ok(pre2, "Should capture pre-turn 2 tree snapshot");
+		writeFileSync(join(dir, "b.ts"), "export const b = 99;\n", "utf8");
+		writeFileSync(join(dir, "c.ts"), "export const c = true;\n", "utf8");
+		git(dir, ["add", "-A"]);
+		git(dir, ["commit", "-m", "turn 2 committed everything"]);
+
+		// Working tree is now clean (git diff HEAD is empty)
+		const cleanGit = await readGitSummary(dir);
+		assert.equal(cleanGit.diffs.length, 0, "Working tree should be clean after commit");
+
+		// Yet Turn 2's snapshot diff STILL captures b.ts & c.ts intact without leaking Turn 1's a.ts!
+		const turn2Diffs = await diffTurnTreeSnapshots(dir, pre2!);
+		const paths = turn2Diffs.map((d) => d.path).sort();
+		assert.deepEqual(paths, ["b.ts", "c.ts"]);
+		const bDiff = turn2Diffs.find((d) => d.path === "b.ts")!;
+		assert.equal(bDiff.status, "M");
+		assert.ok(bDiff.lines.some((l) => l.text.includes("-export const b = 1;")));
+		assert.ok(bDiff.lines.some((l) => l.text.includes("+export const b = 99;")));
+		const cDiff = turn2Diffs.find((d) => d.path === "c.ts")!;
+		assert.equal(cDiff.status, "A");
+		assert.ok(cDiff.lines.some((l) => l.text.includes("+export const c = true;")));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
