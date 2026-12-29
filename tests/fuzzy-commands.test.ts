@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
 	FuzzyCommandEngine,
@@ -499,4 +502,190 @@ test("discovers sub-commands via public getSuggestions() even when another exten
 	await new Promise((r) => setTimeout(r, 20));
 	const nestedHits = engine.searchSlash("/brand-new status ", 20);
 	assert.ok(nestedHits.some((h) => h.value === "/brand-new status verbose"));
+});
+
+test("all new LAZYPI_SUBCOMMANDS appear when typing /lazypi <subcmd>", () => {
+	const engine = makeEngine();
+	const newSubcommands = [
+		"review",
+		"kanban",
+		"handoff",
+		"quota",
+		"apply-preset",
+		"views",
+	];
+	for (const sub of newSubcommands) {
+		const results = engine.searchSlash(`/lazypi ${sub}`, 20);
+		assert.ok(
+			results.some((r) => r.value === `/lazypi ${sub}`),
+			`expected /lazypi ${sub} to appear in slash suggestions`,
+		);
+	}
+});
+
+test("top-level taskboard slash commands are discoverable when registered in source.getCommands()", () => {
+	const topLevelCommands = [
+		"review",
+		"kanban",
+		"handoff",
+		"quota",
+		"apply-preset",
+		"views",
+	];
+	const engine = new FuzzyCommandEngine({
+		getCommands: () =>
+			topLevelCommands.map((name) => ({
+				name,
+				description: `Open ${name}`,
+				source: "extension",
+			})),
+		getModels: () => [],
+		getCheckpoints: () => [],
+	});
+	for (const name of topLevelCommands) {
+		const results = engine.searchSlash(`/${name}`, 20);
+		assert.ok(
+			results.some((r) => r.value === `/${name}`),
+			`expected /${name} to be discoverable`,
+		);
+	}
+});
+
+test("@han, @handoff, and @handoff:c return @handoff and checkpoint-scoped suggestions", () => {
+	const engine = makeEngine();
+
+	const hanHits = engine.searchAtReferences("@han", 10);
+	assert.ok(hanHits.some((h) => h.value === "@handoff"), "expected @handoff for @han");
+	assert.ok(hanHits.some((h) => h.value === "@handoff:c02"), "expected @handoff:c02 for @han");
+	assert.ok(hanHits.some((h) => h.value === "@handoff:c01"), "expected @handoff:c01 for @han");
+
+	const fullHits = engine.searchAtReferences("@handoff", 10);
+	assert.equal(fullHits[0]?.value, "@handoff");
+	assert.ok(fullHits.some((h) => h.value === "@handoff:c02"));
+
+	const cpHits = engine.searchAtReferences("@handoff:c", 10);
+	assert.ok(cpHits.length >= 2, "expected checkpoint-scoped handoff suggestions");
+	assert.ok(
+		cpHits.every((h) => h.value.startsWith("@handoff:c")),
+		"expected only @handoff:<id> suggestions for @handoff:c",
+	);
+	assert.equal(cpHits[0]?.value, "@handoff:c02");
+});
+
+test("@a and @foo do NOT pollute results with @handoff", () => {
+	const engine = makeEngine();
+
+	const aHits = engine.searchAtReferences("@a", 10);
+	assert.ok(
+		!aHits.some((h) => h.value.startsWith("@handoff")),
+		"expected @a not to include @handoff",
+	);
+
+	const fooHits = engine.searchAtReferences("@foo", 10);
+	assert.ok(
+		!fooHits.some((h) => h.value.startsWith("@handoff")),
+		"expected @foo not to include @handoff",
+	);
+});
+
+test("wrapPiAutocompleteProvider returns @handoff and @handoff:c01 for @han and @handoff:c0", async () => {
+	const engine = makeEngine();
+	const dummyCurrent = {
+		getSuggestions: async () => null,
+		applyCompletion: (lines: string[], cursorLine: number, cursorCol: number) => ({
+			lines,
+			cursorLine,
+			cursorCol,
+		}),
+	};
+	const wrapped = engine.wrapPiAutocompleteProvider(dummyCurrent);
+	const ac = new AbortController();
+
+	const hanRes = await wrapped.getSuggestions(["continue @han"], 0, "continue @han".length, {
+		signal: ac.signal,
+	});
+	assert.ok(hanRes, "expected suggestions for @han");
+	assert.equal(hanRes.prefix, "@han");
+	assert.ok(
+		hanRes.items.some((i) => i.value === "@handoff"),
+		"expected @handoff for @han in wrapped provider",
+	);
+	assert.ok(
+		hanRes.items.some((i) => i.value === "@handoff:c01"),
+		"expected @handoff:c01 for @han in wrapped provider",
+	);
+
+	const appliedHan = wrapped.applyCompletion(
+		["continue @han"],
+		0,
+		"continue @han".length,
+		hanRes.items.find((i) => i.value === "@handoff")!,
+		hanRes.prefix,
+	);
+	assert.equal(appliedHan.lines[0], "continue @handoff ");
+
+	const cpRes = await wrapped.getSuggestions(
+		["continue @handoff:c0"],
+		0,
+		"continue @handoff:c0".length,
+		{ signal: ac.signal },
+	);
+	assert.ok(cpRes, "expected suggestions for @handoff:c0");
+	assert.equal(cpRes.prefix, "@handoff:c0");
+	assert.ok(
+		cpRes.items.some((i) => i.value === "@handoff:c01"),
+		"expected @handoff:c01 for @handoff:c0 in wrapped provider",
+	);
+	assert.ok(
+		cpRes.items.every((i) => i.value.startsWith("@handoff:c")),
+		"expected only checkpoint-scoped handoff items for @handoff:c0",
+	);
+
+	const appliedCp = wrapped.applyCompletion(
+		["continue @handoff:c0"],
+		0,
+		"continue @handoff:c0".length,
+		cpRes.items.find((i) => i.value === "@handoff:c01")!,
+		cpRes.prefix,
+	);
+	assert.equal(appliedCp.lines[0], "continue @handoff:c01 ");
+});
+
+test("bucketOf diversity preserves real file matches alongside @handoff suggestions", () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lazypi-handoff-bucket-"));
+	try {
+		fs.writeFileSync(path.join(tmpDir, "handler.ts"), "export const x = 1;\n", "utf8");
+		const checkpoints = Array.from({ length: 6 }, (_, i) => ({
+			id: `c0${i + 1}`,
+			index: i + 1,
+			title: `Checkpoint ${i + 1}`,
+			explicitTitle: true,
+			pinned: false,
+			streaming: false,
+			createdAt: Date.now() + i * 1000,
+			userPrompt: `prompt ${i + 1}`,
+			assistantText: "done",
+			thinkingText: "",
+			tools: [],
+			diffs: [],
+		}));
+		const engine = new FuzzyCommandEngine({
+			getCommands: () => [],
+			getModels: () => [],
+			getCheckpoints: () => checkpoints,
+			getCwd: () => tmpDir,
+		});
+
+		const hits = engine.searchAtReferences("@han", 4);
+		assert.ok(
+			hits.some((h) => h.value === "@handoff"),
+			"expected @handoff to remain in top results",
+		);
+		assert.ok(
+			hits.some((h) => h.value === "@handler.ts" && h.kind === "file"),
+			"expected real file @handler.ts not to be starved by @handoff suggestions",
+		);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
 });

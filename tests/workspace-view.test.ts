@@ -2272,7 +2272,21 @@ test("UX audit items 1, 7, and 19: paintSelectedRow survives truncation, tab bar
 		view.setZenMode(false);
 
 		// Item #19: QuickJump shows sel/total counter (1/3) instead of just total (3)
-		view.handleInput("\x10"); // Ctrl+P
+		const baseLines = view.render(90).map(stripAnsi);
+		const statusRowY = baseLines.length - 1;
+		const jumpX = baseLines[statusRowY]!.indexOf("jump");
+		assert.ok(jumpX >= 0, "status bar should render jump button");
+		view.handleMouse({
+			type: "click",
+			button: "left",
+			x: jumpX,
+			y: statusRowY,
+			width: 90,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
 		const qjFrame = stripAnsi(view.render(90).join("\n"));
 		assert.ok(qjFrame.includes("1/3"), "QuickJump modal should show sel/total match counter");
 		view.handleInput("\x1b");
@@ -2671,3 +2685,182 @@ test("[3] Skills supports collapsing individual skill groups via c, Space/Enter 
 		view.dispose();
 	}
 });
+
+test("TaskboardHub integration: Ctrl+P opens View Switcher & Esc closes cleanly", () => {
+	const { view } = makeHarness(120, 32);
+	try {
+		assert.equal(view.taskboardHub.isAnyModalOpen(), false);
+		view.handleInput("\x10"); // Ctrl+P in NAV mode
+		assert.equal(view.taskboardHub.isAnyModalOpen(), true);
+		const frame = stripAnsi(view.render(120).join("\n"));
+		assert.ok(
+			frame.includes("Views") || frame.includes("Switch View") || frame.includes("View Switcher"),
+			"Ctrl+P should composite View Switcher modal",
+		);
+		view.handleInput("\x1b"); // Esc
+		assert.equal(view.taskboardHub.isAnyModalOpen(), false);
+
+		// Ctrl+J opens QuickJump modal and toggles closed cleanly
+		view.handleInput("\x0a"); // Ctrl+J in NAV mode
+		const qjFrame = stripAnsi(view.render(120).join("\n"));
+		assert.ok(qjFrame.includes("Jump to Checkpoint (Ctrl+J)"), "Ctrl+J should open QuickJump modal");
+		view.handleInput("\x0a"); // Ctrl+J closes QuickJump
+		const afterQj = stripAnsi(view.render(120).join("\n"));
+		assert.equal(afterQj.includes("Jump to Checkpoint (Ctrl+J)"), false, "Ctrl+J should close QuickJump modal");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("TaskboardHub integration: R in [4] Diff enters Diff Review mode, adds comment, and S submits via onSubmitPrompt", () => {
+	const { view, getSubmitted } = makeHarness(132, 34);
+	try {
+		view.handleInput("4"); // focus output
+		view.setOutputTab("diff");
+		view.render(132);
+		assert.equal(view.taskboardHub.isDiffReviewActive(), false);
+
+		// Press R in [4] Diff to enter Diff Review mode
+		view.handleInput("R");
+		assert.equal(view.taskboardHub.isDiffReviewActive(), true);
+		const reviewFrame = stripAnsi(view.render(132).join("\n"));
+		assert.ok(
+			reviewFrame.includes("comment") || reviewFrame.includes("Review") || reviewFrame.includes("fuzzy-commands.ts"),
+			"Diff Review viewport should render when active",
+		);
+
+		// Add a comment on the current line and submit with S
+		view.handleInput("c");
+		for (const ch of "Fix edge case here") {
+			view.handleInput(ch);
+		}
+		view.handleInput("\r"); // save comment
+		view.handleInput("S"); // submit review via onSubmitPrompt
+
+		const submitted = getSubmitted();
+		assert.ok(submitted.length >= 1, "S in Diff Review should submit via onSubmitPrompt");
+		const lastSubmitted = submitted.at(-1);
+		const lastText = typeof lastSubmitted === "string" ? lastSubmitted : (lastSubmitted as any)?.text ?? "";
+		assert.ok(
+			lastText.includes("Fix edge case here"),
+			"Submitted review prompt should include the added comment",
+		);
+	} finally {
+		view.dispose();
+	}
+});
+
+test("TaskboardHub integration: Org Kanban and Quota overlays render cleanly and consume keys until Esc", () => {
+	const { view } = makeHarness(120, 32);
+	try {
+		const openers: Array<[string, () => void]> = [
+			["org-kanban", () => view.openOrgKanban()],
+			["quota", () => view.openQuotaModal()],
+		];
+
+		for (const [label, openFn] of openers) {
+			openFn();
+			assert.equal(view.taskboardHub.isAnyModalOpen(), true, `${label} should open modal`);
+			const lines = view.render(120);
+			assert.ok(lines.length > 0, `${label} should render non-empty frame`);
+
+			// Key should be consumed by modal (not change active focus to prompt)
+			view.handleInput("i");
+			assert.notEqual(view.getActiveFocus(), "prompt", `${label} should consume keys while open`);
+
+			// Esc closes modal cleanly
+			view.handleInput("\x1b");
+			if (view.taskboardHub.isAnyModalOpen()) {
+				view.handleInput("\x1b");
+			}
+			assert.equal(view.taskboardHub.isAnyModalOpen(), false, `${label} should close on Esc`);
+		}
+	} finally {
+		view.dispose();
+	}
+});
+
+test("TaskboardHub integration: [4] Context shows quota section when getQuotaSnapshots is provided", () => {
+	const checkpoints = new CheckpointStore();
+	checkpoints.onUserPrompt("Check context quota");
+	checkpoints.onAssistantEnd([{ type: "text", text: "Checking quota." }]);
+	checkpoints.onAgentEnd();
+
+	const fakeTui = {
+		terminal: { columns: 132, rows: 34 },
+		requestRender() {},
+	} as any;
+	const fakeExtensions = {
+		getSkills: () => [],
+		getPlugins: () => [],
+		getMcpServers: () => [],
+		getSkillGroups: () => [],
+		getPendingChangeCount: () => 0,
+		getCounts: () => ({
+			skills: 0,
+			plugins: 0,
+			mcp: 0,
+			total: 0,
+			enabledSkills: 0,
+			enabledPlugins: 0,
+			enabledMcp: 0,
+		}),
+	} as any;
+
+	const view = new LazyPiWorkspaceView({
+		tui: fakeTui,
+		checkpoints,
+		extensions: fakeExtensions,
+		fuzzy: new FuzzyCommandEngine([]),
+		outputTab: "context",
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			onAbortStreaming() {},
+			getQuotaSnapshots: () => [
+				{
+					providerId: "anthropic",
+					label: "Anthropic",
+					state: "live",
+					fetchedAt: Date.now(),
+					windows: [
+						{
+							id: "5h",
+							label: "5h window",
+							remainingPercent: 58,
+							severity: "ok",
+							resetsAt: Date.now() + 3600_000,
+						},
+					],
+				},
+			],
+			getSessionMeta: () => ({
+				cwd: "/tmp",
+				cwdLabel: "/tmp",
+				modelLabel: "claude-sonnet-4",
+				thinkingLevel: "low",
+				contextLabel: "10k/200k",
+				contextTokens: 10_000,
+				contextWindow: 200_000,
+				contextPercent: 5,
+				costLabel: "$0.01",
+				streaming: false,
+				git: { branch: "main", dirty: false, ahead: 0, behind: 0, modifiedFiles: [] },
+			}),
+		},
+	});
+
+	try {
+		const frame = stripAnsi(view.render(132).join("\n"));
+		assert.ok(frame.includes("Provider Quota"), "[4] Context should display Provider Quota heading");
+		assert.ok(frame.includes("Anthropic") && frame.includes("58%"), "[4] Context should display Anthropic 58% quota");
+	} finally {
+		view.dispose();
+	}
+});
+

@@ -1,0 +1,367 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { TaskboardHub } from "../extensions/lazypi/taskboard-hub.ts";
+import type { ApplicablePreset, PresetSessionAdapter, PresetSessionState } from "../extensions/lazypi/preset-apply.ts";
+import type { ProviderQuotaSnapshot } from "../extensions/lazypi/quota-tracker.ts";
+import type { FileDiffRecord } from "../extensions/lazypi/types.ts";
+
+const FORCED_RGB_BG_RE = /\x1b\[48;2;/;
+
+function makeScreen(width: number, height: number): string[] {
+	return Array.from({ length: height }, () => " ".repeat(width));
+}
+
+function makeSampleDiffFiles(): FileDiffRecord[] {
+	return [
+		{
+			path: "src/app.ts",
+			status: "M",
+			added: 2,
+			removed: 1,
+			lines: [
+				{ kind: "hunk", text: "@@ -10,3 +10,4 @@ function run()" },
+				{ kind: "ctx", lineNo: 10, text: "const x = 1;" },
+				{ kind: "del", lineNo: 11, text: "return x;" },
+				{ kind: "add", lineNo: 11, text: "const y = x + 1;" },
+				{ kind: "add", lineNo: 12, text: "return y;" },
+			],
+		},
+	];
+}
+
+function makeSampleQuotaSnapshots(): ProviderQuotaSnapshot[] {
+	return [
+		{
+			providerId: "claude",
+			label: "Claude",
+			state: "live",
+			fetchedAt: Date.now(),
+			windows: [
+				{
+					id: "5h",
+					label: "5h",
+					remainingPercent: 42,
+					severity: "ok",
+					resetsAt: Date.now() + 3600_000,
+				},
+			],
+		},
+	];
+}
+
+function makeMockPresetAdapter(initial?: Partial<PresetSessionState>): {
+	adapter: PresetSessionAdapter;
+	state: PresetSessionState;
+} {
+	const state: PresetSessionState = {
+		model: initial?.model ?? "anthropic/claude-sonnet-4",
+		thinking: initial?.thinking ?? "medium",
+		skills: [...(initial?.skills ?? ["core"])],
+		visibleSkills: [...(initial?.visibleSkills ?? ["core"])],
+		tools: [...(initial?.tools ?? ["read", "edit"])],
+		mcpServers: [...(initial?.mcpServers ?? [])],
+	};
+
+	const adapter: PresetSessionAdapter = {
+		getCurrentState: () => ({
+			...state,
+			skills: [...state.skills],
+			visibleSkills: [...state.visibleSkills],
+			tools: [...state.tools],
+			mcpServers: [...state.mcpServers],
+		}),
+		setModel: (model) => {
+			state.model = model;
+		},
+		setThinking: (thinking) => {
+			state.thinking = thinking;
+		},
+		setSkillConfig: ({ skills, visibleSkills }) => {
+			state.skills = [...skills];
+			state.visibleSkills = [...visibleSkills];
+		},
+		setTools: (tools) => {
+			state.tools = [...tools];
+		},
+		setMcpServers: (servers) => {
+			state.mcpServers = [...servers];
+		},
+	};
+
+	return { adapter, state };
+}
+
+test("Ctrl+P opens View Switcher in NAV mode and fuzzy dispatches to Quota modal", async () => {
+	const hub = new TaskboardHub({
+		getQuotaSnapshots: makeSampleQuotaSnapshots,
+	});
+
+	assert.equal(hub.isAnyModalOpen(), false);
+	assert.equal(hub.handleKey("\x10"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	assert.equal(hub.viewSwitcherModal.isOpen, true);
+
+	// Type "quota" and press Enter
+	for (const ch of "quota") {
+		assert.equal(hub.handleKey(ch), true);
+	}
+	assert.equal(hub.handleKey("\r"), true);
+	await new Promise((r) => setTimeout(r, 10));
+
+	assert.equal(hub.viewSwitcherModal.isOpen, false);
+	assert.equal(hub.isAnyModalOpen(), true);
+	assert.equal(hub.quotaModal.isClosed(), false);
+
+	// Esc closes Quota modal
+	assert.equal(hub.handleKey("\x1b"), true);
+	assert.equal(hub.isAnyModalOpen(), false);
+});
+
+test("dispatchSlashCommand handles all Taskboard commands and does NOT swallow unknown commands", async () => {
+	const called: string[] = [];
+	const hub = new TaskboardHub({
+		onHandoff: (args) => {
+			called.push(`handoff:${args ?? ""}`);
+		},
+		getQuotaSnapshots: makeSampleQuotaSnapshots,
+	});
+
+	assert.equal(await hub.dispatchSlashCommand("/views"), true);
+	assert.equal(hub.viewSwitcherModal.isOpen, true);
+	hub.closeAllModals();
+
+	assert.equal(await hub.dispatchSlashCommand("/kanban"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	hub.closeAllModals();
+
+	assert.equal(await hub.dispatchSlashCommand("/quota"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	hub.closeAllModals();
+
+	assert.equal(await hub.dispatchSlashCommand("/review"), true);
+	assert.equal(hub.isDiffReviewActive(), true);
+	assert.equal(await hub.dispatchSlashCommand("/review"), true);
+	assert.equal(hub.isDiffReviewActive(), false);
+
+	assert.equal(await hub.dispatchSlashCommand("/handoff focus on tests"), true);
+	assert.deepEqual(called, ["handoff:focus on tests"]);
+
+	// Unknown Pi commands must NOT be swallowed
+	assert.equal(await hub.dispatchSlashCommand("/foo bar"), false);
+	assert.equal(await hub.dispatchSlashCommand("/model"), false);
+	assert.equal(await hub.dispatchSlashCommand("plain text"), false);
+});
+
+test("Diff Review toggle, comment, and batch submit invokes onSubmitPrompt", async () => {
+	const submitted: string[] = [];
+	const files = makeSampleDiffFiles();
+	const hub = new TaskboardHub({
+		getDiffFiles: () => files,
+		onSubmitPrompt: (prompt) => {
+			submitted.push(prompt);
+		},
+	});
+
+	assert.equal(hub.toggleDiffReview(files), true);
+	assert.equal(hub.isDiffReviewActive(), true);
+	assert.equal(hub.overlayHost.isOutputModeActive("diff-review"), true);
+
+	// Open composer ('c'), type comment, save (Ctrl+S or Enter? Let's use controller API + key 'S')
+	assert.equal(hub.diffReview.openComposer(), true);
+	hub.handleKey("F");
+	hub.handleKey("i");
+	hub.handleKey("x");
+	assert.ok(hub.diffReview.saveComposer());
+
+	// Press 'S' to submit batch
+	assert.equal(hub.handleKey("S"), true);
+	assert.equal(submitted.length, 1);
+	assert.match(submitted[0]!, /src\/app\.ts/);
+	assert.match(submitted[0]!, /Fix/);
+
+	// Render diff review viewport & click [Esc] exit hit region
+	const rendered = hub.renderDiffReview(files, 80, 20, 2, 3);
+	assert.ok(rendered.lines.length > 0);
+	const exitHit = rendered.hitRegions.find((r) => r.action.type === "exit_review");
+	assert.ok(exitHit, "expected exit_review hit region");
+	assert.equal(
+		hub.handleMouse({
+			type: "press",
+			button: "left",
+			x: exitHit!.x,
+			y: exitHit!.y,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		}),
+		true,
+	);
+	assert.equal(hub.isDiffReviewActive(), false);
+});
+
+test("/apply-preset applies and reverts preset and updates status bar badge", async () => {
+	const { adapter, state } = makeMockPresetAdapter();
+	const presets: ApplicablePreset[] = [
+		{
+			name: "fast",
+			model: "openai/gpt-4o-mini",
+			thinking: "low",
+			skills: ["core"],
+			tools: ["read"],
+			mcpServers: [],
+		},
+	];
+	const messages: string[] = [];
+	const hub = new TaskboardHub({
+		getPresetAdapter: () => adapter,
+		getPresets: () => presets,
+		getQuotaSnapshots: makeSampleQuotaSnapshots,
+		onStatusMessage: (m) => messages.push(m),
+	});
+
+	assert.equal(await hub.dispatchSlashCommand("/apply-preset fast"), true);
+	assert.equal(hub.presetApplyManager.isActive(), true);
+	assert.equal(state.model, "openai/gpt-4o-mini");
+	assert.ok(messages.length >= 1);
+
+	const extras = hub.getStatusBarExtras(60);
+	assert.ok(visibleWidth(extras) <= 60);
+	assert.match(extras, /fast/);
+	assert.match(extras, /Claude/);
+
+	assert.equal(await hub.dispatchSlashCommand("/apply-preset --revert"), true);
+	assert.equal(hub.presetApplyManager.isActive(), false);
+	assert.equal(state.model, "anthropic/claude-sonnet-4");
+});
+
+test("compositeActiveModal stays within bounds, strips forced RGB backgrounds, and supports mouse hit-testing", () => {
+	const hub = new TaskboardHub({
+		getQuotaSnapshots: makeSampleQuotaSnapshots,
+	});
+
+	const openers: Array<[string, () => void]> = [
+		["view-switcher", () => hub.openViewSwitcher()],
+		["org-kanban", () => hub.openOrgKanban()],
+		["quota", () => hub.openQuota()],
+	];
+
+	for (const [name, open] of openers) {
+		open();
+		assert.equal(hub.isAnyModalOpen(), true, `${name} should be open`);
+		const screen = makeScreen(90, 28);
+		hub.compositeActiveModal(screen, 90, 28);
+		assert.equal(screen.length, 28, `${name} screen height preserved`);
+		for (const line of screen) {
+			assert.equal(FORCED_RGB_BG_RE.test(line), false, `${name} must have zero forced RGB bg`);
+			assert.ok(visibleWidth(line) <= 90, `${name} line width <= 90`);
+		}
+		hub.closeAllModals();
+	}
+
+	// Mouse hit-testing on View Switcher close button
+	hub.openViewSwitcher();
+	const screen = makeScreen(90, 28);
+	hub.compositeActiveModal(screen, 90, 28);
+	const boxW = Math.floor(90 * 0.84);
+	const boxH = Math.floor(28 * 0.8);
+	const xOffset = Math.floor((90 - boxW) / 2);
+	const yOffset = Math.floor((28 - boxH) / 2);
+	// Click near top-right "Esc" label on border row
+	const clicked = hub.handleMouse({
+		type: "press",
+		button: "left",
+		x: xOffset + boxW - 4,
+		y: yOffset,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	});
+	assert.equal(clicked, true);
+	assert.equal(hub.isAnyModalOpen(), false);
+});
+
+test("ViewOverlayHost badges render non-empty titles and handleEscape closes active modal without recursing", () => {
+	const hub = new TaskboardHub({
+		getQuotaSnapshots: makeSampleQuotaSnapshots,
+		getDiffFiles: makeSampleDiffFiles,
+	});
+
+	hub.openQuota();
+	const quotaExtras = hub.getStatusBarExtras(80);
+	assert.match(quotaExtras, /\[Quota\]/);
+	assert.doesNotMatch(quotaExtras, /\[\]/);
+
+	const escRes = hub.overlayHost.handleEscape();
+	assert.equal(escRes.consumed, true);
+	assert.equal(hub.isAnyModalOpen(), false);
+	assert.equal(hub.quotaModal.isClosed(), true);
+
+	hub.toggleDiffReview();
+	const reviewExtras = hub.getStatusBarExtras(80);
+	assert.match(reviewExtras, /\[4:Review\]/);
+	assert.doesNotMatch(reviewExtras, /\[4:\]/);
+
+	const reviewEsc = hub.overlayHost.handleEscape();
+	assert.equal(reviewEsc.consumed, true);
+	assert.equal(hub.isDiffReviewActive(), false);
+});
+
+test("Diff Review S marks comments sent so pressing S twice does not double-submit", async () => {
+	const submitted: string[] = [];
+	const files = makeSampleDiffFiles();
+	const hub = new TaskboardHub({
+		getDiffFiles: () => files,
+		onSubmitPrompt: (prompt) => {
+			submitted.push(prompt);
+		},
+	});
+
+	hub.toggleDiffReview(files);
+	assert.equal(hub.diffReview.openComposer(), true);
+	hub.handleKey("O");
+	hub.handleKey("k");
+	assert.ok(hub.diffReview.saveComposer());
+
+	assert.equal(hub.handleKey("S"), true);
+	assert.equal(submitted.length, 1);
+
+	// Second press of S should NOT double-submit
+	assert.equal(hub.handleKey("S"), true);
+	assert.equal(submitted.length, 1);
+});
+
+test("dispatchSlashCommand supports viewSwitcherRegistry aliases and does not swallow unwired /handoff", async () => {
+	const { adapter } = makeMockPresetAdapter();
+	const presets: ApplicablePreset[] = [
+		{
+			name: "fast",
+			model: "openai/gpt-4o-mini",
+			thinking: "low",
+			skills: ["core"],
+			tools: ["read"],
+			mcpServers: [],
+		},
+	];
+	const hub = new TaskboardHub({
+		getQuotaSnapshots: makeSampleQuotaSnapshots,
+		getPresetAdapter: () => adapter,
+		getPresets: () => presets,
+	});
+
+	// Unwired /handoff must NOT be swallowed
+	assert.equal(await hub.dispatchSlashCommand("/handoff"), false);
+
+	// Aliases via viewSwitcherRegistry
+	assert.equal(await hub.dispatchSlashCommand("/board"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	hub.closeAllModals();
+
+	assert.equal(await hub.dispatchSlashCommand("/usage"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	hub.closeAllModals();
+	assert.equal(hub.quotaModal.isClosed(), true);
+
+	assert.equal(await hub.dispatchSlashCommand("/preset-apply fast"), true);
+	assert.equal(hub.presetApplyManager.isActive(), true);
+});

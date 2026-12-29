@@ -318,6 +318,14 @@ export interface SessionUiStateEntry {
 	diffFilesWidthRatio?: number;
 }
 
+/**
+ * Per-skill activation mode inside a SubagentPreset:
+ * - "off": excluded from the preset
+ * - "visible": visible in the subagent's skill catalog (loadable on demand)
+ * - "on": directly injected (SKILL.md body injected into the preset context)
+ */
+export type PresetSkillState = "off" | "visible" | "on";
+
 export interface SubagentPreset {
 	/** Unique slug identifier used for @<name> referencing */
 	name: string;
@@ -325,8 +333,10 @@ export interface SubagentPreset {
 	model: string;
 	/** Configured thinking budget level */
 	thinking: PresetThinkingLevel;
-	/** Enabled skill names */
+	/** Directly injected skill names ("on") */
 	skills: string[];
+	/** Catalog-visible skill names ("visible", loadable on demand without full body injection) */
+	visibleSkills?: string[];
 	/** Enabled tool names (empty = unrestricted / inherit) */
 	tools: string[];
 	/** Enabled MCP server names */

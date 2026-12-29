@@ -1,11 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveAgentDir } from "./persistence.ts";
+import { stripSkillFrontmatter } from "./skill-tags.ts";
 import { normalizeLineEndings, stripUtf8Bom } from "./terminal.ts";
 import type {
 	ManagedMcpServer,
+	ManagedSkill,
 	PresetConfigScope,
 	PresetModelOption,
+	PresetSkillState,
 	PresetThinkingLevel,
 	SubagentPreset,
 } from "./types.ts";
@@ -23,6 +26,18 @@ export const ALL_THINKING_LEVELS: readonly PresetThinkingLevel[] = [
 export const PRESET_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 export const PRESET_CONTEXT_MARKER = "[LazyPi Subagent Presets Referenced]";
 
+export function cyclePresetSkillState(state: PresetSkillState): PresetSkillState {
+	if (state === "off") return "visible";
+	if (state === "visible") return "on";
+	return "off";
+}
+
+export function formatPresetSkillStateLabel(state: PresetSkillState): string {
+	if (state === "on") return "On (injected)";
+	if (state === "visible") return "Visible";
+	return "Off";
+}
+
 interface PersistedPresetsFile {
 	version: 1;
 	presets: Array<{
@@ -30,6 +45,7 @@ interface PersistedPresetsFile {
 		model: string;
 		thinking: PresetThinkingLevel;
 		skills: string[];
+		visibleSkills?: string[];
 		tools: string[];
 		mcpServers: string[];
 		systemPrompt?: string;
@@ -181,6 +197,12 @@ function sanitizeStringList(raw: unknown): string[] {
 	return out;
 }
 
+function sanitizeVisibleSkills(raw: unknown, injectedSkills: readonly string[]): string[] | undefined {
+	const injected = new Set(injectedSkills);
+	const cleaned = sanitizeStringList(raw).filter((name) => !injected.has(name));
+	return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export function resolveGlobalPresetsPath(agentDir = resolveAgentDir()): string {
 	return join(agentDir, "lazypi-presets.json");
 }
@@ -204,11 +226,14 @@ export function loadPresetsFile(
 			const rawName = typeof entry.name === "string" ? entry.name.trim().toLowerCase() : "";
 			if (!rawName || !PRESET_NAME_RE.test(rawName) || seen.has(rawName)) continue;
 			seen.add(rawName);
+			const skills = sanitizeStringList(entry.skills);
+			const visibleSkills = sanitizeVisibleSkills(entry.visibleSkills, skills);
 			out.push({
 				name: rawName,
 				model: typeof entry.model === "string" ? entry.model.trim() : "",
 				thinking: normalizePresetThinkingLevel(entry.thinking, "medium"),
-				skills: sanitizeStringList(entry.skills),
+				skills,
+				...(visibleSkills ? { visibleSkills } : {}),
 				tools: sanitizeStringList(entry.tools),
 				mcpServers: sanitizeStringList(entry.mcpServers),
 				systemPrompt: sanitizeSystemPrompt(entry.systemPrompt),
@@ -235,16 +260,21 @@ export function savePresetsFileAtomic(
 			version: 1,
 			presets: [...presets]
 				.sort((a, b) => a.name.localeCompare(b.name))
-				.map((p) => ({
-					name: p.name,
-					model: p.model.trim(),
-					thinking: normalizePresetThinkingLevel(p.thinking, "medium"),
-					skills: sanitizeStringList(p.skills),
-					tools: sanitizeStringList(p.tools),
-					mcpServers: sanitizeStringList(p.mcpServers),
-					...(sanitizeSystemPrompt(p.systemPrompt) ? { systemPrompt: sanitizeSystemPrompt(p.systemPrompt) } : {}),
-					updatedAt: p.updatedAt ?? Date.now(),
-				})),
+				.map((p) => {
+					const skills = sanitizeStringList(p.skills);
+					const visibleSkills = sanitizeVisibleSkills(p.visibleSkills, skills);
+					return {
+						name: p.name,
+						model: p.model.trim(),
+						thinking: normalizePresetThinkingLevel(p.thinking, "medium"),
+						skills,
+						...(visibleSkills ? { visibleSkills } : {}),
+						tools: sanitizeStringList(p.tools),
+						mcpServers: sanitizeStringList(p.mcpServers),
+						...(sanitizeSystemPrompt(p.systemPrompt) ? { systemPrompt: sanitizeSystemPrompt(p.systemPrompt) } : {}),
+						updatedAt: p.updatedAt ?? Date.now(),
+					};
+				}),
 		};
 		writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
 		renameSync(tmpPath, filePath);
@@ -379,11 +409,14 @@ export class SubagentPresetStore {
 			return nameCheck;
 		}
 
+		const cleanSkills = sanitizeStringList(input.skills);
+		const cleanVisibleSkills = sanitizeVisibleSkills(input.visibleSkills, cleanSkills);
 		const nextPreset: SubagentPreset = {
 			name: nameCheck.name,
 			model: (input.model ?? "").trim(),
 			thinking: normalizePresetThinkingLevel(input.thinking, "medium"),
-			skills: sanitizeStringList(input.skills),
+			skills: cleanSkills,
+			...(cleanVisibleSkills ? { visibleSkills: cleanVisibleSkills } : {}),
 			tools: sanitizeStringList(input.tools),
 			mcpServers: sanitizeStringList(input.mcpServers),
 			systemPrompt: sanitizeSystemPrompt(input.systemPrompt),
@@ -481,15 +514,26 @@ export function extractReferencedPresets(
  * Format a concise, structured specification block describing referenced subagent presets
  * so the coordinator agent immediately knows how to launch them via `subagent`.
  */
+export type PresetSkillSource = Pick<ManagedSkill, "name" | "description" | "filePath"> & {
+	content?: string;
+};
+
 export function formatPresetContextBlock(
 	presets: readonly SubagentPreset[],
 	mcpServers?: readonly ManagedMcpServer[],
+	availableSkills?: readonly PresetSkillSource[],
 ): string {
 	if (presets.length === 0) return "";
 	const mcpByName = new Map<string, ManagedMcpServer>();
 	if (mcpServers) {
 		for (const s of mcpServers) {
 			mcpByName.set(s.name, s);
+		}
+	}
+	const skillByName = new Map<string, PresetSkillSource>();
+	if (availableSkills) {
+		for (const s of availableSkills) {
+			skillByName.set(s.name.toLowerCase(), s);
 		}
 	}
 
@@ -505,6 +549,10 @@ export function formatPresetContextBlock(
 		];
 		if (p.skills.length > 0) {
 			parts.push(`skills="${p.skills.join(", ")}"`);
+		}
+		const visibleSkills = p.visibleSkills ?? [];
+		if (visibleSkills.length > 0) {
+			parts.push(`visibleSkills="${visibleSkills.join(", ")}"`);
 		}
 		// Collect explicit tools + corresponding MCP server tools if any
 		const mcpToolNames: string[] = [];
@@ -536,6 +584,43 @@ export function formatPresetContextBlock(
 				lines.push(`    ${pline}`);
 			}
 		}
+		if (visibleSkills.length > 0 && skillByName.size > 0) {
+			lines.push(`  visibleSkills (available to read on demand):`);
+			for (const name of visibleSkills) {
+				const info = skillByName.get(name.toLowerCase());
+				const desc = info?.description?.replace(/\s+/g, " ").trim();
+				const loc = info?.filePath ? ` (${info.filePath})` : "";
+				lines.push(`    - ${name}${desc ? `: ${desc}` : ""}${loc}`);
+			}
+		}
+		if (p.skills.length > 0 && skillByName.size > 0) {
+			const injectedBlocks: string[] = [];
+			for (const name of p.skills) {
+				const info = skillByName.get(name.toLowerCase());
+				if (!info) continue;
+				let rawBody: string | undefined = info.content;
+				if (rawBody === undefined && info.filePath && existsSync(info.filePath)) {
+					try {
+						rawBody = readFileSync(info.filePath, "utf8");
+					} catch {
+						rawBody = undefined;
+					}
+				}
+				if (!rawBody) continue;
+				const body = stripSkillFrontmatter(rawBody).trim();
+				if (!body) continue;
+				const locAttr = info.filePath ? ` location="${info.filePath}"` : "";
+				injectedBlocks.push(`<skill name="${info.name}"${locAttr}>\n${body}\n</skill>`);
+			}
+			if (injectedBlocks.length > 0) {
+				lines.push(`  injectedSkills:`);
+				for (const blk of injectedBlocks) {
+					for (const bline of blk.split("\n")) {
+						lines.push(`    ${bline}`);
+					}
+				}
+			}
+		}
 	}
 
 	return lines.join("\n");
@@ -549,6 +634,7 @@ export function appendPresetContextToPrompt(
 	prompt: string,
 	presets: readonly SubagentPreset[],
 	mcpServers?: readonly ManagedMcpServer[],
+	availableSkills?: readonly PresetSkillSource[],
 ): { prompt: string; matched: SubagentPreset[] } {
 	if (!prompt || prompt.includes(PRESET_CONTEXT_MARKER)) {
 		return { prompt, matched: [] };
@@ -557,7 +643,7 @@ export function appendPresetContextToPrompt(
 	if (matched.length === 0) {
 		return { prompt, matched: [] };
 	}
-	const block = formatPresetContextBlock(matched, mcpServers);
+	const block = formatPresetContextBlock(matched, mcpServers, availableSkills);
 	return {
 		prompt: `${prompt}\n\n${block}`,
 		matched,

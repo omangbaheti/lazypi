@@ -386,7 +386,7 @@ export function compositeQuickJumpModal(options: {
 	}
 
 	const box = renderBoxPane({
-		title: "Jump to Checkpoint (Ctrl+P)",
+		title: "Jump to Checkpoint (Ctrl+J)",
 		rightLabel: "Enter · Esc",
 		width: modalW,
 		height: modalH,
@@ -788,7 +788,8 @@ export function compositeHelpModal(
 						["h / l · [ / ]", "Switch filter (Checkpoints / Code / Pin / Forks)"],
 						["m", `Pin or unpin checkpoint (${g.star})`],
 						["n / N", "Parallel fork / Git worktree fork from checkpoint"],
-						["Ctrl+P", "Fuzzy jump to checkpoint"],
+						["Ctrl+P", "Open View Switcher / Command Palette"],
+						["Ctrl+J", "Fuzzy jump to checkpoint"],
 					],
 				};
 	} else if (focus === "extensions") {
@@ -913,7 +914,8 @@ export function compositeHelpModal(
 			["1 · 2 · 3 · 4", hasThreads ? "Focus Threads / Checkpoints / Extensions / Output" : "Focus Status / Checkpoints / Extensions / Output"],
 			["Tab / Shift+Tab", "Cycle focus across panes"],
 			["i / a / o · /", "Focus Prompt box · start slash command"],
-			["Ctrl+P", "Jump to Checkpoint"],
+			["Ctrl+P", "View Switcher"],
+			["Ctrl+J", "Jump to Checkpoint"],
 			["{ / } · Shift+[ / ]", "Resize sidebar or diff file list width"],
 			["z / q / Ctrl+\\", "Toggle Zen mode (hide sidebar)"],
 			["Q / Alt+L", "Disable LazyPi overlay (native Pi TUI)"],

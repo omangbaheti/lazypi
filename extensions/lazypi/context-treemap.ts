@@ -1,7 +1,10 @@
-import { basename } from "node:path";
+import { homedir } from "node:os";
+import { basename, isAbsolute, resolve } from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, padRight, paint, paintSelectedRow } from "./ansi.ts";
 import { analyzeBranchCacheTelemetry, formatSavingsUsd } from "./cache-telemetry.ts";
+import type { ProviderQuotaSnapshot } from "./quota-tracker.ts";
+import { renderContextQuotaSection } from "./quota-view.ts";
 import { GROUP_COLOR_PALETTE } from "./skill-groups.ts";
 import { getGlyphs, normalizeLineEndings } from "./terminal.ts";
 import type {
@@ -22,6 +25,16 @@ export interface ContextTreemapItem {
 	children?: ContextTreemapItem[];
 }
 
+export type ContextFileSource = "context" | "read" | "edit" | "write" | "skill" | "mention";
+
+export interface ContextFileEntry {
+	path: string;
+	rawPath: string;
+	tokens: number;
+	sources: ContextFileSource[];
+	touches: number;
+}
+
 export interface ContextTreemapSnapshot {
 	reportedTokens: number | null;
 	contextWindow: number;
@@ -33,7 +46,9 @@ export interface ContextTreemapSnapshot {
 	totalCheckpoints?: number;
 	isLatestCheckpoint?: boolean;
 	categories: ContextTreemapItem[];
+	filesInContext?: ContextFileEntry[];
 	cacheSummary?: PromptCacheSummary;
+	quotaSnapshots?: readonly ProviderQuotaSnapshot[];
 }
 
 export interface ContextTreemapInput {
@@ -64,6 +79,8 @@ export interface ContextTreemapInput {
 	managedSkills?: readonly ManagedSkill[];
 	managedMcpServers?: readonly ManagedMcpServer[];
 	liveCacheSummary?: PromptCacheSummary;
+	quotaSnapshots?: readonly ProviderQuotaSnapshot[];
+	cwd?: string;
 }
 
 export interface TreemapRect {
@@ -141,10 +158,356 @@ function estimateJsonTokens(value: unknown): number {
  * System Prompt, Skills Catalog, Tool Schemas, Tool Calls & Results, Assistant Messages,
  * User Prompts, Thinking Traces, Compaction Summaries, and Images/Media.
  */
+const CONTEXT_FILE_SOURCE_ORDER: readonly ContextFileSource[] = [
+	"context",
+	"read",
+	"edit",
+	"write",
+	"skill",
+	"mention",
+];
+
+const READ_TOOL_NAMES = new Set([
+	"read",
+	"read_file",
+	"view_file",
+	"fs_read",
+	"read_many_files",
+	"open_file",
+]);
+const EDIT_TOOL_NAMES = new Set([
+	"edit",
+	"edit_file",
+	"replace_file_content",
+	"multi_replace_file_content",
+	"multi_edit",
+	"patch",
+	"apply_patch",
+	"str_replace",
+	"str_replace_editor",
+	"fs_edit",
+]);
+const WRITE_TOOL_NAMES = new Set([
+	"write",
+	"write_file",
+	"create_file",
+	"write_to_file",
+	"fs_write",
+	"save_file",
+]);
+
+const BARE_MENTION_EXT_RE =
+	/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|json|jsonc|md|mdx|txt|py|rs|go|sh|bash|zsh|fish|yml|yaml|toml|css|scss|less|html|htm|xml|svg|sql|el|org|c|h|cc|cpp|hpp|java|kt|swift|rb|php|lua|zig|nix|env|lock|cfg|ini|conf|diff|patch|csv|tsv|png|jpg|jpeg|webp|gif|pdf)$/i;
+
+function classifyFileTool(toolName: string): "read" | "edit" | "write" | "codemode" | undefined {
+	const trimmed = toolName.trim();
+	if (!trimmed) return undefined;
+	const base = (trimmed.includes("__") ? trimmed.slice(trimmed.lastIndexOf("__") + 2) : trimmed).toLowerCase();
+	if (base === "codemode") return "codemode";
+	if (READ_TOOL_NAMES.has(base)) return "read";
+	if (EDIT_TOOL_NAMES.has(base)) return "edit";
+	if (WRITE_TOOL_NAMES.has(base)) return "write";
+	return undefined;
+}
+
+function normalizeContextFilePath(
+	rawInput: string,
+	cwd?: string,
+): { key: string; rawPath: string; displayPath: string } | undefined {
+	let cleaned = rawInput.trim();
+	if (!cleaned) return undefined;
+	cleaned = cleaned.replace(/^["'`]+|["'`]+$/g, "").trim();
+	if (cleaned.startsWith("@")) cleaned = cleaned.slice(1).trim();
+	if (cleaned.startsWith("file://")) cleaned = cleaned.slice(7);
+	if (!cleaned || /^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) return undefined;
+	if (cleaned.includes("*") || cleaned.includes("?") || cleaned.includes("\n") || cleaned.includes("\r")) {
+		return undefined;
+	}
+	cleaned = cleaned.replace(/:\d+(?:-\d+)?$/, "");
+	if (!cleaned || cleaned.endsWith("/") || cleaned === "." || cleaned === "..") return undefined;
+
+	const home = homedir();
+	const normHome = home ? resolve(home) : "";
+	const expanded =
+		cleaned.startsWith("~/") && normHome
+			? resolve(normHome, cleaned.slice(2))
+			: cleaned;
+
+	const normCwd = cwd ? resolve(cwd) : undefined;
+	let canonical: string;
+	if (isAbsolute(expanded)) {
+		canonical = resolve(expanded);
+	} else if (normCwd) {
+		canonical = resolve(normCwd, expanded);
+	} else {
+		canonical = expanded.replace(/^\.\//, "");
+	}
+
+	if (normCwd && canonical === normCwd) return undefined;
+
+	let displayPath = canonical;
+	if (normCwd && canonical.startsWith(`${normCwd}/`)) {
+		displayPath = canonical.slice(normCwd.length + 1);
+	} else if (normHome && canonical.startsWith(`${normHome}/`)) {
+		displayPath = `~/${canonical.slice(normHome.length + 1)}`;
+	} else {
+		displayPath = canonical.replace(/^\.\//, "");
+	}
+
+	return { key: canonical, rawPath: canonical, displayPath };
+}
+
+function extractToolFilePaths(args: unknown): string[] {
+	if (!args || typeof args !== "object") return [];
+	const rec = args as Record<string, unknown>;
+	const paths: string[] = [];
+	const singleKeys = [
+		"path",
+		"file_path",
+		"filePath",
+		"Path",
+		"target_file",
+		"TargetFile",
+		"file",
+		"filename",
+		"absolute_path",
+	];
+	for (const key of singleKeys) {
+		const val = rec[key];
+		if (typeof val === "string" && val.trim()) {
+			paths.push(val.trim());
+		}
+	}
+	for (const key of ["paths", "files", "file_paths"]) {
+		const val = rec[key];
+		if (Array.isArray(val)) {
+			for (const item of val) {
+				if (typeof item === "string" && item.trim()) paths.push(item.trim());
+			}
+		}
+	}
+	for (const key of ["patch", "input"]) {
+		const val = rec[key];
+		if (typeof val === "string" && val) {
+			for (const m of val.matchAll(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm)) {
+				if (m[1]?.trim()) paths.push(m[1].trim());
+			}
+			for (const m of val.matchAll(/^\+\+\+\s+b\/(.+)$/gm)) {
+				if (m[1]?.trim()) paths.push(m[1].trim());
+			}
+		}
+	}
+	return paths;
+}
+
+function extractBalancedBraces(src: string, openIdx: number, maxLen = 4096): string {
+	let depth = 0;
+	let quote: string | null = null;
+	let escaped = false;
+	const end = Math.min(src.length, openIdx + maxLen);
+	for (let i = openIdx; i < end; i++) {
+		const ch = src[i]!;
+		if (quote) {
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === "\\") {
+				escaped = true;
+				continue;
+			}
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === "`") {
+			quote = ch;
+			continue;
+		}
+		if (ch === "{") depth++;
+		else if (ch === "}") {
+			depth--;
+			if (depth === 0) return src.slice(openIdx + 1, i);
+		}
+	}
+	return src.slice(openIdx + 1, end);
+}
+
+function extractCodemodeFileOps(code: string): Array<{ path: string; source: "read" | "edit" | "write" }> {
+	if (!code) return [];
+	const ops: Array<{ path: string; source: "read" | "edit" | "write" }> = [];
+	const callRe = /\btools\.(read|read_file|view_file|edit|edit_file|write|write_file)\s*\(\s*\{/g;
+	const pathPropRe =
+		/(?:^|[,\s{])(?:path|file_path|filePath)\s*:\s*(?:"([^"\\\n]*)"|'([^'\\\n]*)'|`([^`$\\\n]*)`)/;
+	for (const match of code.matchAll(callRe)) {
+		const method = match[1]!;
+		const kind = classifyFileTool(method);
+		if (!kind || kind === "codemode") continue;
+		const openBraceIdx = (match.index ?? 0) + match[0].length - 1;
+		const body = extractBalancedBraces(code, openBraceIdx);
+		const pm = pathPropRe.exec(body);
+		const pathVal = (pm?.[1] ?? pm?.[2] ?? pm?.[3] ?? "").trim();
+		if (pathVal) {
+			ops.push({ path: pathVal, source: kind });
+		}
+	}
+	return ops;
+}
+
+function extractMessageFileRefs(
+	text: string,
+): Array<{ path: string; source: "skill" | "mention"; tokens: number }> {
+	if (!text) return [];
+	const refs: Array<{ path: string; source: "skill" | "mention"; tokens: number }> = [];
+	const explicitPaths = new Set<string>();
+
+	let stripped = text.replace(
+		/<skill\b[^>]*\blocation=(["'])([^"']+)\1[^>]*>[\s\S]*?<\/skill>/gi,
+		(full, _q: string, loc: string) => {
+			const p = loc.trim();
+			if (p) {
+				explicitPaths.add(p);
+				refs.push({ path: p, source: "skill", tokens: estimateTextTokens(full) });
+			}
+			return " ";
+		},
+	);
+
+	stripped = stripped.replace(
+		/<file\b[^>]*\b(?:name|path)=(["'])([^"']+)\1[^>]*>[\s\S]*?<\/file>/gi,
+		(full, _q: string, fileName: string) => {
+			const p = fileName.trim();
+			if (p) {
+				explicitPaths.add(p);
+				refs.push({ path: p, source: "mention", tokens: estimateTextTokens(full) });
+			}
+			return " ";
+		},
+	);
+
+	const mentionRe =
+		/(?:^|[\s(\[{"'])@((?:~\/|\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-]+)+|(?:~\/|\.\.?\/|\/)?[A-Za-z0-9_.\-]+\.[A-Za-z0-9_+\-]+)(?::\d+(?:-\d+)?)?(?=$|[\s)\]}"',;!?])/g;
+	for (const m of stripped.matchAll(mentionRe)) {
+		const candidate = (m[1] ?? "").trim();
+		if (!candidate) continue;
+		if (/^(?:skill|thread|recall|handoff):/i.test(candidate)) continue;
+		if (/^c\d+$/i.test(candidate)) continue;
+		if (!candidate.includes("/") && !BARE_MENTION_EXT_RE.test(candidate)) continue;
+		if (explicitPaths.has(candidate)) continue;
+		refs.push({ path: candidate, source: "mention", tokens: estimateTextTokens(`@${candidate}`) });
+	}
+
+	return refs;
+}
+
+function formatFileSourcesCompact(entry: ContextFileEntry): string {
+	const tag = (s: ContextFileSource): string => {
+		switch (s) {
+			case "context": return "ctx";
+			case "mention": return "@";
+			default: return s;
+		}
+	};
+	const base = entry.sources.map(tag).join("·");
+	return entry.touches > 1 ? `${base} ×${entry.touches}` : base;
+}
+
+function formatFileSourcesVerbose(entry: ContextFileEntry): string {
+	const label = (s: ContextFileSource): string => {
+		switch (s) {
+			case "context": return "system context";
+			case "read": return "read";
+			case "edit": return "edit";
+			case "write": return "write";
+			case "skill": return "injected skill";
+			case "mention": return "@mention";
+		}
+	};
+	const joined = entry.sources.map(label).join(" · ");
+	const touchPart = entry.touches > 1 ? ` (${entry.touches}×)` : "";
+	return `${joined}${touchPart}`;
+}
+
+function colorForFileSources(sources: readonly ContextFileSource[]): string {
+	if (sources.includes("context")) return "\x1b[36m";
+	if (sources.includes("skill")) return "\x1b[32m";
+	if (sources.includes("edit") || sources.includes("write")) return "\x1b[33m";
+	if (sources.includes("read")) return "\x1b[34m";
+	return "\x1b[96m";
+}
+
+function truncatePathLeft(pathStr: string, maxWidth: number): string {
+	if (maxWidth <= 0) return "";
+	if (visibleWidth(pathStr) <= maxWidth) return pathStr;
+	if (maxWidth <= 2) return truncateToWidth(pathStr, maxWidth, "…");
+	const parts = pathStr.split("/");
+	if (parts.length > 1) {
+		let acc = parts[parts.length - 1]!;
+		if (visibleWidth(`…/${acc}`) <= maxWidth) {
+			for (let i = parts.length - 2; i >= 0; i--) {
+				const nextAcc = `${parts[i]}/${acc}`;
+				if (visibleWidth(`…/${nextAcc}`) <= maxWidth) {
+					acc = nextAcc;
+				} else {
+					break;
+				}
+			}
+			return `…/${acc}`;
+		}
+	}
+	const tail = pathStr.slice(-(maxWidth - 1));
+	return `…${tail}`;
+}
 export function buildContextTreemapSnapshot(
 	input: ContextTreemapInput,
 ): ContextTreemapSnapshot {
 	const categories: ContextTreemapItem[] = [];
+	const fileBuckets = new Map<
+		string,
+		{
+			rawPath: string;
+			displayPath: string;
+			tokens: number;
+			sources: Set<ContextFileSource>;
+			touches: number;
+		}
+	>();
+	const recordFile = (
+		rawPath: string,
+		source: ContextFileSource,
+		tokens: number,
+		countTouch = true,
+	): string | undefined => {
+		const norm = normalizeContextFilePath(rawPath, input.cwd);
+		if (!norm) return undefined;
+		const existing = fileBuckets.get(norm.key);
+		const safeTok = Math.max(0, Math.round(tokens));
+		if (existing) {
+			existing.sources.add(source);
+			existing.tokens += safeTok;
+			if (countTouch) existing.touches++;
+		} else {
+			fileBuckets.set(norm.key, {
+				rawPath: norm.rawPath,
+				displayPath: norm.displayPath,
+				tokens: safeTok,
+				sources: new Set([source]),
+				touches: countTouch ? 1 : 0,
+			});
+		}
+		return norm.key;
+	};
+	const recordMessageRefs = (text: string): void => {
+		const refs = extractMessageFileRefs(text);
+		if (refs.length === 0) return;
+		const seenInMsg = new Set<string>();
+		for (const ref of refs) {
+			const norm = normalizeContextFilePath(ref.path, input.cwd);
+			if (!norm) continue;
+			const isFirst = !seenInMsg.has(norm.key);
+			seenInMsg.add(norm.key);
+			recordFile(ref.path, ref.source, ref.tokens, isFirst);
+		}
+	};
 
 	// 1. System Prompt & Skills Catalog
 	const rawSysPrompt = input.systemPrompt ?? "";
@@ -163,6 +526,7 @@ export function buildContextTreemapSnapshot(
 			const tok = estimateTextTokens(cf.content);
 			if (tok <= 0) continue;
 			contextFilesTokens += tok;
+			recordFile(cf.path, "context", tok, true);
 			sysChildren.push({
 				id: `sys:file:${i}`,
 				label: basename(cf.path) || cf.path,
@@ -379,7 +743,7 @@ export function buildContextTreemapSnapshot(
 	let compactionTokens = 0;
 	let imageCount = 0;
 
-	const latestCkpt = input.checkpoints.at(-1);
+	const latestCkpt = (input.checkpoints ?? []).at(-1);
 	const targetCkpt = input.targetCheckpoint;
 	const isLatestCheckpoint =
 		!targetCkpt || !latestCkpt || targetCkpt.id === latestCkpt.id;
@@ -466,6 +830,9 @@ export function buildContextTreemapSnapshot(
 		}
 
 		const toolNameByCallId = new Map<string, string>();
+		type PendingFileCall = { ops: Array<{ path: string; source: "read" | "edit" | "write" }> };
+		const pendingFileCallById = new Map<string, PendingFileCall>();
+		const pendingFileCallsByTool = new Map<string, PendingFileCall[]>();
 		let turnNum = 0;
 
 		for (let i = startIdx; i < entries.length; i++) {
@@ -473,6 +840,18 @@ export function buildContextTreemapSnapshot(
 			if (entry.type === "compaction") {
 				const summary = typeof entry.summary === "string" ? entry.summary : "";
 				compactionTokens += estimateTextTokens(summary);
+				continue;
+			}
+			if (entry.type === "custom_message" && entry.excludeFromContext !== true) {
+				if (typeof entry.content === "string") {
+					recordMessageRefs(entry.content);
+				} else if (Array.isArray(entry.content)) {
+					for (const b of entry.content) {
+						if (b && typeof b === "object" && (b as Record<string, unknown>).type === "text" && typeof (b as Record<string, unknown>).text === "string") {
+							recordMessageRefs((b as Record<string, unknown>).text as string);
+						}
+					}
+				}
 				continue;
 			}
 			if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") {
@@ -498,12 +877,25 @@ export function buildContextTreemapSnapshot(
 						});
 					}
 				}
+			} else if (role === "custom") {
+				if (msg.excludeFromContext !== true) {
+					if (typeof content === "string") {
+						recordMessageRefs(content);
+					} else if (Array.isArray(content)) {
+						for (const b of content) {
+							if (b && typeof b === "object" && (b as Record<string, unknown>).type === "text" && typeof (b as Record<string, unknown>).text === "string") {
+								recordMessageRefs((b as Record<string, unknown>).text as string);
+							}
+						}
+					}
+				}
 			} else if (role === "user") {
 				turnNum++;
 				let txtTok = 0;
 				let preview = "";
 				if (typeof content === "string") {
 					txtTok = estimateTextTokens(content);
+					recordMessageRefs(content);
 					preview = content.replace(/\s+/g, " ").trim().slice(0, 44);
 				} else if (Array.isArray(content)) {
 					for (const b of content) {
@@ -511,6 +903,7 @@ export function buildContextTreemapSnapshot(
 						const blk = b as Record<string, unknown>;
 						if (blk.type === "text" && typeof blk.text === "string") {
 							txtTok += estimateTextTokens(blk.text);
+							recordMessageRefs(blk.text);
 							if (!preview) preview = blk.text.replace(/\s+/g, " ").trim().slice(0, 44);
 						} else if (blk.type === "image") {
 							imageCount++;
@@ -556,6 +949,32 @@ export function buildContextTreemapSnapshot(
 							bucket.calls++;
 							bucket.argTokens += argTok;
 							toolCallBuckets.set(blk.name, bucket);
+
+							const fileKind = classifyFileTool(blk.name);
+							if (fileKind) {
+								let ops: Array<{ path: string; source: "read" | "edit" | "write" }> = [];
+								if (fileKind === "codemode") {
+									const argsObj = blk.arguments && typeof blk.arguments === "object" ? (blk.arguments as Record<string, unknown>) : undefined;
+									const codeStr = typeof argsObj?.code === "string" ? argsObj.code : "";
+									ops = extractCodemodeFileOps(codeStr);
+								} else {
+									ops = extractToolFilePaths(blk.arguments).map((p) => ({ path: p, source: fileKind }));
+								}
+								if (ops.length > 0) {
+									const perOpArg = Math.max(1, Math.round(argTok / ops.length));
+									for (const op of ops) {
+										recordFile(op.path, op.source, perOpArg, true);
+									}
+									const pending: PendingFileCall = { ops };
+									if (id) {
+										pendingFileCallById.set(id, pending);
+									} else {
+										const q = pendingFileCallsByTool.get(blk.name) ?? [];
+										q.push(pending);
+										pendingFileCallsByTool.set(blk.name, q);
+									}
+								}
+							}
 						}
 					}
 				}
@@ -585,6 +1004,7 @@ export function buildContextTreemapSnapshot(
 					(callId ? toolNameByCallId.get(callId) : undefined) ||
 					"tool";
 				let resTok = 0;
+				let resImgCount = 0;
 				if (typeof content === "string") {
 					resTok = estimateTextTokens(content);
 				} else if (Array.isArray(content)) {
@@ -595,6 +1015,7 @@ export function buildContextTreemapSnapshot(
 							resTok += estimateTextTokens(blk.text);
 						} else if (blk.type === "image") {
 							imageCount++;
+							resImgCount++;
 						}
 					}
 				}
@@ -606,6 +1027,24 @@ export function buildContextTreemapSnapshot(
 				if (bucket.calls === 0) bucket.calls = 1;
 				bucket.resultTokens += resTok;
 				toolCallBuckets.set(toolName, bucket);
+
+				let matchedPending: PendingFileCall | undefined;
+				if (callId && pendingFileCallById.has(callId)) {
+					matchedPending = pendingFileCallById.get(callId);
+					pendingFileCallById.delete(callId);
+				} else {
+					const q = pendingFileCallsByTool.get(toolName);
+					if (q && q.length > 0) matchedPending = q.shift();
+				}
+				if (matchedPending && matchedPending.ops.length > 0) {
+					const totalResTok = resTok + resImgCount * IMAGE_TOKENS_ESTIMATE;
+					if (totalResTok > 0) {
+						const perOpRes = Math.round(totalResTok / matchedPending.ops.length);
+						for (const op of matchedPending.ops) {
+							recordFile(op.path, op.source, perOpRes, false);
+						}
+					}
+				}
 			}
 		}
 	} else {
@@ -615,6 +1054,7 @@ export function buildContextTreemapSnapshot(
 				? input.checkpoints.filter((c) => c.index <= targetCkpt.index)
 				: input.checkpoints;
 		for (const ckpt of scopedCheckpoints) {
+			if (ckpt.userPrompt) recordMessageRefs(ckpt.userPrompt);
 			const uTok = estimateTextTokens(ckpt.userPrompt);
 			if (uTok > 0) {
 				userItems.push({
@@ -657,6 +1097,36 @@ export function buildContextTreemapSnapshot(
 				bucket.argTokens += argTok;
 				bucket.resultTokens += resTok;
 				toolCallBuckets.set(tool.name, bucket);
+
+				const fileKind = classifyFileTool(tool.name);
+				if (fileKind) {
+					let ops: Array<{ path: string; source: "read" | "edit" | "write" }> = [];
+					if (fileKind === "codemode") {
+						const codeStr = typeof tool.args?.code === "string" ? tool.args.code : "";
+						ops = extractCodemodeFileOps(codeStr);
+					} else {
+						const argPaths = extractToolFilePaths(tool.args);
+						const paths = argPaths.length > 0 ? argPaths : tool.target.trim() ? [tool.target.trim()] : [];
+						ops = paths.map((p) => ({ path: p, source: fileKind }));
+					}
+					if (ops.length > 0) {
+						const perOpTok = Math.max(1, Math.round((argTok + resTok) / ops.length));
+						for (const op of ops) {
+							recordFile(op.path, op.source, perOpTok, true);
+						}
+					}
+				}
+			}
+			for (const diff of ckpt.diffs) {
+				if (!diff.path) continue;
+				const norm = normalizeContextFilePath(diff.path, input.cwd);
+				if (!norm) continue;
+				if (fileBuckets.has(norm.key)) {
+					fileBuckets.get(norm.key)!.sources.add("edit");
+				} else {
+					const diffTok = estimateTextTokens(diff.lines.map((l) => l.text).join("\n"));
+					recordFile(diff.path, "edit", Math.max(1, diffTok), true);
+				}
 			}
 		}
 	}
@@ -798,6 +1268,16 @@ export function buildContextTreemapSnapshot(
 		cacheSummary = input.liveCacheSummary;
 	}
 
+	const filesInContext: ContextFileEntry[] = [...fileBuckets.values()]
+		.map((b) => ({
+			path: b.displayPath,
+			rawPath: b.rawPath,
+			tokens: b.tokens,
+			sources: CONTEXT_FILE_SOURCE_ORDER.filter((s) => b.sources.has(s)),
+			touches: Math.max(1, b.touches),
+		}))
+		.sort((a, b) => b.tokens - a.tokens || a.path.localeCompare(b.path));
+
 	return {
 		reportedTokens,
 		contextWindow,
@@ -809,13 +1289,16 @@ export function buildContextTreemapSnapshot(
 		totalCheckpoints: input.checkpoints.length,
 		isLatestCheckpoint,
 		categories: sorted,
+		filesInContext,
 		...(cacheSummary ? { cacheSummary } : {}),
+		...(input.quotaSnapshots ? { quotaSnapshots: input.quotaSnapshots } : {}),
 	};
 }
 
 // ── ncdu-style Context Usage Bar Renderer ───────────────────────────────────
 
 export const PARENT_DIR_ITEM_ID = "__parent__";
+export const CONTEXT_FILE_ITEM_PREFIX = "file:";
 
 export interface ContextTreemapRenderOptions {
 	snapshot: ContextTreemapSnapshot;
@@ -859,6 +1342,55 @@ export function resolveDrilledItems(
 	return { items: currentItems, breadcrumbs, parentDetail, parentTokens };
 }
 
+export interface ContextActiveItemsResult {
+	activeItems: ContextTreemapItem[];
+	rawCategoryItems: ContextTreemapItem[];
+	fileStartIdx: number;
+	breadcrumbs: string[];
+	parentTokens?: number;
+}
+
+export function buildContextActiveItems(
+	snapshot: ContextTreemapSnapshot,
+	drillPath: readonly string[],
+	showWindowFree = true,
+): ContextActiveItemsResult {
+	const { items: rawCategoryItems, breadcrumbs, parentTokens } = resolveDrilledItems(
+		snapshot,
+		drillPath,
+		showWindowFree,
+	);
+	const isRoot = breadcrumbs.length === 0;
+	const activeItems: ContextTreemapItem[] = [];
+	if (!isRoot) {
+		activeItems.push({
+			id: PARENT_DIR_ITEM_ID,
+			label: "..",
+			tokens: 0,
+			color: PALETTE.info,
+			detail: "parent level",
+		});
+	}
+	for (const item of rawCategoryItems) {
+		if (item.tokens > 0) activeItems.push(item);
+	}
+	let fileStartIdx = -1;
+	const files = snapshot.filesInContext ?? [];
+	if (isRoot && files.length > 0) {
+		fileStartIdx = activeItems.length;
+		for (const file of files) {
+			activeItems.push({
+				id: `${CONTEXT_FILE_ITEM_PREFIX}${file.rawPath}`,
+				label: file.path,
+				tokens: file.tokens,
+				color: colorForFileSources(file.sources),
+				detail: formatFileSourcesCompact(file),
+			});
+		}
+	}
+	return { activeItems, rawCategoryItems, fileStartIdx, breadcrumbs, parentTokens };
+}
+
 function formatFixedPercent(part: number, total: number): string {
 	if (total <= 0 || part <= 0) return " 0.0%";
 	const pct = (part / total) * 100;
@@ -890,6 +1422,7 @@ function renderNcduRow(options: {
 	selected: boolean;
 	focused?: boolean;
 	isFree?: boolean;
+	isFile?: boolean;
 }): string {
 	const {
 		width,
@@ -903,20 +1436,35 @@ function renderNcduRow(options: {
 		selected,
 		focused = true,
 		isFree = false,
+		isFile = false,
 	} = options;
 
 	const tokStr = formatTokenCount(tokens).padStart(6);
 	const pctStr = formatFixedPercent(tokens, denominator);
 	const share = denominator > 0 ? tokens / denominator : 0;
 	const barRaw = renderNcduBar(share, barWidth, tokens > 0);
-	const displayLabel = isDir ? `${label}/` : label;
-
-	const leftPlain = `  ${tokStr} ${pctStr} [${barRaw}]  ${displayLabel}`;
-	const availDetailW = width - visibleWidth(leftPlain) - 5;
-	const fittedDetail =
-		detail && width >= 68 && availDetailW >= 8
-			? truncateToWidth(detail, availDetailW, "…")
-			: "";
+	const prefixPlain = `  ${tokStr} ${pctStr} [${barRaw}]  `;
+	const prefixW = visibleWidth(prefixPlain);
+	let displayLabel = isDir ? `${label}/` : label;
+	let fittedDetail = "";
+	if (isFile) {
+		const showDetail = Boolean(detail) && width >= 54;
+		const detailCap = showDetail ? Math.min(18, visibleWidth(detail!) + 3) : 1;
+		const maxLabelW = Math.max(8, width - prefixW - detailCap);
+		displayLabel = truncatePathLeft(displayLabel, maxLabelW);
+		const availDetailW = width - prefixW - visibleWidth(displayLabel) - 3;
+		if (showDetail && availDetailW >= 3) {
+			fittedDetail = truncateToWidth(detail!, availDetailW, "…");
+		}
+	} else {
+		const leftPlainCheck = `${prefixPlain}${displayLabel}`;
+		const availDetailW = width - visibleWidth(leftPlainCheck) - 5;
+		fittedDetail =
+			detail && width >= 68 && availDetailW >= 8
+				? truncateToWidth(detail, availDetailW, "…")
+				: "";
+	}
+	const leftPlain = `${prefixPlain}${displayLabel}`;
 	const rightRaw = fittedDetail ? `  ${fittedDetail} ` : " ";
 
 	if (selected && focused) {
@@ -961,11 +1509,13 @@ export function renderContextTreemapViewport(
 		hitRegions,
 	} = options;
 
-	const { items: rawItems, breadcrumbs, parentTokens } = resolveDrilledItems(
-		snapshot,
-		drillPath,
-		showWindowFree,
-	);
+	const {
+		activeItems,
+		rawCategoryItems: rawItems,
+		fileStartIdx,
+		breadcrumbs,
+		parentTokens,
+	} = buildContextActiveItems(snapshot, drillPath, showWindowFree);
 
 	const out: string[] = [];
 	const totalUsed = snapshot.usedTokens;
@@ -1065,20 +1615,7 @@ export function renderContextTreemapViewport(
 		out.push(padRight(` ${paint(getGlyphs().dashRule.repeat(Math.max(4, width - 2)), PALETTE.border)}`, width));
 	}
 
-	// Build selectable ncdu item list (prepend classic /.. row when drilled in)
-	const activeItems: ContextTreemapItem[] = [];
-	if (!isRoot) {
-		activeItems.push({
-			id: PARENT_DIR_ITEM_ID,
-			label: "..",
-			tokens: 0,
-			color: PALETTE.info,
-			detail: "parent level",
-		});
-	}
-	for (const item of rawItems) {
-		if (item.tokens > 0) activeItems.push(item);
-	}
+	// activeItems is built above via buildContextActiveItems (categories + root Files in Context)
 
 	// Prompt-cache telemetry & break diagnostics strip (when cache data or pending bust exists)
 	const cs = snapshot.cacheSummary;
@@ -1135,6 +1672,17 @@ export function renderContextTreemapViewport(
 				width,
 			),
 		);
+		if (isRoot && snapshot.quotaSnapshots && snapshot.quotaSnapshots.length > 0) {
+			const innerWidth = Math.max(0, width - 2);
+			const quotaLines = renderContextQuotaSection(snapshot.quotaSnapshots, innerWidth);
+			if (quotaLines.length > 0) {
+				out.push(padRight("", width));
+				for (const line of quotaLines) {
+					if (out.length >= height) break;
+					out.push(padRight(truncateToWidth(` ${line}`, width, "…"), width));
+				}
+			}
+		}
 		while (out.length < height) out.push(padRight("", width));
 		return { lines: out.slice(0, height), activeItems: [], clampedIndex: 0, breadcrumbs };
 	}
@@ -1157,18 +1705,81 @@ export function renderContextTreemapViewport(
 			: Math.max(1, levelSum)
 		: Math.max(1, levelSum);
 
-	// Scroll window keeping selected row comfortably visible
-	let scrollTop = 0;
-	if (activeItems.length > listHeight) {
-		const half = Math.floor(listHeight / 2);
-		scrollTop = Math.max(0, Math.min(activeItems.length - listHeight, clampedIndex - half));
-	}
-	const visibleEnd = Math.min(activeItems.length, scrollTop + listHeight);
+	const files = snapshot.filesInContext ?? [];
+	const fileById = new Map<string, ContextFileEntry>();
+	for (const f of files) fileById.set(`${CONTEXT_FILE_ITEM_PREFIX}${f.rawPath}`, f);
 
-	for (let i = scrollTop; i < visibleEnd; i++) {
+	type DisplayRow =
+		| { kind: "item"; itemIndex: number }
+		| { kind: "spacer" }
+		| { kind: "section"; label: string; meta: string }
+		| { kind: "quota"; line: string };
+	const displayRows: DisplayRow[] = [];
+	const catEnd = fileStartIdx >= 0 ? fileStartIdx : activeItems.length;
+	for (let i = 0; i < catEnd; i++) {
+		displayRows.push({ kind: "item", itemIndex: i });
+	}
+	if (fileStartIdx >= 0 && files.length > 0) {
+		if (catEnd > 0) displayRows.push({ kind: "spacer" });
+		const filesTotalTok = files.reduce((s, f) => s + Math.max(0, f.tokens), 0);
+		const countStr = `${files.length} ${files.length === 1 ? "file" : "files"}`;
+		const meta = filesTotalTok > 0 ? `${countStr} · ${formatTokenCount(filesTotalTok)} tok` : countStr;
+		displayRows.push({ kind: "section", label: "Files in Context", meta });
+		for (let i = fileStartIdx; i < activeItems.length; i++) {
+			displayRows.push({ kind: "item", itemIndex: i });
+		}
+	}
+	if (isRoot && snapshot.quotaSnapshots && snapshot.quotaSnapshots.length > 0) {
+		const innerWidth = Math.max(0, width - 2);
+		const quotaLines = renderContextQuotaSection(snapshot.quotaSnapshots, innerWidth);
+		if (quotaLines.length > 0) {
+			if (displayRows.length > 0) displayRows.push({ kind: "spacer" });
+			for (const line of quotaLines) {
+				displayRows.push({ kind: "quota", line: ` ${line}` });
+			}
+		}
+	}
+
+	// Scroll window keeping selected display row comfortably visible
+	const selectedDisplayRow = Math.max(0, displayRows.findIndex((r) => r.kind === "item" && r.itemIndex === clampedIndex));
+	let scrollTop = 0;
+	if (displayRows.length > listHeight) {
+		const half = Math.floor(listHeight / 2);
+		scrollTop = Math.max(0, Math.min(displayRows.length - listHeight, selectedDisplayRow - half));
+		if (clampedIndex === activeItems.length - 1 && selectedDisplayRow < displayRows.length - 1) {
+			scrollTop = Math.min(selectedDisplayRow, Math.max(0, displayRows.length - listHeight));
+		}
+		if (scrollTop > 0 && displayRows[scrollTop - 1]?.kind === "section" && selectedDisplayRow === scrollTop) {
+			scrollTop--;
+		}
+	}
+	const visibleEnd = Math.min(displayRows.length, scrollTop + listHeight);
+
+	for (let r = scrollTop; r < visibleEnd; r++) {
+		const disp = displayRows[r]!;
+		const rowY = startY + out.length;
+
+		if (disp.kind === "spacer") {
+			out.push(padRight("", width));
+			continue;
+		}
+
+		if (disp.kind === "quota") {
+			out.push(padRight(truncateToWidth(disp.line, width, "…"), width));
+			continue;
+		}
+
+		if (disp.kind === "section") {
+			const prefix = ` ${paint("──", PALETTE.border)} ${paint(disp.label, PALETTE.ink, PALETTE.bold)} ${paint(`(${disp.meta})`, PALETTE.inkMuted)} `;
+			const rem = Math.max(0, width - visibleWidth(prefix) - 1);
+			const rule = rem > 0 ? paint("─".repeat(rem), PALETTE.border) : "";
+			out.push(padRight(truncateToWidth(`${prefix}${rule}`, width, "…"), width));
+			continue;
+		}
+
+		const i = disp.itemIndex;
 		const item = activeItems[i]!;
 		const isSel = i === clampedIndex;
-		const rowY = startY + out.length;
 
 		if (item.id === PARENT_DIR_ITEM_ID) {
 			const padPrefix = " ".repeat(6 + 1 + 5 + 1 + barWidth + 2 + 2);
@@ -1197,7 +1808,8 @@ export function renderContextTreemapViewport(
 			continue;
 		}
 
-		const isDir = Boolean(item.children && item.children.length > 0);
+		const isFile = item.id.startsWith(CONTEXT_FILE_ITEM_PREFIX);
+		const isDir = !isFile && Boolean(item.children && item.children.length > 0);
 		out.push(
 			renderNcduRow({
 				width,
@@ -1206,6 +1818,7 @@ export function renderContextTreemapViewport(
 				denominator,
 				label: item.label,
 				isDir,
+				isFile,
 				detail: item.detail,
 				color: item.color || PALETTE.info,
 				selected: isSel,
@@ -1243,21 +1856,44 @@ export function renderContextTreemapViewport(
 			);
 			out.push(padRight("", width));
 		} else if (sel) {
-			const canZoom = Boolean(sel.children && sel.children.length > 0);
+			const fileEntry = fileById.get(sel.id);
+			const canZoom = !fileEntry && Boolean(sel.children && sel.children.length > 0);
 			const shareWin = formatPercent(sel.tokens, windowTok);
 			const shareUsed = formatPercent(sel.tokens, Math.max(1, totalUsed));
+			const rightRaw = fileEntry
+				? `${formatFileSourcesVerbose(fileEntry)} `
+				: canZoom
+					? `Enter open (${sel.children!.length}) `
+					: breadcrumbs.length > 0
+						? "Esc back "
+						: "";
+			const statsPlain = `${formatTokenCount(sel.tokens)} tok (${shareWin} of window · ${shareUsed} of used)`;
+			const maxFileLabelW = Math.max(12, width - 5 - visibleWidth(statsPlain) - visibleWidth(rightRaw) - 2);
+			const summaryLabel = fileEntry
+				? truncatePathLeft(fileEntry.path, maxFileLabelW)
+				: sel.label;
 			const leftSummary =
-				` ${paint("●", sel.color, PALETTE.bold)} ${paint(sel.label, PALETTE.ink, PALETTE.bold)}  ` +
+				` ${paint("●", sel.color, PALETTE.bold)} ${paint(summaryLabel, PALETTE.ink, PALETTE.bold)}  ` +
 				`${paint(formatTokenCount(sel.tokens), sel.color, PALETTE.bold)} ${paint(`tok (${shareWin} of window · ${shareUsed} of used)`, PALETTE.inkMuted)}`;
-			const rightSummary = canZoom
-				? paint(`Enter open (${sel.children!.length}) `, PALETTE.accent)
-				: breadcrumbs.length > 0
-					? paint("Esc back ", PALETTE.inkMuted)
-					: "";
+			const rightSummary = fileEntry
+				? paint(rightRaw, PALETTE.inkMuted)
+				: canZoom
+					? paint(rightRaw, PALETTE.accent)
+					: rightRaw
+						? paint(rightRaw, PALETTE.inkMuted)
+						: "";
 			out.push(fillRow(leftSummary, rightSummary, width));
 
 			// Compact sub-preview or detail line
-			if (sel.children && sel.children.length > 0) {
+			if (fileEntry) {
+				const detailLine = fileEntry.rawPath || formatFileSourcesVerbose(fileEntry);
+				out.push(
+					padRight(
+						`   ${paint(truncatePathLeft(detailLine, Math.max(10, width - 4)), PALETTE.inkMuted)}`,
+						width,
+					),
+				);
+			} else if (sel.children && sel.children.length > 0) {
 				const topPreview = sel.children
 					.slice(0, 3)
 					.map((c) => `${c.label} ${formatTokenCount(c.tokens)}`)

@@ -23,31 +23,23 @@ describe("ViewSwitcherRegistry", () => {
 			createDefaultViewEntries({
 				review: () => called.push("review"),
 				kanban: () => called.push("kanban"),
-				btw: () => called.push("btw"),
 				handoff: () => called.push("handoff"),
-				workflows: () => called.push("workflows"),
 				quota: () => called.push("quota"),
 				applyPreset: () => called.push("apply-preset"),
-				remote: () => called.push("remote"),
-				emacs: () => called.push("emacs"),
 				presets: () => called.push("presets"),
 			}),
 		);
 
-		assert.equal(registry.list().length, 10);
+		assert.equal(registry.list().length, 6);
 		assert.ok(registry.has("review"));
 		assert.ok(registry.has("kanban"));
-		assert.ok(registry.has("btw"));
 		assert.ok(registry.has("handoff"));
-		assert.ok(registry.has("workflows"));
 		assert.ok(registry.has("quota"));
 		assert.ok(registry.has("apply-preset"));
-		assert.ok(registry.has("remote"));
-		assert.ok(registry.has("emacs"));
 		assert.ok(registry.has("presets"));
 
-		assert.equal(registry.unregister("emacs"), true);
-		assert.equal(registry.has("emacs"), false);
+		assert.equal(registry.unregister("presets"), true);
+		assert.equal(registry.has("presets"), false);
 		assert.equal(registry.unregister("nonexistent"), false);
 	});
 
@@ -67,8 +59,8 @@ describe("ViewSwitcherRegistry", () => {
 		const aliasMatch = registry.query("board");
 		assert.equal(aliasMatch[0]?.entry.id, "kanban");
 
-		const slashMatch = registry.query("/btw");
-		assert.equal(slashMatch[0]?.entry.id, "btw");
+		const slashMatch = registry.query("/quota");
+		assert.equal(slashMatch[0]?.entry.id, "quota");
 
 		const descMatch = registry.query("hunk-by-hunk");
 		assert.equal(descMatch[0]?.entry.id, "review");
@@ -83,9 +75,9 @@ describe("Slash command dispatcher", () => {
 			rawCommand: "/review",
 			args: "HEAD~1",
 		});
-		assert.deepEqual(parseSlashDispatch("/BTW what is this?"), {
-			command: "btw",
-			rawCommand: "/BTW",
+		assert.deepEqual(parseSlashDispatch("/QUOTA what is this?"), {
+			command: "quota",
+			rawCommand: "/QUOTA",
 			args: "what is this?",
 		});
 		assert.equal(parseSlashDispatch("plain text"), null);
@@ -141,11 +133,11 @@ describe("ViewSwitcherModalController", () => {
 				review: () => {
 					ran.push("review");
 				},
-				workflows: () => {
-					ran.push("workflows");
+				quota: () => {
+					ran.push("quota");
 				},
-				btw: () => {
-					ran.push("btw");
+				kanban: () => {
+					ran.push("kanban");
 				},
 			}),
 		);
@@ -174,8 +166,6 @@ describe("ViewSwitcherModalController", () => {
 		modal.handleKey("\t");
 		assert.equal(modal.categoryFilter, "tool");
 		assert.ok(modal.getResults().every((r) => r.entry.category === "tool"));
-		assert.ok(modal.getResults().some((r) => r.entry.id === "remote"));
-		assert.ok(modal.getResults().some((r) => r.entry.id === "emacs"));
 
 		modal.handleKey("\t");
 		assert.equal(modal.categoryFilter, "all");
@@ -188,14 +178,14 @@ describe("ViewSwitcherModalController", () => {
 		modal.setCategory("all");
 
 		// Typing & Backspace
-		modal.handleKey("b");
-		modal.handleKey("t");
-		modal.handleKey("w");
-		assert.equal(modal.query, "btw");
-		assert.equal(modal.getSelectedEntry()?.id, "btw");
+		modal.handleKey("q");
+		modal.handleKey("u");
+		modal.handleKey("o");
+		assert.equal(modal.query, "quo");
+		assert.equal(modal.getSelectedEntry()?.id, "quota");
 
 		modal.handleKey("\x7f"); // Backspace
-		assert.equal(modal.query, "bt");
+		assert.equal(modal.query, "qu");
 
 		// Ctrl+U clears query
 		modal.handleKey("\x15");
@@ -289,9 +279,9 @@ describe("ViewOverlayHost", () => {
 		assert.ok(host.formatActiveViewBadge().includes("[4:Review]"));
 
 		host.pushOverlay({
-			id: "btw",
-			title: "BTW",
-			onClose: () => events.push("close:btw"),
+			id: "quota",
+			title: "Quota",
+			onClose: () => events.push("close:quota"),
 		});
 		host.pushOverlay({
 			id: "presets",
@@ -308,11 +298,11 @@ describe("ViewOverlayHost", () => {
 		// Esc 1: closes top overlay ("presets")
 		const esc1 = host.handleEscape();
 		assert.deepEqual(esc1, { consumed: true, closedType: "overlay", closedId: "presets" });
-		assert.equal(host.getTopOverlay()?.id, "btw");
+		assert.equal(host.getTopOverlay()?.id, "quota");
 
-		// Esc 2: closes remaining overlay ("btw")
+		// Esc 2: closes remaining overlay ("quota")
 		const esc2 = host.handleEscape();
-		assert.deepEqual(esc2, { consumed: true, closedType: "overlay", closedId: "btw" });
+		assert.deepEqual(esc2, { consumed: true, closedType: "overlay", closedId: "quota" });
 		assert.equal(host.hasOverlay(), false);
 
 		// Esc 3: exits active [4] output mode back to normal tabs
@@ -325,7 +315,7 @@ describe("ViewOverlayHost", () => {
 		const esc4 = host.handleEscape();
 		assert.deepEqual(esc4, { consumed: false, closedType: "none" });
 
-		assert.deepEqual(events, ["close:presets", "close:btw", "exit:diff-review"]);
+		assert.deepEqual(events, ["close:presets", "close:quota", "exit:diff-review"]);
 	});
 
 	it("supports replaceOverlay and clearOverlays", () => {

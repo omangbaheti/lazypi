@@ -1,5 +1,6 @@
 import { existsSync, watch, type FSWatcher } from "node:fs";
-import { basename, dirname } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import {
 	copyToClipboard,
 	CustomEditor,
@@ -33,6 +34,23 @@ import {
 	resolveCheckpointForkEntryId,
 } from "./checkpoints.ts";
 import { getGlyphs } from "./terminal.ts";
+import { parseHandoffTrigger, spawnHandoffSibling } from "./handoff.ts";
+import { createOrgKanbanToolDefinition } from "./org-kanban.ts";
+import {
+	formatApplyPresetFeedback,
+	InPlacePresetManager,
+	parseApplyPresetCommand,
+	type ApplicablePreset,
+	type PresetSessionAdapter,
+	type PresetSessionState,
+} from "./preset-apply.ts";
+import {
+	createAntigravityQuotaAdapter,
+	createClaudeQuotaAdapter,
+	createCodexQuotaAdapter,
+	createGenericHeaderQuotaAdapter,
+	QuotaTracker,
+} from "./quota-tracker.ts";
 import { buildContextTreemapSnapshot } from "./context-treemap.ts";
 import { ExtensionsManager } from "./extensions-manager.ts";
 import { FuzzyCommandEngine, LAZYPI_SUBCOMMANDS, THINKING_LEVELS } from "./fuzzy-commands.ts";
@@ -264,6 +282,190 @@ export default function lazypi(pi: ExtensionAPI): void {
 		| undefined;
 	let pendingSwitchSessionPath: string | undefined;
 	const herdrBridge = new HerdrBridge();
+
+	// ── Taskboard Feature Managers (Org Kanban, Handoff, In-Place Presets, Quota) ──
+	const inPlacePresetManager = new InPlacePresetManager();
+	let appliedSystemPrompt: string | undefined;
+	let appliedOnSkills: string[] | undefined;
+	let appliedVisibleSkills: string[] | undefined;
+
+	const quotaTracker = new QuotaTracker({
+		adapters: [
+			createClaudeQuotaAdapter(),
+			createAntigravityQuotaAdapter(),
+			createCodexQuotaAdapter(),
+			createGenericHeaderQuotaAdapter(),
+		],
+	});
+
+	const getCurrentPresetSessionState = (): PresetSessionState => {
+		const c = lastCtx;
+		const modelStr = c?.model ? `${c.model.provider}/${c.model.id}` : undefined;
+		return {
+			model: modelStr,
+			thinking: pi.getThinkingLevel() as PresetSessionState["thinking"],
+			systemPrompt: appliedSystemPrompt,
+			skills: appliedOnSkills ? [...appliedOnSkills] : [],
+			visibleSkills: appliedVisibleSkills ? [...appliedVisibleSkills] : [],
+			tools: [...pi.getActiveTools()],
+			mcpServers: extensions
+				.getMcpServers()
+				.filter((m) => m.enabled)
+				.map((m) => m.name),
+		};
+	};
+
+	const presetSessionAdapter: PresetSessionAdapter = {
+		getCurrentState: () => getCurrentPresetSessionState(),
+		setModel: async (model: string) => {
+			const c = lastCtx;
+			if (!c) return;
+			const matched = resolveFuzzyModel(model, c);
+			if (matched) {
+				await pi.setModel(matched);
+			}
+		},
+		setThinking: (thinking) => {
+			if ((THINKING_LEVELS as readonly string[]).includes(thinking)) {
+				pi.setThinkingLevel(thinking as (typeof THINKING_LEVELS)[number]);
+			}
+		},
+		setSystemPromptOverride: (systemPrompt) => {
+			appliedSystemPrompt = systemPrompt;
+		},
+		setSkillConfig: ({ skills, visibleSkills }) => {
+			appliedOnSkills = skills.length > 0 ? [...skills] : undefined;
+			appliedVisibleSkills = visibleSkills.length > 0 ? [...visibleSkills] : undefined;
+		},
+		setTools: (tools) => {
+			if (tools.length > 0) {
+				pi.setActiveTools(tools);
+			}
+		},
+	};
+
+	const applyPresetInPlace = async (preset: ApplicablePreset) => {
+		const res = await inPlacePresetManager.apply(preset, presetSessionAdapter, getAvailablePresetModels());
+		if (res.ok && res.impact.cacheImpact !== "none") {
+			checkpoints.recordPrefixMutation(`preset:${preset.name}`);
+		}
+		const msg = formatApplyPresetFeedback(res);
+		view?.showToast(msg);
+		lastCtx?.ui?.notify?.(msg, res.ok ? "info" : "warning");
+		overlayTui?.requestRender();
+		return { applied: res.ok, message: msg };
+	};
+
+	const revertAppliedPreset = async () => {
+		const res = await inPlacePresetManager.revert(presetSessionAdapter);
+		if (res.ok) {
+			appliedSystemPrompt = undefined;
+			appliedOnSkills = undefined;
+			appliedVisibleSkills = undefined;
+		}
+		const msg = formatApplyPresetFeedback(res);
+		view?.showToast(msg);
+		lastCtx?.ui?.notify?.(msg, res.ok ? "info" : "warning");
+		overlayTui?.requestRender();
+		return { reverted: res.ok, message: msg };
+	};
+
+	const handleApplyPresetCommand = async (rawArgs: string, ctx: ExtensionContext) => {
+		const cmdText = rawArgs.trim() ? `/apply-preset ${rawArgs.trim()}` : "/apply-preset";
+		const parsed = parseApplyPresetCommand(cmdText);
+		if (!parsed) {
+			ctx.ui?.notify?.("Usage: /apply-preset <name> | /apply-preset --revert", "info");
+			return;
+		}
+		if (parsed.kind === "revert") {
+			await revertAppliedPreset();
+			return;
+		}
+		if (parsed.kind === "picker") {
+			if (ctx.hasUI) {
+				await openPresetsPopup("", ctx);
+			} else {
+				const names = presetStore.getAll().map((p) => p.name).join(", ");
+				ctx.ui?.notify?.(names ? `Presets: ${names}` : "No presets configured", "info");
+			}
+			return;
+		}
+		presetStore.reload(ctx.cwd);
+		const target = presetStore
+			.getAll()
+			.find((p) => p.name.toLowerCase() === parsed.presetName.toLowerCase());
+		if (!target) {
+			const msg = `Preset not found: ${parsed.presetName}`;
+			view?.showToast(msg);
+			ctx.ui?.notify?.(msg, "warning");
+			return;
+		}
+		await applyPresetInPlace(target);
+	};
+
+	const executeHandoff = async (rawInput: string, ctx: ExtensionContext) => {
+		const trimmed = rawInput.trim();
+		const match = parseHandoffTrigger(
+			trimmed.startsWith("@handoff") || trimmed.startsWith("/handoff")
+				? trimmed
+				: `/handoff ${trimmed}`,
+		);
+		if (!match.matched) return false;
+		const sm = ctx.sessionManager as unknown as {
+			getSessionFile?: () => string | undefined;
+			getSessionId?: () => string | undefined;
+			getSessionName?: () => string | undefined;
+			getSessionDir?: () => string | undefined;
+		};
+		const sessionFile = sm?.getSessionFile?.();
+		const sessionId = sm?.getSessionId?.() ?? `session-${Date.now()}`;
+		const threadName = sm?.getSessionName?.() ?? basename(ctx.cwd || process.cwd());
+		const sessionDir =
+			sm?.getSessionDir?.() ??
+			(sessionFile ? dirname(sessionFile) : join(homedir(), ".pi", "agent", "sessions"));
+		try {
+			const res = await spawnHandoffSibling({
+				sessionFile,
+				sessionId,
+				threadName,
+				cwd: ctx.cwd ?? process.cwd(),
+				gitBranch: gitSummary.branch,
+				checkpoints: checkpoints.getAll(),
+				checkpointId: match.checkpointId,
+				userGoal: match.goalText || match.cleanedPrompt || undefined,
+				sessionDir,
+				spawnSession: herdrBridge.isAvailable()
+					? async (opts) => {
+							const ws = herdrBridge.resolveCurrentWorkspaceId(herdrSnapshot);
+							const spawned = await herdrBridge.spawnSessionInNewTab({
+								workspaceId: ws,
+								cwd: opts.cwd,
+								label: opts.label,
+								sessionPath: opts.sessionPath,
+								focus: opts.focus,
+							});
+							return {
+								ok: spawned.ok,
+								tabId: spawned.tabId,
+								paneId: spawned.paneId,
+								error: spawned.error,
+							};
+						}
+					: undefined,
+			});
+			const msg = `Handoff created: ${res.siblingName} (${res.siblingSessionFile})`;
+			view?.showToast(msg);
+			ctx.ui?.notify?.(msg, "info");
+			void refreshThreads(ctx);
+			return true;
+		} catch (err) {
+			const msg = `Handoff failed: ${err instanceof Error ? err.message : String(err)}`;
+			view?.showToast(msg);
+			ctx.ui?.notify?.(msg, "error");
+			return true;
+		}
+	};
+
 	const threadStorePath = resolveThreadsStorePath();
 	let threadStore: PersistedThreadStore = emptyThreadStore();
 	const subagentContext = detectSubagentContext();
@@ -1599,7 +1801,32 @@ export default function lazypi(pi: ExtensionAPI): void {
 		const text = event.text.trim();
 		if (!text) return;
 
-		// 0. Open Subagent Presets popup directly from LazyPi prompt box
+		// 0a. Intercept @handoff / /handoff triggers
+		const handoffMatch = parseHandoffTrigger(text);
+		if (handoffMatch.matched) {
+			await executeHandoff(text, ctx);
+			return;
+		}
+
+		// 0b. Intercept /apply-preset and alias /preset-apply
+		if (
+			text === "/apply-preset" ||
+			text.startsWith("/apply-preset ") ||
+			text === "/preset-apply" ||
+			text.startsWith("/preset-apply ")
+		) {
+			const arg = text.replace(/^\/(?:apply-preset|preset-apply)\s*/i, "").trim();
+			await handleApplyPresetCommand(arg, ctx);
+			return;
+		}
+
+		// 0c. Route all Taskboard slash commands & aliases via WorkspaceView's ViewSwitcherRegistry
+		if (text.startsWith("/") && !/^\/(?:presets|lazypi)(\s|$)/i.test(text) && view) {
+			const dispatched = await view.dispatchTaskboardSlash(text);
+			if (dispatched) return;
+		}
+
+		// 0d. Open Subagent Presets popup directly from LazyPi prompt box
 		if (text === "/presets" || text.startsWith("/presets ")) {
 			const arg = text.slice("/presets".length).trim();
 			await openPresetsPopup(arg, ctx);
@@ -1717,7 +1944,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			const matchedPresets = extractReferencedPresets(presetSource, presetStore.getAll());
 			const finalPrompt =
 				matchedPresets.length > 0 && !expanded.includes(PRESET_CONTEXT_MARKER)
-					? `${expanded}\n\n${formatPresetContextBlock(matchedPresets, extensions.getMcpServers())}`
+					? `${expanded}\n\n${formatPresetContextBlock(matchedPresets, extensions.getMcpServers(), extensions.getSkills())}`
 					: expanded;
 			pi.sendUserMessage(finalPrompt, {
 				deliverAs: event.mode === "followUp" ? "followUp" : "steer",
@@ -1943,6 +2170,24 @@ export default function lazypi(pi: ExtensionAPI): void {
 								await copyToClipboard(text);
 								return true;
 							},
+							onApplyPresetInPlace: async (preset) => {
+								return applyPresetInPlace(preset);
+							},
+							onRevertAppliedPreset: async () => {
+								return revertAppliedPreset();
+							},
+							getCurrentSessionState: () => getCurrentPresetSessionState(),
+							presetApplyManager: inPlacePresetManager,
+							getAppliedPresetName: () => inPlacePresetManager.getActivePresetName() ?? undefined,
+							getPresetSessionAdapter: () => presetSessionAdapter,
+							onHandoffTrigger: async (args) => {
+								if (lastCtx) await executeHandoff(args ? `/handoff ${args}` : "/handoff", lastCtx);
+							},
+							getQuotaSnapshots: () => quotaTracker.getSnapshots(),
+							onRefreshQuota: async () => {
+								await quotaTracker.refreshAll(true);
+								overlayTui?.requestRender();
+							},
 							getActiveSubmenu: () => getActiveSubmenu(),
 							getAvailableModels: () => getAvailablePresetModels(),
 							getAvailableTools: () =>
@@ -1985,7 +2230,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 									checkpoints: forkCheckpoints ?? checkpoints.getAll(),
 									managedSkills: extensions.getSkills(),
 									managedMcpServers: extensions.getMcpServers(),
+									quotaSnapshots: quotaTracker.getSnapshots(),
 									liveCacheSummary: forkCheckpoints ? undefined : checkpoints.getCacheSummary(),
+									cwd: c?.cwd,
 								});
 							},
 							onPrefixMutated: (reason) => {
@@ -2170,6 +2417,29 @@ export default function lazypi(pi: ExtensionAPI): void {
 				cleanName || (isWt ? "Worktree thread" : "New thread"),
 				isWt,
 			);
+			return;
+		}
+		const taskboardCmdMatch = trimmedRaw.match(
+			/^(review|kanban|handoff|quota|apply-preset|views)(?:\s+(.*))?$/i,
+		);
+		if (taskboardCmdMatch) {
+			const subName = taskboardCmdMatch[1]!.toLowerCase();
+			const subArgs = (taskboardCmdMatch[2] ?? "").trim();
+			if (subName === "apply-preset") {
+				await handleApplyPresetCommand(subArgs, ctx);
+				return;
+			}
+			if (subName === "handoff") {
+				await executeHandoff(subArgs ? `/handoff ${subArgs}` : "/handoff", ctx);
+				return;
+			}
+			if (!ctx.hasUI) {
+				ctx.ui?.notify?.(`/${subName} requires interactive LazyPi UI`, "info");
+				return;
+			}
+			if (!overlayMounted) mountOverlay(ctx);
+			setLazyPiEnabled(true, ctx);
+			await view?.dispatchTaskboardSlash(subArgs ? `/${subName} ${subArgs}` : `/${subName}`);
 			return;
 		}
 		if (arg === "threads") {
@@ -2403,6 +2673,31 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 	};
 
+	// ── Register org_kanban Tool & Taskboard Slash Commands ──────────────────
+
+	pi.registerTool(
+		createOrgKanbanToolDefinition(() => ({ cwd: lastCtx?.cwd ?? process.cwd() })),
+	);
+
+	const taskboardCommands: Array<[string, string]> = [
+		["review", "Toggle LazyPi Diff Review mode"],
+		["kanban", "Open LazyPi Org-Mode Kanban board"],
+		["handoff", "Distill context and spawn a clean sibling handoff session"],
+		["quota", "Open LazyPi Provider Quota tracker"],
+		["apply-preset", "Apply a preset in-place to the current session (--revert to undo)"],
+		["views", "Open LazyPi Taskboard View Switcher"],
+	];
+	for (const [cmdName, cmdDesc] of taskboardCommands) {
+		pi.registerCommand(cmdName, {
+			description: cmdDesc,
+			handler: async (args, ctx) => {
+				lastCtx = ctx;
+				const argStr = (args ?? "").trim();
+				await runLazyPiCommand(argStr ? `${cmdName} ${argStr}` : cmdName, ctx);
+			},
+		});
+	}
+
 	// ── Register /lazypi & /presets Commands & Zen Shortcuts ─────────────────
 
 	pi.registerCommand("presets", {
@@ -2545,6 +2840,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 		//    finish installing their editor/header/footer first and cannot steal focus afterwards!
 		//    Mount FIRST before kicking off background git/skills/thread refreshes so frame 1 paints
 		//    immediately with zero startup stall.
+		if (ctx.hasUI && ctx.mode === "tui" && !process.env.NODE_TEST_CONTEXT) {
+			quotaTracker.startPolling();
+		}
 		if (ctx.hasUI && ctx.mode === "tui") {
 			if (mountTimer) clearTimeout(mountTimer);
 			const finishMount = () => {
@@ -2594,7 +2892,17 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	pi.on("input", async (event, ctx) => {
 		if (ctx) lastCtx = ctx;
-		if (!event.text || event.text.startsWith("/")) {
+		if (!event.text) {
+			return { action: "continue" as const };
+		}
+		if (!event.text.startsWith("/")) {
+			const handoff = parseHandoffTrigger(event.text);
+			if (handoff.matched) {
+				await executeHandoff(event.text, ctx);
+				return { action: "handled" as const };
+			}
+		}
+		if (event.text.startsWith("/")) {
 			return { action: "continue" as const };
 		}
 		const notify = !lazyPiEnabled && ctx?.hasUI ? (msg: string) => ctx.ui.notify(msg, "warning") : undefined;
@@ -2614,12 +2922,25 @@ export default function lazypi(pi: ExtensionAPI): void {
 		// Live SuPi-compatible skill state enforcement (global <- project):
 		// enabled -> model auto-invocation on; model-disabled -> manual /skill only; disabled -> removed
 		if (Array.isArray(event.systemPromptOptions?.skills)) {
-			event.systemPromptOptions.skills = extensions.applyPromptSkillStates(
+			let nextSkills = extensions.applyPromptSkillStates(
 				event.systemPromptOptions.skills,
 				ctx?.cwd,
 			);
+			if (appliedOnSkills || appliedVisibleSkills) {
+				const allowed = new Set([...(appliedOnSkills ?? []), ...(appliedVisibleSkills ?? [])]);
+				if (allowed.size > 0) {
+					nextSkills = nextSkills.filter((s) => allowed.has(s.name));
+				}
+			}
+			event.systemPromptOptions.skills = nextSkills;
 		}
 		extensions.clearPendingChanges();
+
+		const systemPromptOverride = appliedSystemPrompt
+			? event.systemPrompt
+				? `${event.systemPrompt}\n\n${appliedSystemPrompt}`
+				: appliedSystemPrompt
+			: undefined;
 
 		// Resolve @<preset-name> references in user prompts into a hidden structured preset context block
 		// Strip injected <skill>...</skill> bodies before scanning so prose inside SKILL.md never triggers a preset
@@ -2632,9 +2953,10 @@ export default function lazypi(pi: ExtensionAPI): void {
 			);
 			if (matchedPresets.length > 0) {
 				return {
+					...(systemPromptOverride ? { systemPrompt: systemPromptOverride } : {}),
 					message: {
 						customType: "lazypi-subagent-presets",
-						content: formatPresetContextBlock(matchedPresets, extensions.getMcpServers()),
+						content: formatPresetContextBlock(matchedPresets, extensions.getMcpServers(), extensions.getSkills()),
 						display: false,
 						details: {
 							presets: matchedPresets.map((p) => ({
@@ -2642,6 +2964,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 								model: p.model,
 								thinking: p.thinking,
 								skills: p.skills,
+								visibleSkills: p.visibleSkills ?? [],
 								tools: p.tools,
 								mcpServers: p.mcpServers,
 							})),
@@ -2649,6 +2972,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 					},
 				};
 			}
+		}
+		if (systemPromptOverride) {
+			return { systemPrompt: systemPromptOverride };
 		}
 	});
 
@@ -2819,6 +3145,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async () => {
 		stopThreadPolling();
+		try {
+			quotaTracker.stopPolling();
+		} catch {
+			// ignore
+		}
 		clearActiveUserBashTimer();
 		activeUserBash = undefined;
 		disableMainScreenMouse();
