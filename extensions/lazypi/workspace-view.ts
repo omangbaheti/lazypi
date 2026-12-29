@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-tui";
 import {
 	PALETTE,
+	dimBackdropScreen,
 	fillRow,
 	formatRelativeAge,
 	joinColumns,
@@ -4816,6 +4817,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const activeSubmenu = dockedAboveOverlay ? undefined : this.callbacks.getActiveSubmenu?.();
 		if (activeSubmenu) {
 			this.wasSubmenuOpen = true;
+			dimBackdropScreen(screen);
 			this.activeSubmenuModal = compositePiSubmenuModal(
 				screen,
 				safeWidth,
@@ -4862,6 +4864,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						termHeight,
 					);
 				} else if (this.threadPickerOpen) {
+					dimBackdropScreen(screen);
 					compositeThreadPickerModal({
 						screen,
 						totalWidth: safeWidth,
@@ -4873,6 +4876,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.forkModalOpen) {
+					dimBackdropScreen(screen);
 					compositeForkModal({
 						screen,
 						totalWidth: safeWidth,
@@ -4891,6 +4895,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.quickJumpOpen) {
+					dimBackdropScreen(screen);
 					compositeQuickJumpModal({
 						screen,
 						totalWidth: safeWidth,
@@ -4902,6 +4907,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 						hitRegions: this.hitRegions,
 					});
 				} else if (this.helpOpen) {
+					dimBackdropScreen(screen);
 					const helpRes = compositeHelpModal(
 						screen,
 						safeWidth,

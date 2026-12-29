@@ -436,3 +436,27 @@ test("Diff Review switches scopes via 's' and mouse click while preserving activ
 	assert.equal(scope, "checkpoint");
 	assert.equal(hub.diffReview.getFiles().length, 1);
 });
+
+test("compositeActiveModal dims and desaturates the background workspace while keeping modal colors crisp", () => {
+	const hub = new TaskboardHub({ getQuotaSnapshots: makeSampleQuotaSnapshots });
+	hub.openQuota();
+	const width = 100;
+	const height = 24;
+	const screen = Array.from({ length: height }, () =>
+		`\x1b[32m\x1b[1m${"G".repeat(50)}\x1b[0m\x1b[31m${"R".repeat(50)}\x1b[0m`,
+	);
+	hub.compositeActiveModal(screen, width, height);
+
+	// Top row (outside centered modal) must be desaturated & dimmed (\x1b[2;90m) with bright green/red stripped
+	assert.ok(screen[0]!.startsWith("\x1b[2;90m"), "Backdrop row outside modal should be dimmed & desaturated");
+	assert.equal(screen[0]!.includes("\x1b[32m"), false, "Backdrop row must strip bright green foreground");
+	assert.equal(screen[0]!.includes("\x1b[31m"), false, "Backdrop row must strip bright red foreground");
+
+	// Every row preserves exact width and emits zero forced RGB backgrounds
+	for (const line of screen) {
+		assert.equal(visibleWidth(line), width);
+		assert.equal(FORCED_RGB_BG_RE.test(line), false);
+	}
+	hub.closeAllModals();
+});
+

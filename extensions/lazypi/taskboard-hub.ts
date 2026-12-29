@@ -7,7 +7,7 @@ import {
 	type TuiMouseEvent,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
+import { dimBackdropScreen, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import {
 	DiffReviewController,
 	type DiffReviewHitRegion,
@@ -580,6 +580,7 @@ export class TaskboardHub {
 			}
 		}
 
+		dimBackdropScreen(screen);
 		const maxRows = Math.min(lines.length, boxH);
 		for (let i = 0; i < maxRows; i++) {
 			const row = yOffset + i;
