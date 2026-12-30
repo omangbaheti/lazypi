@@ -1,12 +1,9 @@
-import { PALETTE, padRight, paint, renderBoxPane, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
+import { PALETTE, paint, renderBoxPane, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import { PRESET_NAME_RE, clampThinkingLevel, normalizePresetSlug } from "./presets-store.ts";
 import { getGlyphs } from "./terminal.ts";
 import type { PresetModelOption, PresetThinkingLevel, SubagentPreset } from "./types.ts";
+import { fitCell } from "./ui-kit.ts";
 
-/**
- * Forward-compatible preset type supporting `visibleSkills` both in worktrees
- * branched from HEAD and when merged onto main.
- */
 export type ApplicablePreset = SubagentPreset & { visibleSkills?: string[] };
 
 export interface PresetSessionState {
@@ -102,6 +99,36 @@ export type ApplyPresetCommand =
 	| { kind: "revert" }
 	| { kind: "picker" };
 
+const ORDERED_FIELDS: readonly PresetFieldKey[] = [
+	"model",
+	"thinking",
+	"systemPrompt",
+	"skills",
+	"visibleSkills",
+	"tools",
+	"mcpServers",
+];
+
+const CACHE_BUST_REASONS: ReadonlyArray<[PresetFieldKey, string]> = [
+	["model", "Switching model invalidates the prompt prefix cache"],
+	["systemPrompt", "Mutating system prompt invalidates the prompt prefix cache"],
+	["skills", "Changing injected skills alters system context and busts the prompt cache"],
+	["visibleSkills", "Changing visible skills alters the skill catalog and busts the prompt cache"],
+	["tools", "Changing enabled tools alters tool definitions and busts the prompt cache"],
+	["mcpServers", "Changing MCP servers alters tool definitions and busts the prompt cache"],
+];
+
+const MAX_HISTORY_ENTRIES = 32;
+
+const EMPTY_STATE = (thinking: PresetThinkingLevel = "off"): PresetSessionState => ({
+	model: "",
+	thinking,
+	skills: [],
+	visibleSkills: [],
+	tools: [],
+	mcpServers: [],
+});
+
 function normalizeList(items?: readonly string[]): string[] {
 	if (!Array.isArray(items)) return [];
 	const seen = new Set<string>();
@@ -117,31 +144,26 @@ function normalizeList(items?: readonly string[]): string[] {
 
 function listsEqual(a: readonly string[], b: readonly string[]): boolean {
 	if (a.length !== b.length) return false;
-	const sortedA = [...a].sort();
-	const sortedB = [...b].sort();
-	for (let i = 0; i < sortedA.length; i++) {
-		if (sortedA[i] !== sortedB[i]) return false;
-	}
+	const sa = [...a].sort();
+	const sb = [...b].sort();
+	for (let i = 0; i < sa.length; i++) if (sa[i] !== sb[i]) return false;
 	return true;
 }
 
-function cloneState(state: PresetSessionState): PresetSessionState {
+function cloneState(s: PresetSessionState): PresetSessionState {
 	return {
-		model: state.model,
-		thinking: state.thinking,
-		systemPrompt: state.systemPrompt,
-		skills: [...state.skills],
-		visibleSkills: [...state.visibleSkills],
-		tools: [...state.tools],
-		mcpServers: [...state.mcpServers],
+		model: s.model,
+		thinking: s.thinking,
+		systemPrompt: s.systemPrompt,
+		skills: [...s.skills],
+		visibleSkills: [...s.visibleSkills],
+		tools: [...s.tools],
+		mcpServers: [...s.mcpServers],
 	};
 }
 
-function findModelOption(
-	modelId: string,
-	modelOptions?: readonly PresetModelOption[],
-): PresetModelOption | undefined {
-	if (!modelId || !modelOptions || modelOptions.length === 0) return undefined;
+function findModelOption(modelId: string, modelOptions?: readonly PresetModelOption[]): PresetModelOption | undefined {
+	if (!modelId || !modelOptions?.length) return undefined;
 	const target = modelId.trim().toLowerCase();
 	return (
 		modelOptions.find((m) => m.fullId.toLowerCase() === target) ??
@@ -149,10 +171,6 @@ function findModelOption(
 	);
 }
 
-/**
- * Analyze per-field changes and prompt-cache impact of applying a preset in-place
- * to the current session state.
- */
 export function analyzePresetApplyImpact(
 	current: PresetSessionState,
 	preset: ApplicablePreset,
@@ -162,24 +180,20 @@ export function analyzePresetApplyImpact(
 	const currentVisibleSkills = normalizeList(current.visibleSkills);
 	const currentTools = normalizeList(current.tools);
 	const currentMcp = normalizeList(current.mcpServers);
-
-	// 1. Model (empty = inherit current; resolve canonical fullId when modelOptions provided)
 	const warnings: string[] = [];
+
 	const currentModelOption = findModelOption(current.model, modelOptions);
 	const presetModel = (preset.model ?? "").trim();
 	const modelInherited = presetModel.length === 0;
 	const rawEffectiveModel = modelInherited ? current.model : presetModel;
 	const modelOption = findModelOption(rawEffectiveModel, modelOptions);
-	if (!modelInherited && modelOptions && modelOptions.length > 0 && !modelOption) {
+	if (!modelInherited && modelOptions?.length && !modelOption) {
 		warnings.push(`Model "${presetModel}" was not found in available model options.`);
 	}
-	const canonicalCurrentModel = currentModelOption?.fullId ?? current.model;
 	const effectiveModel = modelOption?.fullId ?? rawEffectiveModel;
-	const modelChanged = effectiveModel !== canonicalCurrentModel;
 
-	// 2. Thinking level (check target model capabilities if modelOptions provided)
 	const supportedThinkingLevels =
-		modelOption?.supportedThinkingLevels && modelOption.supportedThinkingLevels.length > 0
+		modelOption?.supportedThinkingLevels?.length
 			? modelOption.supportedThinkingLevels
 			: modelOption?.reasoning === false
 				? (["off"] as PresetThinkingLevel[])
@@ -190,143 +204,49 @@ export function analyzePresetApplyImpact(
 		const clamped = clampThinkingLevel(preset.thinking, supportedThinkingLevels);
 		if (clamped !== preset.thinking) {
 			effectiveThinking = clamped;
-			thinkingClamped = {
-				requested: preset.thinking,
-				applied: clamped,
-				model: effectiveModel,
-			};
-			warnings.push(
-				`Model "${effectiveModel}" does not support thinking level "${preset.thinking}"; clamped to "${clamped}".`,
-			);
+			thinkingClamped = { requested: preset.thinking, applied: clamped, model: effectiveModel };
+			warnings.push(`Model "${effectiveModel}" does not support thinking level "${preset.thinking}"; clamped to "${clamped}".`);
 		}
 	}
-	const thinkingChanged = effectiveThinking !== current.thinking;
 
-	// 3. System prompt (undefined or empty = inherit current)
-	const hasPresetPrompt =
-		typeof preset.systemPrompt === "string" && preset.systemPrompt.trim().length > 0;
+	const hasPresetPrompt = typeof preset.systemPrompt === "string" && preset.systemPrompt.trim().length > 0;
 	const effectiveSystemPrompt = hasPresetPrompt ? preset.systemPrompt : current.systemPrompt;
-	const systemPromptChanged = effectiveSystemPrompt !== current.systemPrompt;
 
-	// 4. Skills (empty = inherit current)
 	const presetSkills = normalizeList(preset.skills);
-	const skillsInherited = presetSkills.length === 0;
-	const effectiveSkills = skillsInherited ? currentSkills : presetSkills;
-	const skillsChanged = !listsEqual(currentSkills, effectiveSkills);
-
-	// 5. Visible skills (undefined or empty = inherit current; must be disjoint from injected skills)
+	const effectiveSkills = presetSkills.length === 0 ? currentSkills : presetSkills;
+	const injectedSet = new Set(effectiveSkills);
 	const presetVisibleSkills = normalizeList(preset.visibleSkills);
-	const visibleSkillsInherited = presetVisibleSkills.length === 0;
-	const injectedSkillsSet = new Set(effectiveSkills);
-	const rawEffectiveVisibleSkills = visibleSkillsInherited ? currentVisibleSkills : presetVisibleSkills;
-	const effectiveVisibleSkills = rawEffectiveVisibleSkills.filter((skill) => !injectedSkillsSet.has(skill));
-	const visibleSkillsChanged = !listsEqual(currentVisibleSkills, effectiveVisibleSkills);
-
-	// 6. Tools (empty = inherit current)
+	const effectiveVisibleSkills = (presetVisibleSkills.length === 0 ? currentVisibleSkills : presetVisibleSkills).filter(
+		(s) => !injectedSet.has(s),
+	);
 	const presetTools = normalizeList(preset.tools);
-	const toolsInherited = presetTools.length === 0;
-	const effectiveTools = toolsInherited ? currentTools : presetTools;
-	const toolsChanged = !listsEqual(currentTools, effectiveTools);
-
-	// 7. MCP servers (empty = inherit current)
+	const effectiveTools = presetTools.length === 0 ? currentTools : presetTools;
 	const presetMcp = normalizeList(preset.mcpServers);
-	const mcpInherited = presetMcp.length === 0;
-	const effectiveMcp = mcpInherited ? currentMcp : presetMcp;
-	const mcpChanged = !listsEqual(currentMcp, effectiveMcp);
+	const effectiveMcp = presetMcp.length === 0 ? currentMcp : presetMcp;
 
 	const diffs: PresetApplyImpact["diffs"] = {
-		model: {
-			field: "model",
-			changed: modelChanged,
-			inherited: modelInherited,
-			from: current.model,
-			to: effectiveModel,
-		},
+		model: { field: "model", changed: effectiveModel !== (currentModelOption?.fullId ?? current.model), inherited: modelInherited, from: current.model, to: effectiveModel },
 		thinking: {
 			field: "thinking",
-			changed: thinkingChanged,
+			changed: effectiveThinking !== current.thinking,
 			inherited: false,
 			from: current.thinking,
 			to: effectiveThinking,
-			note: thinkingClamped
-				? `clamped from ${thinkingClamped.requested} to ${thinkingClamped.applied}`
-				: undefined,
+			note: thinkingClamped ? `clamped from ${thinkingClamped.requested} to ${thinkingClamped.applied}` : undefined,
 		},
-		systemPrompt: {
-			field: "systemPrompt",
-			changed: systemPromptChanged,
-			inherited: !hasPresetPrompt,
-			from: current.systemPrompt,
-			to: effectiveSystemPrompt,
-		},
-		skills: {
-			field: "skills",
-			changed: skillsChanged,
-			inherited: skillsInherited,
-			from: currentSkills,
-			to: effectiveSkills,
-		},
-		visibleSkills: {
-			field: "visibleSkills",
-			changed: visibleSkillsChanged,
-			inherited: visibleSkillsInherited,
-			from: currentVisibleSkills,
-			to: effectiveVisibleSkills,
-		},
-		tools: {
-			field: "tools",
-			changed: toolsChanged,
-			inherited: toolsInherited,
-			from: currentTools,
-			to: effectiveTools,
-		},
-		mcpServers: {
-			field: "mcpServers",
-			changed: mcpChanged,
-			inherited: mcpInherited,
-			from: currentMcp,
-			to: effectiveMcp,
-		},
+		systemPrompt: { field: "systemPrompt", changed: effectiveSystemPrompt !== current.systemPrompt, inherited: !hasPresetPrompt, from: current.systemPrompt, to: effectiveSystemPrompt },
+		skills: { field: "skills", changed: !listsEqual(currentSkills, effectiveSkills), inherited: presetSkills.length === 0, from: currentSkills, to: effectiveSkills },
+		visibleSkills: { field: "visibleSkills", changed: !listsEqual(currentVisibleSkills, effectiveVisibleSkills), inherited: presetVisibleSkills.length === 0, from: currentVisibleSkills, to: effectiveVisibleSkills },
+		tools: { field: "tools", changed: !listsEqual(currentTools, effectiveTools), inherited: presetTools.length === 0, from: currentTools, to: effectiveTools },
+		mcpServers: { field: "mcpServers", changed: !listsEqual(currentMcp, effectiveMcp), inherited: presetMcp.length === 0, from: currentMcp, to: effectiveMcp },
 	};
 
-	const changedFields: PresetFieldKey[] = [];
-	for (const key of [
-		"model",
-		"thinking",
-		"systemPrompt",
-		"skills",
-		"visibleSkills",
-		"tools",
-		"mcpServers",
-	] as const) {
-		if (diffs[key].changed) changedFields.push(key);
-	}
-
-	const cacheReasons: string[] = [];
+	const changedFields = ORDERED_FIELDS.filter((k) => diffs[k].changed);
+	const cacheReasons = CACHE_BUST_REASONS.filter(([k]) => diffs[k].changed).map(([, msg]) => msg);
 	let cacheImpact: PresetCacheImpact = "none";
-
-	if (modelChanged) {
-		cacheReasons.push("Switching model invalidates the prompt prefix cache");
-	}
-	if (systemPromptChanged) {
-		cacheReasons.push("Mutating system prompt invalidates the prompt prefix cache");
-	}
-	if (skillsChanged) {
-		cacheReasons.push("Changing injected skills alters system context and busts the prompt cache");
-	}
-	if (visibleSkillsChanged) {
-		cacheReasons.push("Changing visible skills alters the skill catalog and busts the prompt cache");
-	}
-	if (toolsChanged) {
-		cacheReasons.push("Changing enabled tools alters tool definitions and busts the prompt cache");
-	}
-	if (mcpChanged) {
-		cacheReasons.push("Changing MCP servers alters tool definitions and busts the prompt cache");
-	}
-
 	if (cacheReasons.length > 0) {
 		cacheImpact = "bust";
-	} else if (thinkingChanged) {
+	} else if (diffs.thinking.changed) {
 		cacheImpact = "partial";
 		cacheReasons.push("Changing thinking level preserves prompt prefix but may partially affect cache reuse");
 	}
@@ -352,10 +272,53 @@ export function analyzePresetApplyImpact(
 	};
 }
 
-/**
- * Manages reversible in-place preset application for the current session.
- * Preserves the original baseline snapshot across multiple sequential preset applies.
- */
+async function syncStateToAdapter(
+	from: PresetSessionState,
+	to: PresetSessionState,
+	adapter: PresetSessionAdapter,
+	applied: PresetFieldKey[],
+	skipped?: PresetFieldKey[],
+	rollbacks?: Array<() => Promise<void> | void>,
+): Promise<void> {
+	const applySingle = async <T>(
+		field: PresetFieldKey,
+		changed: boolean,
+		setter: ((val: T) => void | Promise<void>) | undefined,
+		nextVal: T,
+		prevVal: T,
+	): Promise<void> => {
+		if (!changed) return;
+		if (!setter) {
+			skipped?.push(field);
+			return;
+		}
+		await setter(nextVal);
+		applied.push(field);
+		rollbacks?.push(() => setter(prevVal));
+	};
+
+	await applySingle("model", to.model !== from.model, adapter.setModel, to.model, from.model);
+	await applySingle("thinking", to.thinking !== from.thinking, adapter.setThinking, to.thinking, from.thinking);
+	await applySingle("systemPrompt", to.systemPrompt !== from.systemPrompt, adapter.setSystemPromptOverride, to.systemPrompt, from.systemPrompt);
+
+	const skillsChanged = !listsEqual(from.skills, to.skills);
+	const visChanged = !listsEqual(from.visibleSkills, to.visibleSkills);
+	if (skillsChanged || visChanged) {
+		if (adapter.setSkillConfig) {
+			await adapter.setSkillConfig({ skills: [...to.skills], visibleSkills: [...to.visibleSkills] });
+			if (skillsChanged) applied.push("skills");
+			if (visChanged) applied.push("visibleSkills");
+			rollbacks?.push(() => adapter.setSkillConfig?.({ skills: [...from.skills], visibleSkills: [...from.visibleSkills] }));
+		} else {
+			if (skillsChanged) skipped?.push("skills");
+			if (visChanged) skipped?.push("visibleSkills");
+		}
+	}
+
+	await applySingle("tools", !listsEqual(from.tools, to.tools), adapter.setTools, [...to.tools], [...from.tools]);
+	await applySingle("mcpServers", !listsEqual(from.mcpServers, to.mcpServers), adapter.setMcpServers, [...to.mcpServers], [...from.mcpServers]);
+}
+
 export class InPlacePresetManager {
 	private baseline: PresetSessionSnapshot | null = null;
 	private appliedPresetName: string | null = null;
@@ -369,11 +332,7 @@ export class InPlacePresetManager {
 	}
 
 	getBaseline(): PresetSessionSnapshot | null {
-		if (!this.baseline) return null;
-		return {
-			capturedAt: this.baseline.capturedAt,
-			state: cloneState(this.baseline.state),
-		};
+		return this.baseline ? { capturedAt: this.baseline.capturedAt, state: cloneState(this.baseline.state) } : null;
 	}
 
 	getActivePresetName(): string | null {
@@ -392,365 +351,163 @@ export class InPlacePresetManager {
 		return [...this.history];
 	}
 
+	private async withLock<T>(fn: () => Promise<T>): Promise<T> {
+		this.inFlight = true;
+		try {
+			return await fn();
+		} finally {
+			this.inFlight = false;
+		}
+	}
+
 	async apply(
 		preset: ApplicablePreset,
 		adapter: PresetSessionAdapter,
 		modelOptions?: readonly PresetModelOption[],
 	): Promise<PresetApplyResult> {
 		if (this.inFlight) {
-			const emptyState: PresetSessionState = {
-				model: "",
-				thinking: preset.thinking,
-				skills: [],
-				visibleSkills: [],
-				tools: [],
-				mcpServers: [],
-			};
 			return {
 				ok: false,
 				presetName: preset.name,
-				impact: analyzePresetApplyImpact(emptyState, preset, modelOptions),
+				impact: analyzePresetApplyImpact(EMPTY_STATE(preset.thinking), preset, modelOptions),
 				appliedFields: [],
 				baselineCaptured: false,
 				error: "Another preset apply or revert operation is already in progress.",
 			};
 		}
 
-		this.inFlight = true;
-		let capturedBaselineNow = false;
-		const appliedFields: PresetFieldKey[] = [];
-		const skippedFields: PresetFieldKey[] = [];
-		const rollbacks: Array<() => Promise<void> | void> = [];
-		let impact: PresetApplyImpact | undefined;
+		return this.withLock(async () => {
+			let capturedBaselineNow = false;
+			const appliedFields: PresetFieldKey[] = [];
+			const skippedFields: PresetFieldKey[] = [];
+			const rollbacks: Array<() => Promise<void> | void> = [];
+			let impact: PresetApplyImpact | undefined;
 
-		try {
-			const before = cloneState(await adapter.getCurrentState());
-			impact = analyzePresetApplyImpact(before, preset, modelOptions);
-			capturedBaselineNow = this.baseline === null;
-			if (capturedBaselineNow) {
-				this.baseline = {
-					capturedAt: Date.now(),
-					state: cloneState(before),
+			try {
+				const before = cloneState(await adapter.getCurrentState());
+				impact = analyzePresetApplyImpact(before, preset, modelOptions);
+				capturedBaselineNow = this.baseline === null;
+				if (capturedBaselineNow) this.baseline = { capturedAt: Date.now(), state: cloneState(before) };
+
+				const syncFrom = { ...before, model: impact.diffs.model.changed ? before.model : impact.effectiveState.model };
+				await syncStateToAdapter(syncFrom, impact.effectiveState, adapter, appliedFields, skippedFields, rollbacks);
+				if (skippedFields.length > 0) {
+					impact.warnings.push(`Skipped unsupported session setter(s): ${skippedFields.join(", ")}.`);
+				}
+
+				this.appliedPresetName = preset.name;
+				this.appliedAt = Date.now();
+				this.lastImpact = impact;
+				this.history.push(preset.name);
+				if (this.history.length > MAX_HISTORY_ENTRIES) {
+					this.history.splice(0, this.history.length - MAX_HISTORY_ENTRIES);
+				}
+
+				return { ok: true, presetName: preset.name, impact, appliedFields, baselineCaptured: capturedBaselineNow };
+			} catch (err) {
+				const rollbackErrors: string[] = [];
+				for (let i = rollbacks.length - 1; i >= 0; i--) {
+					try {
+						await rollbacks[i]!();
+					} catch (rbErr) {
+						rollbackErrors.push(rbErr instanceof Error ? rbErr.message : String(rbErr));
+					}
+				}
+				const rolledBack = rollbackErrors.length === 0;
+				if (capturedBaselineNow && rolledBack) this.baseline = null;
+				return {
+					ok: false,
+					presetName: preset.name,
+					impact: impact ?? analyzePresetApplyImpact(EMPTY_STATE(preset.thinking), preset, modelOptions),
+					appliedFields: [],
+					baselineCaptured: capturedBaselineNow && !rolledBack,
+					rolledBack,
+					rollbackErrors: rollbackErrors.length > 0 ? rollbackErrors : undefined,
+					error: err instanceof Error ? err.message : String(err),
 				};
 			}
-
-			if (impact.diffs.model.changed) {
-				if (adapter.setModel) {
-					await adapter.setModel(impact.effectiveState.model);
-					appliedFields.push("model");
-					rollbacks.push(() => adapter.setModel?.(before.model));
-				} else {
-					skippedFields.push("model");
-				}
-			}
-
-			if (impact.diffs.thinking.changed) {
-				if (adapter.setThinking) {
-					await adapter.setThinking(impact.effectiveState.thinking);
-					appliedFields.push("thinking");
-					rollbacks.push(() => adapter.setThinking?.(before.thinking));
-				} else {
-					skippedFields.push("thinking");
-				}
-			}
-
-			if (impact.diffs.systemPrompt.changed) {
-				if (adapter.setSystemPromptOverride) {
-					await adapter.setSystemPromptOverride(impact.effectiveState.systemPrompt);
-					appliedFields.push("systemPrompt");
-					rollbacks.push(() => adapter.setSystemPromptOverride?.(before.systemPrompt));
-				} else {
-					skippedFields.push("systemPrompt");
-				}
-			}
-
-			if (impact.diffs.skills.changed || impact.diffs.visibleSkills.changed) {
-				if (adapter.setSkillConfig) {
-					await adapter.setSkillConfig({
-						skills: [...impact.effectiveState.skills],
-						visibleSkills: [...impact.effectiveState.visibleSkills],
-					});
-					if (impact.diffs.skills.changed) appliedFields.push("skills");
-					if (impact.diffs.visibleSkills.changed) appliedFields.push("visibleSkills");
-					rollbacks.push(() =>
-						adapter.setSkillConfig?.({
-							skills: [...before.skills],
-							visibleSkills: [...before.visibleSkills],
-						}),
-					);
-				} else {
-					if (impact.diffs.skills.changed) skippedFields.push("skills");
-					if (impact.diffs.visibleSkills.changed) skippedFields.push("visibleSkills");
-				}
-			}
-
-			if (impact.diffs.tools.changed) {
-				if (adapter.setTools) {
-					await adapter.setTools([...impact.effectiveState.tools]);
-					appliedFields.push("tools");
-					rollbacks.push(() => adapter.setTools?.([...before.tools]));
-				} else {
-					skippedFields.push("tools");
-				}
-			}
-
-			if (impact.diffs.mcpServers.changed) {
-				if (adapter.setMcpServers) {
-					await adapter.setMcpServers([...impact.effectiveState.mcpServers]);
-					appliedFields.push("mcpServers");
-					rollbacks.push(() => adapter.setMcpServers?.([...before.mcpServers]));
-				} else {
-					skippedFields.push("mcpServers");
-				}
-			}
-
-			if (skippedFields.length > 0) {
-				impact.warnings.push(
-					`Skipped unsupported session setter(s): ${skippedFields.join(", ")}.`,
-				);
-			}
-
-			this.appliedPresetName = preset.name;
-			this.appliedAt = Date.now();
-			this.lastImpact = impact;
-			this.history.push(preset.name);
-
-			return {
-				ok: true,
-				presetName: preset.name,
-				impact,
-				appliedFields,
-				baselineCaptured: capturedBaselineNow,
-			};
-		} catch (err) {
-			const rollbackErrors: string[] = [];
-			for (let i = rollbacks.length - 1; i >= 0; i--) {
-				try {
-					await rollbacks[i]!();
-				} catch (rbErr) {
-					rollbackErrors.push(rbErr instanceof Error ? rbErr.message : String(rbErr));
-				}
-			}
-			const rolledBack = rollbackErrors.length === 0;
-			if (capturedBaselineNow && rolledBack) {
-				this.baseline = null;
-			}
-			const message = err instanceof Error ? err.message : String(err);
-			const fallbackImpact =
-				impact ??
-				analyzePresetApplyImpact(
-					{
-						model: "",
-						thinking: preset.thinking,
-						skills: [],
-						visibleSkills: [],
-						tools: [],
-						mcpServers: [],
-					},
-					preset,
-					modelOptions,
-				);
-			return {
-				ok: false,
-				presetName: preset.name,
-				impact: fallbackImpact,
-				appliedFields: [],
-				baselineCaptured: capturedBaselineNow && !rolledBack,
-				rolledBack,
-				rollbackErrors: rollbackErrors.length > 0 ? rollbackErrors : undefined,
-				error: message,
-			};
-		} finally {
-			this.inFlight = false;
-		}
+		});
 	}
 
 	async revert(adapter: PresetSessionAdapter): Promise<PresetRevertResult> {
 		if (this.inFlight) {
-			return {
-				ok: false,
-				restoredFields: [],
-				error: "Another preset apply or revert operation is already in progress.",
-			};
+			return { ok: false, restoredFields: [], error: "Another preset apply or revert operation is already in progress." };
 		}
 		if (!this.baseline) {
-			return {
-				ok: false,
-				restoredFields: [],
-				error: "No active preset override to revert.",
-			};
+			return { ok: false, restoredFields: [], error: "No active preset override to revert." };
 		}
 
-		this.inFlight = true;
-		const target = cloneState(this.baseline.state);
-		const restoredFields: PresetFieldKey[] = [];
-
-		try {
-			const current = cloneState(await adapter.getCurrentState());
-			if (current.model !== target.model && adapter.setModel) {
-				await adapter.setModel(target.model);
-				restoredFields.push("model");
+		return this.withLock(async () => {
+			const target = cloneState(this.baseline!.state);
+			const restoredFields: PresetFieldKey[] = [];
+			try {
+				const current = cloneState(await adapter.getCurrentState());
+				await syncStateToAdapter(current, target, adapter, restoredFields);
+				const revertedFromPreset = this.appliedPresetName ?? undefined;
+				this.baseline = null;
+				this.appliedPresetName = null;
+				this.appliedAt = null;
+				this.lastImpact = null;
+				this.history = [];
+				return { ok: true, revertedFromPreset, restoredState: target, restoredFields };
+			} catch (err) {
+				return {
+					ok: false,
+					revertedFromPreset: this.appliedPresetName ?? undefined,
+					restoredFields,
+					error: err instanceof Error ? err.message : String(err),
+				};
 			}
-			if (current.thinking !== target.thinking && adapter.setThinking) {
-				await adapter.setThinking(target.thinking);
-				restoredFields.push("thinking");
-			}
-			if (current.systemPrompt !== target.systemPrompt && adapter.setSystemPromptOverride) {
-				await adapter.setSystemPromptOverride(target.systemPrompt);
-				restoredFields.push("systemPrompt");
-			}
-			const skillsDiff = !listsEqual(current.skills, target.skills);
-			const visibleDiff = !listsEqual(current.visibleSkills, target.visibleSkills);
-			if ((skillsDiff || visibleDiff) && adapter.setSkillConfig) {
-				await adapter.setSkillConfig({
-					skills: [...target.skills],
-					visibleSkills: [...target.visibleSkills],
-				});
-				if (skillsDiff) restoredFields.push("skills");
-				if (visibleDiff) restoredFields.push("visibleSkills");
-			}
-			if (!listsEqual(current.tools, target.tools) && adapter.setTools) {
-				await adapter.setTools([...target.tools]);
-				restoredFields.push("tools");
-			}
-			if (!listsEqual(current.mcpServers, target.mcpServers) && adapter.setMcpServers) {
-				await adapter.setMcpServers([...target.mcpServers]);
-				restoredFields.push("mcpServers");
-			}
-
-			const revertedFromPreset = this.appliedPresetName ?? undefined;
-			this.baseline = null;
-			this.appliedPresetName = null;
-			this.appliedAt = null;
-			this.lastImpact = null;
-			this.history = [];
-
-			return {
-				ok: true,
-				revertedFromPreset,
-				restoredState: target,
-				restoredFields,
-			};
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			return {
-				ok: false,
-				revertedFromPreset: this.appliedPresetName ?? undefined,
-				restoredFields,
-				error: message,
-			};
-		} finally {
-			this.inFlight = false;
-		}
+		});
 	}
 }
 
-/**
- * Parse `/apply-preset` and `/preset-apply` slash commands.
- */
 export function parseApplyPresetCommand(input: string): ApplyPresetCommand | null {
-	const trimmed = input.trim();
-	const match = /^\/(?:apply-preset|preset-apply)(?:\s+(.*))?$/i.exec(trimmed);
+	const match = /^\/(?:apply-preset|preset-apply)(?:\s+(.*))?$/i.exec(input.trim());
 	if (!match) return null;
 	const rest = (match[1] ?? "").trim();
-	if (!rest) {
-		return { kind: "picker" };
-	}
+	if (!rest) return { kind: "picker" };
 	const firstToken = rest.split(/\s+/)[0] ?? "";
 	const lower = firstToken.toLowerCase();
-	if (lower === "--revert" || lower === "revert") {
-		return { kind: "revert" };
-	}
-	if (firstToken.startsWith("-")) {
-		return null;
-	}
-	const cleaned = firstToken.startsWith("@") ? firstToken.slice(1) : firstToken;
-	const slug = normalizePresetSlug(cleaned);
-	if (!slug || !PRESET_NAME_RE.test(slug)) {
-		return null;
-	}
-	return { kind: "apply", presetName: slug };
+	if (lower === "--revert" || lower === "revert") return { kind: "revert" };
+	if (firstToken.startsWith("-")) return null;
+	const slug = normalizePresetSlug(firstToken.startsWith("@") ? firstToken.slice(1) : firstToken);
+	return slug && PRESET_NAME_RE.test(slug) ? { kind: "apply", presetName: slug } : null;
 }
 
-function isRevertResult(
-	result: PresetApplyResult | PresetRevertResult,
-): result is PresetRevertResult {
-	return "restoredFields" in result;
-}
-
-/**
- * Format user-facing status/toast feedback for apply or revert results.
- */
 export function formatApplyPresetFeedback(result: PresetApplyResult | PresetRevertResult): string {
 	const g = getGlyphs();
-	if (isRevertResult(result)) {
-		if (!result.ok) {
-			return `${g.cross} Preset revert failed: ${result.error ?? "unknown error"}`;
-		}
+	if ("restoredFields" in result) {
+		if (!result.ok) return `${g.cross} Preset revert failed: ${result.error ?? "unknown error"}`;
 		const fromLabel = result.revertedFromPreset ? `@${result.revertedFromPreset}` : "preset";
-		const fieldsSummary =
-			result.restoredFields.length > 0
-				? ` (restored: ${result.restoredFields.join(", ")})`
-				: " (already at baseline)";
-		return `${g.check} Reverted ${fromLabel} to original session state${fieldsSummary}`;
+		const fields = result.restoredFields.length > 0 ? ` (restored: ${result.restoredFields.join(", ")})` : " (already at baseline)";
+		return `${g.check} Reverted ${fromLabel} to original session state${fields}`;
 	}
-
 	if (!result.ok) {
-		const rb =
-			result.rolledBack === true
-				? " (rolled back)"
-				: result.rolledBack === false
-					? " (rollback failed)"
-					: "";
+		const rb = result.rolledBack === true ? " (rolled back)" : result.rolledBack === false ? " (rollback failed)" : "";
 		return `${g.cross} Failed to apply @${result.presetName}${rb}: ${result.error ?? "unknown error"}`;
 	}
-
-	if (!result.impact.hasChanges) {
-		return `${g.check} Preset @${result.presetName} active (no session changes needed)`;
-	}
-
+	if (!result.impact.hasChanges) return `${g.check} Preset @${result.presetName} active (no session changes needed)`;
 	const fields = result.appliedFields.length > 0 ? result.appliedFields.join(", ") : "none applied";
-	const cacheTag =
-		result.impact.cacheImpact === "bust"
-			? " · cache: bust"
-			: result.impact.cacheImpact === "partial"
-				? " · cache: partial"
-				: "";
-	const warnTag =
-		result.impact.warnings.length > 0 ? ` · ${result.impact.warnings[0]}` : "";
+	const cacheTag = result.impact.cacheImpact !== "none" ? ` · cache: ${result.impact.cacheImpact}` : "";
+	const warnTag = result.impact.warnings.length > 0 ? ` · ${result.impact.warnings[0]}` : "";
 	return `${g.check} Applied @${result.presetName} (${fields})${cacheTag}${warnTag}`;
 }
 
-/**
- * Format a compact adaptive-ANSI status-bar badge for the currently active preset.
- * Returns an empty string when no preset override is active.
- */
 export function formatActivePresetBadge(manager: InPlacePresetManager): string {
 	const name = manager.getActivePresetName();
-	if (!name) return "";
-	const g = getGlyphs();
-	return paint(`${g.diamond} preset:@${name}`, PALETTE.accent, PALETTE.bold);
+	return name ? paint(`${getGlyphs().diamond} preset:@${name}`, PALETTE.accent, PALETTE.bold) : "";
 }
 
-function sanitizeInline(text: string): string {
-	return stripForcedBg(sanitizeTerminalLine(text.replace(/[\r\n]+/g, " ")));
-}
+const sanitizeInline = (text: string): string => stripForcedBg(sanitizeTerminalLine(text.replace(/[\r\n]+/g, " ")));
 
 function formatDiffValue(val: unknown): string {
 	if (val === undefined || val === "") return "(none)";
-	if (Array.isArray(val)) {
-		if (val.length === 0) return "(inherit)";
-		const joined = sanitizeInline(val.map((item) => String(item)).join(", "));
-		return joined.length > 36 ? `${joined.slice(0, 35)}…` : joined;
-	}
-	const s = sanitizeInline(String(val));
+	if (Array.isArray(val) && val.length === 0) return "(inherit)";
+	const s = sanitizeInline(Array.isArray(val) ? val.map(String).join(", ") : String(val));
 	return s.length > 36 ? `${s.slice(0, 35)}…` : s;
 }
 
-/**
- * Render an adaptive-ANSI confirmation box for applying a preset in-place.
- * Uses zero forced RGB backgrounds.
- */
 export function renderApplyPresetConfirmBox(
 	preset: ApplicablePreset,
 	impact: PresetApplyImpact,
@@ -760,106 +517,61 @@ export function renderApplyPresetConfirmBox(
 	const safeW = Math.floor(width);
 	const safeH = Math.floor(height);
 	if (safeW <= 0 || safeH <= 0) return [];
-
 	const g = getGlyphs();
 	const boxW = Math.max(4, safeW);
 	const boxH = Math.max(2, safeH);
 	const innerW = Math.max(0, boxW - 2);
-	const lines: string[] = [];
-
-	// Cache impact banner
-	const cacheColor =
+	const [cacheColor, cacheLabel] =
 		impact.cacheImpact === "bust"
-			? PALETTE.danger
+			? [PALETTE.danger, "CACHE BUST"]
 			: impact.cacheImpact === "partial"
-				? PALETTE.accent
-				: PALETTE.success;
-	const cacheLabel =
-		impact.cacheImpact === "bust"
-			? "CACHE BUST"
-			: impact.cacheImpact === "partial"
-				? "CACHE PARTIAL"
-				: "CACHE SAFE";
+				? [PALETTE.accent, "CACHE PARTIAL"]
+				: [PALETTE.success, "CACHE SAFE"];
 
-	lines.push(
-		padRight(
-			`${paint(`${g.diamond} ${cacheLabel}`, cacheColor, PALETTE.bold)} ${paint(
-				impact.hasChanges
-					? `${impact.changedFields.length} field(s) will change`
-					: "No session fields will change",
-				PALETTE.inkMuted,
-			)}`,
+	const lines: string[] = [
+		fitCell(
+			`${paint(`${g.diamond} ${cacheLabel}`, cacheColor, PALETTE.bold)} ${paint(impact.hasChanges ? `${impact.changedFields.length} field(s) will change` : "No session fields will change", PALETTE.inkMuted)}`,
 			innerW,
 		),
-	);
-
-	for (const reason of impact.cacheReasons) {
-		lines.push(padRight(paint(`  ${g.caretRight} ${sanitizeInline(reason)}`, cacheColor), innerW));
-	}
-
-	for (const warning of impact.warnings) {
-		lines.push(padRight(paint(`  ! ${sanitizeInline(warning)}`, PALETTE.accent), innerW));
-	}
-
-	lines.push(padRight(paint(g.dashRule.repeat(Math.min(innerW, 48)), PALETTE.dim), innerW));
-
-	// Field diffs
-	const orderedKeys: PresetFieldKey[] = [
-		"model",
-		"thinking",
-		"systemPrompt",
-		"skills",
-		"visibleSkills",
-		"tools",
-		"mcpServers",
+		...impact.cacheReasons.map((r) => fitCell(paint(`  ${g.caretRight} ${sanitizeInline(r)}`, cacheColor), innerW)),
+		...impact.warnings.map((w) => fitCell(paint(`  ! ${sanitizeInline(w)}`, PALETTE.accent), innerW)),
+		fitCell(paint(g.dashRule.repeat(Math.min(innerW, 48)), PALETTE.dim), innerW),
 	];
-	let renderedDiffs = 0;
-	for (const key of orderedKeys) {
-		const diff = impact.diffs[key];
-		if (!diff.changed) continue;
-		renderedDiffs++;
-		const fromStr = formatDiffValue(diff.from);
-		const toStr = formatDiffValue(diff.to);
-		const noteStr = diff.note ? paint(` (${sanitizeInline(diff.note)})`, PALETTE.accent) : "";
-		lines.push(
-			padRight(
-				`${paint(key, PALETTE.info, PALETTE.bold)}: ${paint(fromStr, PALETTE.inkMuted)} ${g.arrowRight} ${paint(toStr, PALETTE.bold)}${noteStr}`,
-				innerW,
-			),
-		);
-	}
-	if (renderedDiffs === 0) {
-		lines.push(padRight(paint("All preset fields match the current session.", PALETTE.inkMuted), innerW));
+
+	const changed = ORDERED_FIELDS.filter((k) => impact.diffs[k].changed);
+	if (changed.length === 0) {
+		lines.push(fitCell(paint("All preset fields match the current session.", PALETTE.inkMuted), innerW));
+	} else {
+		for (const key of changed) {
+			const diff = impact.diffs[key];
+			const noteStr = diff.note ? paint(` (${sanitizeInline(diff.note)})`, PALETTE.accent) : "";
+			lines.push(
+				fitCell(
+					`${paint(key, PALETTE.info, PALETTE.bold)}: ${paint(formatDiffValue(diff.from), PALETTE.inkMuted)} ${g.arrowRight} ${paint(formatDiffValue(diff.to), PALETTE.bold)}${noteStr}`,
+					innerW,
+				),
+			);
+		}
 	}
 
-	// Reserve last line for keybinding footer when height allows
 	const bodyHeight = Math.max(0, boxH - 2);
 	const contentLines: string[] = [];
 	if (bodyHeight > 0) {
-		const footer = padRight(
-			paint("[Enter] Apply · [r] Revert · [Esc] Cancel", PALETTE.inkMuted),
-			innerW,
-		);
 		const maxContent = Math.max(0, bodyHeight - 1);
 		contentLines.push(...lines.slice(0, maxContent));
-		while (contentLines.length < maxContent) {
-			contentLines.push(padRight("", innerW));
-		}
-		contentLines.push(footer);
+		while (contentLines.length < maxContent) contentLines.push(fitCell("", innerW));
+		contentLines.push(fitCell(paint("[Enter] Apply · [r] Revert · [Esc] Cancel", PALETTE.inkMuted), innerW));
 	}
 
-	const safePresetName = sanitizeInline(preset.name);
-	const rendered = renderBoxPane({
-		title: `Apply Preset @${safePresetName}`,
+	return renderBoxPane({
+		title: `Apply Preset @${sanitizeInline(preset.name)}`,
 		rightLabel: cacheLabel,
 		width: boxW,
 		height: boxH,
 		focused: true,
 		borderColor: impact.cacheImpact === "bust" ? PALETTE.danger : PALETTE.accent,
 		lines: contentLines,
-	});
-
-	return rendered
+	})
 		.slice(0, safeH)
 		.map((line) => stripForcedBg(sanitizeTerminalLine(line)));
 }
