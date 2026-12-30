@@ -23,11 +23,6 @@ export interface VerticalScrollCounts {
 	lowerKCount: number;
 }
 
-/**
- * Extracts single-line (`j`/`k`/arrows) and full-page (`Shift+J`/`Shift+K`) scroll repeat
- * counts across legacy UTF-8, Kitty CSI-u (Alacritty/Ghostty/Kitty), and modifyOtherKeys.
- * Checks Shift+J/K before lowercase j/k because Kitty `\x1b[106;2u` decodes printable as `"j"`.
- */
 export function getVerticalScrollCounts(
 	data: string,
 	ch: string | undefined,
