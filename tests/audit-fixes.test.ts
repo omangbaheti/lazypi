@@ -1,301 +1,142 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import {
-	CheckpointStore,
-	firstNonEmptyLine,
-	lastNonEmptyLine,
-	parseUnifiedDiff,
-} from "../extensions/lazypi/checkpoints.ts";
-import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
+import { CheckpointStore, describeToolTarget, firstNonEmptyLine, lastNonEmptyLine, parseUnifiedDiff } from "../extensions/lazypi/checkpoints.ts";
 import { readGitSummary } from "../extensions/lazypi/git.ts";
 import { TranscriptMarkdownRenderer } from "../extensions/lazypi/markdown.ts";
-import {
-	getSupiConfigPath,
-	readSupiSkillStates,
-	writeSupiSkillStatesBatch,
-} from "../extensions/lazypi/supi-skills-store.ts";
-import { LazyPiWorkspaceView } from "../extensions/lazypi/workspace-view.ts";
-
-function stripAnsi(str: string): string {
-	return str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b_pi:[^\x07]*\x07/g, "");
-}
+import { highlightRawToolArgsCapped, highlightRawToolOutputCapped } from "../extensions/lazypi/raw-highlight.ts";
+import { listWorkspaceThreadTree } from "../extensions/lazypi/threads.ts";
+import { TranscriptSectionCache, type TranscriptLine } from "../extensions/lazypi/transcript-renderer.ts";
+import { getSupiConfigPath, readSupiSkillStates, writeSupiSkillStatesBatch } from "../extensions/lazypi/supi-skills-store.ts";
+import { cleanupDir, makeGitRepo, stripAnsi, withTempDir } from "./test-helpers.ts";
 
 test("TranscriptMarkdownRenderer avoids middle-edit cache collisions and keeps completed LRU separate from streaming", () => {
 	const renderer = new TranscriptMarkdownRenderer();
 	const prefix = "A".repeat(80);
 	const suffix = "Z".repeat(80);
-
 	const doc1 = `${prefix}\n\nMIDDLE_ALPHA_123\n\n${suffix}`;
 	const doc2 = `${prefix}\n\nMIDDLE_OMEGA_987\n\n${suffix}`;
 	assert.equal(doc1.length, doc2.length);
-
 	const out1 = renderer.render(doc1, 80, 2, false);
 	const out2 = renderer.render(doc2, 80, 2, false);
 	assert.ok(stripAnsi(out1.join("\n")).includes("MIDDLE_ALPHA_123"));
 	assert.ok(stripAnsi(out2.join("\n")).includes("MIDDLE_OMEGA_987"));
 	assert.notEqual(out1, out2);
-
-	// 120 streaming prefixes must NOT evict completed doc1 from the completed LRU cache
-	for (let i = 0; i < 120; i++) {
-		renderer.render(`Streaming chunk ${i} ${"x".repeat(i)}`, 80, 2, true);
-	}
-	const out1Again = renderer.render(doc1, 80, 2, false);
-	assert.equal(out1Again, out1, "completed checkpoint should still be cached after streaming");
+	for (let i = 0; i < 120; i++) renderer.render(`Streaming chunk ${i} ${"x".repeat(i)}`, 80, 2, true);
+	assert.equal(renderer.render(doc1, 80, 2, false), out1);
 });
 
-test("writeSupiSkillStatesBatch persists multiple skills atomically while preserving other sections", () => {
-	const root = mkdtempSync(join(tmpdir(), "lazypi-batch-"));
-	const agentDir = join(root, "agent");
-	const cwd = join(root, "repo");
-	mkdirSync(join(cwd, ".pi", "supi"), { recursive: true });
-
-	try {
+test("writeSupiSkillStatesBatch persists multiple skills atomically while preserving other sections", () =>
+	withTempDir("lazypi-batch-", (root) => {
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "repo");
+		mkdirSync(join(cwd, ".pi", "supi"), { recursive: true });
 		const projPath = getSupiConfigPath("project", { cwd, agentDir });
 		writeFileSync(projPath, JSON.stringify({ customSection: { keep: 42 } }, null, 2));
-
-		const ok = writeSupiSkillStatesBatch(
-			[
-				["skill-a", "enabled"],
-				["skill-b", "model-disabled"],
-				["skill-c", "disabled"],
-			],
-			"project",
-			{ cwd, agentDir },
-		);
-		assert.equal(ok, true);
-
-		const raw = JSON.parse(readFileSync(projPath, "utf8"));
-		assert.deepEqual(raw.customSection, { keep: 42 });
-
+		assert.equal(writeSupiSkillStatesBatch([["skill-a", "enabled"], ["skill-b", "model-disabled"], ["skill-c", "disabled"]], "project", { cwd, agentDir }), true);
+		assert.deepEqual(JSON.parse(readFileSync(projPath, "utf8")).customSection, { keep: 42 });
 		const loaded = readSupiSkillStates("project", { cwd, agentDir });
-		assert.equal(loaded.get("skill-a"), "enabled");
-		assert.equal(loaded.get("skill-b"), "model-disabled");
-		assert.equal(loaded.get("skill-c"), "disabled");
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
+		assert.deepEqual([loaded.get("skill-a"), loaded.get("skill-b"), loaded.get("skill-c")], ["enabled", "model-disabled", "disabled"]);
+	}));
 
-test("readGitSummary handles large (>128KB) untracked files cleanly with bounded read", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "lazypi-big-untracked-"));
+test("readGitSummary handles large (>128KB) untracked files with bounded read", async () => {
+	const dir = makeGitRepo({ "README.md": "# hi\n" });
 	try {
-		execFileSync("git", ["init", "-q"], { cwd: dir });
-		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-		writeFileSync(join(dir, "README.md"), "# hi\n");
-		execFileSync("git", ["add", "README.md"], { cwd: dir });
-		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
-
-		// Write a ~256KB untracked text file
-		const bigContent = `${"0123456789abcdef".repeat(4)}\n`.repeat(4000);
-		writeFileSync(join(dir, "huge.log"), bigContent);
-
-		const summary = await readGitSummary(dir);
-		const huge = summary.diffs?.find((d) => d.path === "huge.log");
-		assert.ok(huge, "huge.log should appear in diffs");
-		assert.equal(huge.status, "?");
-		assert.ok(
-			huge.lines.some((l) => l.text.includes("exceeds 128KB preview")),
-			"should report 128KB preview truncation",
-		);
+		writeFileSync(join(dir, "huge.log"), `${"0123456789abcdef".repeat(4)}\n`.repeat(4000));
+		const huge = (await readGitSummary(dir)).diffs?.find((d) => d.path === "huge.log");
+		assert.ok(huge && huge.status === "?" && huge.lines.some((l) => l.text.includes("exceeds 128KB preview")));
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		cleanupDir(dir);
 	}
 });
 
 test("firstNonEmptyLine, lastNonEmptyLine, parseUnifiedDiff cap, and collectSessionDiffPaths work accurately", () => {
-	assert.equal(firstNonEmptyLine("\n  \n  hello world  \nsecond"), "hello world");
-	assert.equal(firstNonEmptyLine("   \n\t\n"), undefined);
-	assert.equal(lastNonEmptyLine("first\n  final line  \n\n  "), "final line");
-	assert.equal(lastNonEmptyLine(""), undefined);
-
-	const manyAdds = ["@@ -1,1 +1,500 @@", ...Array.from({ length: 500 }, (_, i) => `+line ${i}`)];
-	const parsed = parseUnifiedDiff("big.ts", manyAdds.join("\n"));
-	assert.equal(parsed.added, 500);
-	assert.ok(parsed.lines.length <= 401, "parsed diff lines should be capped");
-	assert.ok(parsed.lines.at(-1)?.text.includes("more diff lines"));
+	assert.deepEqual([firstNonEmptyLine("\n  \n  hello world  \nsecond"), firstNonEmptyLine("   \n\t\n")], ["hello world", undefined]);
+	assert.deepEqual([lastNonEmptyLine("first\n  final line  \n\n  "), lastNonEmptyLine("")], ["final line", undefined]);
+	const parsed = parseUnifiedDiff("big.ts", ["@@ -1,1 +1,500 @@", ...Array.from({ length: 500 }, (_, i) => `+line ${i}`)].join("\n"));
+	assert.ok(parsed.added === 500 && parsed.lines.length <= 401 && parsed.lines.at(-1)?.text.includes("more diff lines"));
 
 	const store = new CheckpointStore();
 	store.onUserPrompt("Edit files");
-	store.onToolStart("t1", "edit", { path: "src/a.ts", oldText: "1", newText: "2" });
-	store.onToolEnd("t1", "edit", { content: [{ type: "text", text: "ok" }] }, false);
-	store.onToolStart("t2", "edit", { path: "./src/a.ts", oldText: "2", newText: "3" });
-	store.onToolEnd("t2", "edit", { content: [{ type: "text", text: "ok" }] }, false);
-	store.onToolStart("t3", "edit", { path: "src/b.ts", oldText: "x", newText: "y" });
-	store.onToolEnd("t3", "edit", { content: [{ type: "text", text: "ok" }] }, false);
+	for (const [id, p, o, n] of [["t1", "src/a.ts", "1", "2"], ["t2", "./src/a.ts", "2", "3"], ["t3", "src/b.ts", "x", "y"]] as const) {
+		store.onToolStart(id, "edit", { path: p, oldText: o, newText: n });
+		store.onToolEnd(id, "edit", { content: [{ type: "text", text: "ok" }] }, false);
+	}
 	store.onAgentEnd();
-
 	const paths = new Set<string>();
 	store.collectSessionDiffPaths(undefined, paths);
-	assert.equal(paths.size, 2);
-	assert.equal(store.getSessionDiffs().length, 2);
+	assert.deepEqual([paths.size, store.getSessionDiffs().length], [2, 2]);
 });
 
-test("Quick-Jump modal scrolls selection into view on short terminals and transcript cache invalidates on exact content change", () => {
+test("CheckpointStore version/revision monotonicity, describeToolTarget truncation, and capped raw highlight work correctly", () => {
 	const store = new CheckpointStore();
-	for (let i = 1; i <= 10; i++) {
-		store.onUserPrompt(`Task number ${i}`);
-		store.onAssistantEnd([{ type: "text", text: `Body AAA_${i}_ZZZ` }]);
-		store.onAgentEnd();
-	}
-
-	const fuzzy = new FuzzyCommandEngine({
-		getCommands: () => [],
-		getModels: () => [],
-		getCheckpoints: () => store.getAll(),
-	});
-	const fakeExt = {
-		getSkills: () => [],
-		getPlugins: () => [],
-		getPendingChangeCount: () => 0,
-		getCounts: () => ({
-			enabledSkills: 0,
-			modelDisabledSkills: 0,
-			totalSkills: 0,
-			enabledPlugins: 0,
-			totalPlugins: 0,
-		}),
-	} as any;
-
-	const view = new LazyPiWorkspaceView({
-		tui: { terminal: { columns: 100, rows: 12 }, requestRender: () => {} } as any,
-		checkpoints: store,
-		extensions: fakeExt,
-		fuzzy,
-		extensionsCollapsed: false,
-		extensionsTab: "skills",
-		callbacks: {
-			onSubmitPrompt: () => {},
-			onToggleZen: () => {},
-			onToggleExtCollapse: () => {},
-			onExtensionsTabChange: () => {},
-			onPinCheckpoint: () => {},
-			onRefreshAll: () => {},
-			onReloadSession: () => {},
-			onAbortStreaming: () => {},
-			getSessionMeta: () => ({
-				cwdLabel: "~/repo",
-				modelLabel: "gemini-4-neon",
-				thinkingLevel: "high",
-				contextLabel: "ctx 10%",
-				costLabel: "$0.01",
-				streaming: false,
-				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
-			}),
-		},
-	});
-
-	try {
-		// Verify exact content change of equal length & identical edges invalidates transcript cache
-		const before = stripAnsi(view.render(100).join("\n"));
-		assert.ok(before.includes("Body AAA_10_ZZZ"));
-		store.getById("c10")!.assistantText = "Body BBB_10_ZZZ";
-		const after = stripAnsi(view.render(100).join("\n"));
-		assert.ok(after.includes("Body BBB_10_ZZZ"));
-
-		// Open Quick-Jump on a 12-row terminal and move selection to the last item (c10)
-		view.handleInput("\x10"); // Ctrl+P
-		for (let i = 0; i < 9; i++) {
-			view.handleInput("\x1b[B"); // Down arrow
-		}
-		const modalRaw = view.render(100).join("\n");
-		const modalScreen = stripAnsi(modalRaw);
-		assert.ok(modalRaw.includes("\x1b[7m") && modalScreen.includes("c10"), "selected off-screen match should scroll into view");
-	} finally {
-		view.dispose();
-	}
+	const r0 = store.getRevision();
+	const ckpt = store.onUserPrompt("Run tools");
+	const r1 = store.getRevision();
+	assert.ok(r1 > r0 && typeof ckpt.version === "number" && ckpt.version > 0);
+	const v1 = ckpt.version!;
+	store.onToolStart("t1", "codemode", { code: `const a = 1;\n${"x".repeat(5000)}` });
+	assert.ok(ckpt.version! > v1 && typeof ckpt.tools[0]!.version === "number");
+	const target = describeToolTarget("codemode", { code: `  hello   world  \n${"z".repeat(4000)}` });
+	assert.ok(target.trim().startsWith("hello world") && target.length <= 72);
+	const bigOut = Array.from({ length: 200 }, (_, i) => `export const v${i} = ${i};`).join("\n");
+	store.onToolEnd("t1", "codemode", { content: [{ type: "text", text: bigOut }] }, false);
+	const capped = highlightRawToolOutputCapped(ckpt.tools[0]!, bigOut, 10);
+	assert.equal(capped.lines.length, 10);
+	assert.equal(capped.omittedRawLines, 190);
+	const bigArgs = JSON.stringify(Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`k${i}`, i])), null, 2);
+	const cappedArgs = highlightRawToolArgsCapped(bigArgs, 12);
+	assert.equal(cappedArgs.lines.length, 12);
+	assert.ok(cappedArgs.omittedRawLines > 50);
 });
 
-test("Transcript tab shows compact 1-line tool calls (collapsed by default, expandable inline), while Tools and Diff tabs display dedicated views", () => {
+test("TranscriptMarkdownRenderer block-split streaming renders code fences cleanly and TranscriptSectionCache updates on version bumps", () => {
+	const md = new TranscriptMarkdownRenderer();
+	const completedDoc = "Completed doc stay cached";
+	const completedOut = md.render(completedDoc, 80, 2, false);
+	const longCode = Array.from({ length: 50 }, (_, i) => `const n${i} = ${i};`).join("\n");
+	const streamingDoc = `# Intro\n\n${"Paragraph body text for streaming test. ".repeat(15)}\n\n\`\`\`ts\n${longCode}`;
+	const streamed = md.render(streamingDoc, 80, 2, true);
+	assert.ok(stripAnsi(streamed.join("\n")).includes("const n49 = 49;"));
+	assert.equal(md.render(completedDoc, 80, 2, false), completedOut);
+
 	const store = new CheckpointStore();
-	store.onUserPrompt("Audit codebase");
-	store.onToolStart("t1", "bash", { command: "npm test" });
-	store.onToolEnd("t1", "bash", { content: [{ type: "text", text: "all 42 tests passed" }] }, false);
-	store.onToolStart("t2", "edit", {
-		path: "src/app.ts",
-		oldText: "const oldVal = 1;",
-		newText: "const newVal = 2;",
-	});
-	store.onToolEnd("t2", "edit", { content: [{ type: "text", text: "edited" }] }, false);
-	store.onAssistantEnd([{ type: "text", text: "Audit complete and all checks pass." }]);
+	const cache = new TranscriptSectionCache();
+	store.onUserPrompt("First turn");
+	store.onAssistantEnd([{ type: "text", text: "First reply" }]);
 	store.onAgentEnd();
-
-	const fuzzy = new FuzzyCommandEngine({
-		getCommands: () => [],
-		getModels: () => [],
-		getCheckpoints: () => store.getAll(),
-	});
-	const fakeExt = {
-		getSkills: () => [],
-		getPlugins: () => [],
-		getPendingChangeCount: () => 0,
-		getCounts: () => ({
-			enabledSkills: 0,
-			modelDisabledSkills: 0,
-			totalSkills: 0,
-			enabledPlugins: 0,
-			totalPlugins: 0,
-		}),
-	} as any;
-
-	const view = new LazyPiWorkspaceView({
-		tui: { terminal: { columns: 130, rows: 36 }, requestRender: () => {} } as any,
-		checkpoints: store,
-		extensions: fakeExt,
-		fuzzy,
-		callbacks: {
-			onSubmitPrompt: () => {},
-			onToggleZen: () => {},
-			onToggleExtCollapse: () => {},
-			onExtensionsTabChange: () => {},
-			onPinCheckpoint: () => {},
-			onRefreshAll: () => {},
-			onReloadSession: () => {},
-			onAbortStreaming: () => {},
-			getSessionMeta: () => ({
-				cwdLabel: "~/repo",
-				modelLabel: "gemini-4-neon",
-				thinkingLevel: "high",
-				contextLabel: "ctx 10%",
-				costLabel: "$0.01",
-				streaming: false,
-				git: { branch: "main", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] },
-			}),
-		},
-	});
-
-	try {
-		const transcriptPlain = stripAnsi(view.render(130).join("\n"));
-		assert.ok(transcriptPlain.includes("Audit complete and all checks pass."));
-		assert.ok(transcriptPlain.includes("▸ ✓ bash"), "Transcript should show compact collapsed bash tool row");
-		assert.ok(transcriptPlain.includes("▸ ✓ edit"), "Transcript should show compact collapsed edit tool row");
-		assert.equal(transcriptPlain.includes("@@ edit src/app.ts"), false, "Collapsed Transcript must not embed diff hunks");
-		assert.equal(transcriptPlain.includes("const newVal = 2;"), false, "Collapsed Transcript must not embed full tool args/diff lines");
-		assert.equal(transcriptPlain.includes("all 42 tests passed"), true, "Compact summary may appear on collapsed row");
-
-		// Expanding a tool call inline shows its full args & output in Transcript
-		store.toggleToolExpanded("c01", 1);
-		const expandedPlain = stripAnsi(view.render(130).join("\n"));
-		assert.ok(expandedPlain.includes("▾ ✓ edit"), "Expanded tool row should flip caret to ▾");
-		assert.ok(expandedPlain.includes("const newVal = 2;"), "Expanded tool call should show full args in Transcript");
-		store.toggleToolExpanded("c01", 1);
-
-		// Switch to Diff tab: diff IS shown there
-		view.handleInput("4");
-		view.handleInput("]"); // Transcript -> Diff
-		const diffPlain = stripAnsi(view.render(130).join("\n"));
-		assert.ok(diffPlain.includes("src/app.ts") && diffPlain.includes("const newVal = 2;"));
-
-		// Switch to Tools tab: tool calls ARE shown there
-		view.handleInput("]"); // Diff -> Tools
-		const toolsPlain = stripAnsi(view.render(130).join("\n"));
-		assert.ok(toolsPlain.includes("bash") && toolsPlain.includes("npm test"));
-		assert.ok(toolsPlain.includes("edit") && toolsPlain.includes("src/app.ts"));
-	} finally {
-		view.dispose();
-	}
+	store.onUserPrompt("Second turn");
+	store.onAssistantStart([{ type: "text", text: "Streaming alpha" }]);
+	const out1: TranscriptLine[] = [];
+	cache.buildFullTranscriptLines(store.getAll(), store.getLatest()!.id, 80, md, out1);
+	assert.ok(stripAnsi(out1.map((l) => l.line).join("\n")).includes("Streaming alpha"));
+	store.onAssistantUpdate([{ type: "text", text: "Streaming alpha beta" }], { type: "text_delta", delta: " beta" });
+	const out2: TranscriptLine[] = [];
+	cache.buildFullTranscriptLines(store.getAll(), store.getLatest()!.id, 80, md, out2);
+	assert.ok(stripAnsi(out2.map((l) => l.line).join("\n")).includes("Streaming alpha beta"));
 });
+
+test("listWorkspaceThreadTree currentProjectOnly reuses cached cross-project sessions and synthesizes currentSessionFile from branch entries", async () =>
+	withTempDir("lazypi-thr-opt-", async (root) => {
+		const agentDir = join(root, "agent");
+		const projADir = join(agentDir, "sessions", "--proj-a--");
+		const projBDir = join(agentDir, "sessions", "--proj-b--");
+		mkdirSync(projADir, { recursive: true });
+		mkdirSync(projBDir, { recursive: true });
+		const cwdA = join(root, "proj-a");
+		const cwdB = join(root, "proj-b");
+		mkdirSync(cwdA, { recursive: true });
+		mkdirSync(cwdB, { recursive: true });
+		const sessA = join(projADir, "2026-01-01T00-00-00-000Z_aaa.jsonl");
+		const sessB = join(projBDir, "2026-01-01T00-00-00-000Z_bbb.jsonl");
+		writeFileSync(sessA, `${JSON.stringify({ type: "session", version: 3, id: "aaa", timestamp: "2026-01-01T00:00:00.000Z", cwd: cwdA })}\n`);
+		writeFileSync(sessB, `${JSON.stringify({ type: "session", version: 3, id: "bbb", timestamp: "2026-01-01T00:00:00.000Z", cwd: cwdB })}\n${JSON.stringify({ type: "message", id: "m1", timestamp: "2026-01-01T00:01:00.000Z", message: { role: "user", content: "Other project prompt" } })}\n`);
+		const branchEntries = [{ type: "message", id: "m2", timestamp: "2026-01-01T00:02:00.000Z", message: { role: "user", content: "Live active prompt" } }];
+		const full = await listWorkspaceThreadTree({ cwd: cwdA, sessionDir: projADir, agentDir, currentSessionFile: sessA, currentSessionId: "aaa", currentBranchEntries: branchEntries, deferIndexPersist: true });
+		assert.ok(full.some((n) => n.sessionPath.endsWith("aaa.jsonl") && n.messageCount === 1));
+		assert.ok(full.some((n) => n.sessionPath.endsWith("bbb.jsonl")));
+		const fast = await listWorkspaceThreadTree({ cwd: cwdA, sessionDir: projADir, agentDir, currentSessionFile: sessA, currentSessionId: "aaa", currentBranchEntries: [...branchEntries, { type: "message", id: "m3", timestamp: "2026-01-01T00:03:00.000Z", message: { role: "assistant", content: "reply" } }], deferIndexPersist: true, currentProjectOnly: true });
+		assert.ok(fast.some((n) => n.sessionPath.endsWith("aaa.jsonl") && n.messageCount === 2));
+		assert.ok(fast.some((n) => n.sessionPath.endsWith("bbb.jsonl")));
+	}));

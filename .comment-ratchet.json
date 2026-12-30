@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Per-file ceiling of non-exempt comments. Omitted files have a ceiling of 0. Lower ceilings with `npm run lint:comments:ratchet` as comments are deleted.",
+  "files": {}
+}

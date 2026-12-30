@@ -1,0 +1,95 @@
+* WAIT test
+
+* TODO [#A] Cancel and await background refreshAll during session_shutdown :techdebt:lifecycle:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/index.ts:3533-3536, tests/mouse-and-streaming.test.ts:422, tests/skill-tags.test.ts:627-632
+  :END:
+  `setImmediate(() => void refreshAll(ctx))` launched during mount is neither cancelled nor awaited on `session_shutdown`, allowing background disk writes (such as recreating `sessions/`) to outlive shutdown and force best-effort retry cleanup workarounds in tests. Track an `AbortController` / pending promise and cancel + drain it in `session_shutdown`.
+
+* TODO [#A] Replace one-tick setTimeout mount and private TUI focus-theft guard :techdebt:tui:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/index.ts:3447-3538
+  :END:
+  LazyPi defers editor capture and overlay mount with `setTimeout(finishMount, 0)` and pokes an untyped private `getFocusedComponent()` method on `overlayTui` inside `onTerminalInput` to prevent `pi-open-tui` from stealing focus. Replace this timing race and private cast with a proper Pi host lifecycle/focus priority hook or deterministic mount coordination.
+
+* TODO [#B] Replace silent empty catch blocks with typed error handling and diagnostics :techdebt:errors:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/index.ts, extensions/lazypi/extensions-manager.ts, extensions/lazypi/threads.ts, extensions/lazypi/emacs-ipc.ts
+  :END:
+  Over 50 catch blocks across core modules silently swallow all exceptions (previously rationalized with `// ignore` / `// Best-effort`). Narrow each catch to expected error codes (e.g. `ENOENT`, `EPIPE`, `EACCES`, `SyntaxError`) and route unexpected failures to a structured debug logger or non-intrusive status warning.
+
+* TODO [#B] Surface async view-switcher errors instead of silently swallowing rejections :techdebt:errors:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/view-switcher.ts:580-589
+  :END:
+  Async view actions returned from `entry.run()` attach a no-op rejection handler that silently drops errors. Propagate or report rejections via an `onError` callback / toast notification so failed view launches are visible to the user without crashing the TUI.
+
+* TODO [#B] Fix wedged abort timeout and orphaned promises in ephemeral /btw sessions :techdebt:btw:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/btw-session.ts:408-433, 599-618
+  :END:
+  When `session.abort()` stalls, `btw-session.ts` races it against `ABORT_SETTLE_TIMEOUT_MS`, orphans the previous `promptPromise` with a silent `.catch(() => {})`, marks `sessionDirty`, and rebuilds a fresh in-memory `AgentSession`. Propagate `AbortSignal` cleanly through the session prompt/abort lifecycle so aborts settle promptly without leaking active streams.
+
+* TODO [#B] Remove untyped private ModelRegistry.runtime probe in btw-session :techdebt:btw:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/btw-session.ts:451-456
+  :END:
+  `btw-session.ts` casts `ctx.modelRegistry` to inspect a private `.runtime` field and silently falls back to `streamSimple` when absent (conflating unit-test mocks with production runtime states). Expose or inject an explicit capability check/factory instead of branching on private runtime internals.
+
+* TODO [#B] Replace truncated 200-char codemode arg path scraping in checkpoints :techdebt:checkpoints:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/checkpoints.ts:443-457
+  :END:
+  When Pi truncates `codemode` `details.calls[].args` at 200 chars, `checkpoints.ts` catches `JSON.parse` failure and regex-scrapes a file path to emit an empty 0-line diff stub. Use structured file-change metadata from tool results or rely exclusively on authoritative git tree snapshots instead of regex-parsing truncated JSON.
+
+* TODO [#B] Replace regex description scraping and synthetic getSuggestions probing in fuzzy-commands :techdebt:autocomplete:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/fuzzy-commands.ts:364-440, 517-602
+  :END:
+  Sub-command discovery falls back to brittle regex parsing of human-readable command descriptions and fires parallel synthetic `provider.getSuggestions(["/<cmd> "])` probes whenever another extension wraps `AutocompleteProvider`. Introduce a clean Pi host API or metadata convention to enumerate command sub-commands without synthetic probing or prose scraping.
+
+* TODO [#C] Remove obsolete ApplicablePreset forward-compat type alias :techdebt:cleanup:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/preset-apply.ts:6-10
+  :END:
+  `ApplicablePreset = SubagentPreset & { visibleSkills?: string[] }` was a temporary worktree-merge shim, but `SubagentPreset` in `extensions/lazypi/types.ts` already defines `visibleSkills`. Replace `ApplicablePreset` usages directly with `SubagentPreset`.
+
+* TODO [#C] Replace arbitrary token-drop compaction heuristic with explicit harness event :techdebt:compaction:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/index.ts:338-360
+  :END:
+  `detectHarnessCompactionDrop` guesses silent server/harness compaction (e.g. `agy acp`) via hardcoded thresholds (`>=50k` prev, `>=35%` drop, `>=25k` delta). Emit a structured compaction notification from bridged harnesses or make detection thresholds explicitly configurable and tied to provider capabilities.
+
+* TODO [#C] Disambiguate quota reset timestamps by header semantics instead of numeric magnitude :techdebt:quota:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/quota-tracker.ts:194-202
+  :END:
+  `parseResetTimestamp` guesses whether a numeric value is relative seconds (`< 1e7`), epoch seconds (`< 1e12`), or epoch ms (`>= 1e12`). Pass an explicit hint from the HTTP header name (e.g. `retry-after` = relative seconds vs `x-ratelimit-reset` = epoch) so edge values are never misinterpreted.
+
+* TODO [#C] Persist canonical projectRoot in thread metadata instead of matching deleted worktrees by basename :techdebt:threads:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/threads.ts:165-176
+  :END:
+  When a Herdr worktree is deleted, `resolveProjectRoot` falls back to matching `basename(candidate) === repoName`, which can mis-group threads when two repositories share the same directory basename. Persist the resolved canonical `projectRoot` in thread metadata when the thread is first observed.
+
+* TODO [#C] Deduplicate per-frame filteredExt calculation in workspace-view layout branches :techdebt:refactor:
+  :PROPERTIES:
+  :SOURCE: extensions/lazypi/workspace-view.ts:4670-4725
+  :END:
+  Both the 3-column and 2-column layout branches compute `filteredExt` identically before rendering side rails and the right rail. Hoist the shared calculation above the layout branch.
+
+* TODO [#C] Re-introduce Workflows (DAG templates, iteration loops, visual graph, Herdr execution) :feature:workflows:
+  :PROPERTIES:
+  :REMOVED_IN: 0df7808
+  :PRIOR_COMMIT: 494141a
+  :MODULES: extensions/lazypi/workflows.ts, extensions/lazypi/workflows-view.ts, extensions/lazypi/workflows-runtime.ts, extensions/lazypi/workflow-graph.ts, tests/workflows.test.ts
+  :END:
+  Removed visual workflow graph, template editor, autonomous iteration loops, Herdr pane workflow execution, `workflow://` thread nodes, and `/workflows` modal/slash command to simplify the workspace. If revived, pass an explicit `omitPrompt` option to `buildPiArgsForPreset` instead of slicing the last argv element.
+
+* TODO [#C] Re-introduce Remote Herdr session management over SSH :feature:remote:
+  :PROPERTIES:
+  :REMOVED_IN: 0df7808
+  :PRIOR_COMMIT: 494141a
+  :MODULES: extensions/lazypi/remote-herdr.ts, tests/remote-herdr.test.ts
+  :END:
+  Removed remote Herdr host polling (`~/.pi/agent/lazypi/remote-hosts.json`), SSH attach/spawn/steer session controls, remote thread nodes, and the `/remote` modal and view-switcher entry while keeping local Herdr pane management intact.

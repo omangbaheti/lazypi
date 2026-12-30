@@ -1,29 +1,14 @@
-import { readFileSync, statSync } from "node:fs";
-import {
-	describeAskUserTarget,
-	formatAskUserResult,
-	isAskUserQuestionTool,
-} from "./ask-user-question.ts";
-import {
-	PromptCacheTracker,
-	type CacheTurnResult,
-} from "./cache-telemetry.ts";
+import { statSync } from "node:fs";
+import { describeAskUserTarget, formatAskUserResult, isAskUserQuestionTool } from "./ask-user-question.ts";
+import { PromptCacheTracker, type CacheTurnResult } from "./cache-telemetry.ts";
+import { readTextFile } from "./fs-utils.ts";
 import { normalizeDiffPath } from "./git.ts";
 import { formatPromptForDisplay } from "./skill-tags.ts";
 import { normalizeLineEndings, normalizeWslPath } from "./terminal.ts";
 import type {
-	Checkpoint,
-	CheckpointFilter,
-	DiffHunkLine,
-	FileDiffRecord,
-	PromptCacheSummary,
-	PromptCacheUsage,
-	RawTimelineEntry,
-	SessionCheckpointDiffEntry,
-	SessionCheckpointEntry,
-	SessionPinEntry,
-	ToolCallRecord,
-	UserBashRecord,
+	AgentPingRecord, Checkpoint, CheckpointFilter, DiffHunkLine, FileDiffRecord, PromptCacheSummary,
+	PromptCacheUsage, RawTimelineEntry, SessionCheckpointDiffEntry, SessionCheckpointEntry,
+	SessionPinEntry, ToolCallRecord, UserBashRecord,
 } from "./types.ts";
 
 export const CHECKPOINT_ENTRY_TYPE = "lazypi:checkpoint";
@@ -33,54 +18,56 @@ export const UI_ENTRY_TYPE = "lazypi:ui";
 
 const MAX_PERSISTED_DIFF_FILES = 60;
 const MAX_PERSISTED_DIFF_LINES_PER_FILE = 320;
+const MAX_DIFF_LINES_PER_EDIT = 400;
+const EMPTY_CONTENT = { text: "", thinking: "", toolCalls: [] };
+type ToolArgs = { name: string; args: Record<string, unknown> };
+type ParsedContent = {
+	text: string;
+	thinking: string;
+	toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+};
+type CacheMeta = { model?: string; thinkingLevel?: string; timestamp?: number };
+
+const record = (value: unknown): Record<string, unknown> =>
+	value && typeof value === "object" ? value as Record<string, unknown> : {};
+const text = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
+const joinParagraphs = (left = "", right = ""): string => {
+	const a = left.trim(), b = right.trim();
+	return a && b ? `${a}\n\n${b}` : a || b;
+};
+const short = (value: string, max: number): string => value.length > max ? `${value.slice(0, max - 3)}…` : value;
 
 export function sanitizePersistedDiffs(diffs: readonly FileDiffRecord[]): FileDiffRecord[] {
 	return diffs.slice(0, MAX_PERSISTED_DIFF_FILES).map((d) => ({
-		path: d.path,
-		status: d.status,
-		source: "checkpoint",
-		checkpointId: d.checkpointId,
-		added: d.added,
-		removed: d.removed,
-		lines:
-			d.lines.length > MAX_PERSISTED_DIFF_LINES_PER_FILE
-				? [
-						...d.lines.slice(0, MAX_PERSISTED_DIFF_LINES_PER_FILE),
-						{
-							kind: "hunk" as const,
-							text: `@@ ... ${d.lines.length - MAX_PERSISTED_DIFF_LINES_PER_FILE} more lines truncated @@`,
-						},
-					]
-				: d.lines,
+		path: d.path, status: d.status, source: "checkpoint", checkpointId: d.checkpointId,
+		added: d.added, removed: d.removed,
+		lines: d.lines.length <= MAX_PERSISTED_DIFF_LINES_PER_FILE ? d.lines : [
+			...d.lines.slice(0, MAX_PERSISTED_DIFF_LINES_PER_FILE),
+			{ kind: "hunk", text: `@@ ... ${d.lines.length - MAX_PERSISTED_DIFF_LINES_PER_FILE} more lines truncated @@` },
+		],
 	}));
 }
 
-const MAX_DIFF_LINES_PER_EDIT = 400;
-
-/** O(line-length) scan for the first non-whitespace line without splitting the full string. */
-export function firstNonEmptyLine(text: string): string | undefined {
-	let start = 0;
-	const len = text.length;
-	while (start < len) {
-		const nl = text.indexOf("\n", start);
-		const end = nl === -1 ? len : nl;
-		const trimmed = text.slice(start, end).trim();
+export function firstNonEmptyLine(value: string): string | undefined {
+	let pos = 0;
+	const len = value.length;
+	while (pos < len) {
+		let nl = value.indexOf("\n", pos);
+		if (nl < 0) nl = len;
+		const trimmed = value.slice(pos, nl).trim();
 		if (trimmed.length > 0) return trimmed;
-		if (nl === -1) break;
-		start = nl + 1;
+		pos = nl + 1;
 	}
 	return undefined;
 }
 
-/** O(line-length) reverse scan for the last non-whitespace line without splitting the full string. */
-export function lastNonEmptyLine(text: string): string | undefined {
-	let end = text.length;
+export function lastNonEmptyLine(value: string): string | undefined {
+	let end = value.length;
 	while (end > 0) {
-		const nl = text.lastIndexOf("\n", end - 1);
-		const start = nl === -1 ? 0 : nl + 1;
-		const trimmed = text.slice(start, end).trim();
+		const nl = value.lastIndexOf("\n", end - 1);
+		const trimmed = value.slice(nl + 1, end).trim();
 		if (trimmed.length > 0) return trimmed;
-		if (nl === -1) break;
+		if (nl < 0) break;
 		end = nl;
 	}
 	return undefined;
@@ -89,18 +76,7 @@ export function lastNonEmptyLine(text: string): string | undefined {
 export function extractPlainMessageText(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const block of content) {
-		if (
-			block &&
-			typeof block === "object" &&
-			(block as { type?: unknown }).type === "text" &&
-			typeof (block as { text?: unknown }).text === "string"
-		) {
-			parts.push((block as { text: string }).text);
-		}
-	}
-	return parts.join("\n");
+	return content.flatMap((block) => record(block).type === "text" && typeof record(block).text === "string" ? [record(block).text as string] : []).join("\n");
 }
 
 function formatCheckpointId(index: number): string {
@@ -108,502 +84,332 @@ function formatCheckpointId(index: number): string {
 }
 
 function summarizePromptTitle(prompt: string): string {
-	const cleaned = formatPromptForDisplay(prompt)
-		.replace(/\s+/g, " ")
-		.replace(/^[\s>*-]+/, "")
-		.trim();
-	if (!cleaned) return "Turn checkpoint";
-	if (cleaned.length <= 58) return cleaned;
-	return `${cleaned.slice(0, 55)}…`;
+	const cleaned = formatPromptForDisplay(prompt).replace(/\s+/g, " ").replace(/^[\s>*-]+/, "").trim();
+	return !cleaned ? "Turn checkpoint" : cleaned.length <= 58 ? cleaned : `${cleaned.slice(0, 55)}…`;
 }
 
-function extractTextFromContent(content: unknown): {
-	text: string;
-	thinking: string;
-	toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
-} {
-	if (typeof content === "string") {
-		return { text: content, thinking: "", toolCalls: [] };
-	}
-	if (!Array.isArray(content)) {
-		return { text: "", thinking: "", toolCalls: [] };
-	}
-	const textParts: string[] = [];
-	const thinkingParts: string[] = [];
-	const toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
-
+function extractTextFromContent(content: unknown): ParsedContent {
+	if (typeof content === "string") return { text: content, thinking: "", toolCalls: [] };
+	if (!Array.isArray(content)) return { ...EMPTY_CONTENT, toolCalls: [] };
+	const texts: string[] = [], thoughts: string[] = [], toolCalls: ParsedContent["toolCalls"] = [];
 	for (const block of content) {
 		if (!block || typeof block !== "object") continue;
 		const b = block as Record<string, unknown>;
-		if (b.type === "text" && typeof b.text === "string") {
-			textParts.push(b.text);
-		} else if (b.type === "thinking" && typeof b.thinking === "string") {
-			thinkingParts.push(b.thinking);
-		} else if (b.type === "toolCall" && typeof b.name === "string") {
-			toolCalls.push({
-				id: typeof b.id === "string" ? b.id : `tc-${toolCalls.length}`,
-				name: b.name,
-				arguments:
-					b.arguments && typeof b.arguments === "object"
-						? (b.arguments as Record<string, unknown>)
-						: {},
-			});
-		}
+		if (b.type === "text" && typeof b.text === "string") texts.push(b.text);
+		else if (b.type === "thinking" && typeof b.thinking === "string") thoughts.push(b.thinking);
+		else if (b.type === "toolCall" && typeof b.name === "string") toolCalls.push({
+			id: typeof b.id === "string" ? b.id : `tc-${toolCalls.length}`,
+			name: b.name,
+			arguments: b.arguments && typeof b.arguments === "object" ? b.arguments as Record<string, unknown> : {},
+		});
 	}
-	return {
-		text: textParts.join("\n").trim(),
-		thinking: thinkingParts.join("\n\n").trim(),
-		toolCalls,
-	};
+	return { text: texts.join("\n").trim(), thinking: thoughts.join("\n\n").trim(), toolCalls };
 }
 
 export function describeToolTarget(name: string, args: Record<string, unknown>): string {
 	const lower = name.toLowerCase();
 	if (isAskUserQuestionTool(lower)) return describeAskUserTarget(args);
-	if (typeof args.path === "string") return args.path;
-	if (typeof args.Path === "string") return args.Path;
-	if (typeof args.command === "string") return args.command.replace(/\s+/g, " ").slice(0, 80);
-	if (typeof args.query === "string") return args.query;
-	if (typeof args.title === "string") return args.title;
-	const firstVal = Object.values(args).find((v) => typeof v === "string");
-	return typeof firstVal === "string" ? firstVal.replace(/\s+/g, " ").slice(0, 72) : name;
+	for (const key of ["path", "Path"]) if (typeof args[key] === "string") return args[key] as string;
+	if (typeof args.command === "string") return args.command.slice(0, 256).replace(/\s+/g, " ").slice(0, 80);
+	for (const key of ["query", "title"]) if (typeof args[key] === "string") return args[key] as string;
+	const first = Object.values(args).find((v): v is string => typeof v === "string");
+	return first ? first.slice(0, 256).replace(/\s+/g, " ").slice(0, 72) : name;
 }
 
-/**
- * Resolve the last persisted Pi SessionEntry ID belonging to the given 1-based checkpoint index.
- * Matches loadFromSessionEntries turn grouping so live turns resolve identically to replayed turns.
- */
 export function resolveCheckpointForkEntryId(
-	entries: readonly Record<string, unknown>[],
-	checkpointIndex: number,
+	entries: readonly Record<string, unknown>[], checkpointIndex: number,
 ): string | undefined {
 	if (checkpointIndex < 1) return undefined;
-	let turnIdx = 0;
-	let targetEntryId: string | undefined;
+	let turn = 0, target: string | undefined;
 	for (const raw of entries) {
-		const entryId = typeof raw.id === "string" ? raw.id : undefined;
-		if (!entryId) continue;
+		const id = text(raw.id);
+		if (!id) continue;
 		if (raw.type === "message" && raw.message && typeof raw.message === "object") {
 			const role = (raw.message as Record<string, unknown>).role;
 			if (role === "user" || role === "bashExecution") {
-				turnIdx++;
-				if (turnIdx > checkpointIndex) break;
-				if (turnIdx === checkpointIndex) targetEntryId = entryId;
+				if (++turn > checkpointIndex) break;
+				if (turn === checkpointIndex) target = id;
 			} else if (role === "assistant") {
-				if (turnIdx === 0) turnIdx = 1;
-				if (turnIdx === checkpointIndex) targetEntryId = entryId;
-			} else if (role === "toolResult" && turnIdx === checkpointIndex) {
-				targetEntryId = entryId;
-			}
-		} else if (turnIdx === checkpointIndex && raw.type === "custom") {
-			targetEntryId = entryId;
-		}
+				if (turn === 0) turn = 1;
+				if (turn === checkpointIndex) target = id;
+			} else if (role === "toolResult" && turn === checkpointIndex) target = id;
+		} else if (raw.type === "custom" && turn === checkpointIndex) target = id;
 	}
-	return targetEntryId;
+	return target;
 }
 
 export function isEditLikeTool(name: string): boolean {
-	const lower = name.toLowerCase();
-	return (
-		lower === "edit" ||
-		lower === "edit_file" ||
-		lower.endsWith("_edit") ||
-		lower.endsWith("_edit_file")
-	);
+	const n = name.toLowerCase();
+	return n === "edit" || n === "edit_file" || n.endsWith("_edit") || n.endsWith("_edit_file");
 }
 
 export function isWriteLikeTool(name: string): boolean {
-	const lower = name.toLowerCase();
-	return (
-		lower === "write" ||
-		lower === "write_file" ||
-		lower.endsWith("_write") ||
-		lower.endsWith("_write_file")
-	);
+	const n = name.toLowerCase();
+	return n === "write" || n === "write_file" || n.endsWith("_write") || n.endsWith("_write_file");
+}
+
+function toolPath(args: Record<string, unknown>): string | undefined {
+	return text(args.path) ?? text(args.Path);
+}
+
+function snippetLine(content: string | undefined, snippet: string | undefined): number | undefined {
+	if (!content || !snippet) return undefined;
+	const index = content.indexOf(normalizeLineEndings(snippet));
+	return index < 0 ? undefined : content.slice(0, index).split("\n").length;
+}
+
+function changedLines(
+	lines: DiffHunkLine[], values: string[], kind: "add" | "del", start: number | undefined,
+): number {
+	let count = 0, lineNo = start;
+	for (const value of values) {
+		if (!value && values.length === 1) continue;
+		lines.push({ kind, lineNo: lineNo !== undefined ? lineNo++ : undefined, text: `${kind === "add" ? "+" : "-"}${value}` });
+		count++;
+	}
+	return count;
 }
 
 export function buildDiffFromToolCall(
-	name: string,
-	args: Record<string, unknown>,
-	details?: unknown,
+	name: string, args: Record<string, unknown>, details?: unknown,
 ): FileDiffRecord | null {
-	const filePath =
-		typeof args.path === "string"
-			? args.path
-			: typeof args.Path === "string"
-				? args.Path
-				: undefined;
+	const filePath = toolPath(args);
 	if (!filePath) return null;
-
-	// Parse Pi's native edit tool diff string if present in details
-	if (details && typeof details === "object" && "diff" in details) {
-		const diffText = (details as { diff?: unknown }).diff;
-		if (typeof diffText === "string" && diffText.trim()) {
-			const parsed = parseUnifiedDiff(filePath, diffText);
-			parsed.status = isWriteLikeTool(name) ? "A" : "M";
-			parsed.source = "checkpoint";
-			return parsed;
-		}
+	const detail = record(details);
+	if (typeof detail.diff === "string" && detail.diff.trim()) {
+		return { ...parseUnifiedDiff(filePath, detail.diff), status: isWriteLikeTool(name) ? "A" : "M", source: "checkpoint" };
 	}
-
-	// Fallback: synthesize clean diff lines from edit / write arguments
 	if (isEditLikeTool(name)) {
-		const lines: DiffHunkLine[] = [];
-		let added = 0;
-		let removed = 0;
-
-		const edits = Array.isArray(args.edits)
-			? (args.edits as Array<{ oldText?: string; newText?: string }>)
-			: typeof args.oldText === "string" || typeof args.newText === "string"
-				? [{ oldText: String(args.oldText ?? ""), newText: String(args.newText ?? "") }]
-				: typeof args.Target === "string" || typeof args.Replacement === "string"
-					? [{ oldText: String(args.Target ?? ""), newText: String(args.Replacement ?? "") }]
-					: [];
-
-		// Resolve real 1-based file line numbers when possible (never fabricate 1..N!)
-		const detailFirstLine =
-			details &&
-			typeof details === "object" &&
-			typeof (details as { firstChangedLine?: unknown }).firstChangedLine === "number"
-				? (details as { firstChangedLine: number }).firstChangedLine
-				: undefined;
-		const fsPath = normalizeWslPath(filePath);
+		const edits = Array.isArray(args.edits) ? args.edits as Array<{ oldText?: string; newText?: string }> :
+			typeof args.oldText === "string" || typeof args.newText === "string" ? [{ oldText: String(args.oldText ?? ""), newText: String(args.newText ?? "") }] :
+			typeof args.Target === "string" || typeof args.Replacement === "string" ? [{ oldText: String(args.Target ?? ""), newText: String(args.Replacement ?? "") }] : [];
 		let fileContent: string | undefined;
 		try {
-			const st = statSync(fsPath);
-			if (st.isFile() && st.size <= 512 * 1024) {
-				fileContent = normalizeLineEndings(readFileSync(fsPath, "utf8"));
-			}
-		} catch {
-			// File may be unavailable or deleted; omit line numbers instead of faking 1..N
+			const fsPath = normalizeWslPath(filePath), st = statSync(fsPath);
+			if (st.isFile() && st.size <= 512 * 1024) fileContent = normalizeLineEndings(readTextFile(fsPath) ?? "");
+		} catch {}
+		const lines: DiffHunkLine[] = [];
+		let added = 0, removed = 0;
+		for (let i = 0; i < edits.length; i++) {
+			const edit = edits[i]!, start = snippetLine(fileContent, edit.newText) ?? snippetLine(fileContent, edit.oldText) ??
+				(i === 0 && typeof detail.firstChangedLine === "number" ? detail.firstChangedLine : undefined);
+			lines.push({ kind: "hunk", text: start === undefined ? `@@ edit ${filePath} @@` : `@@ ${filePath}:${start} @@` });
+			removed += changedLines(lines, normalizeLineEndings(edit.oldText ?? "").split("\n"), "del", start);
+			added += changedLines(lines, normalizeLineEndings(edit.newText ?? "").split("\n"), "add", start);
 		}
-		const locateSnippetLine = (snippet: string | undefined): number | undefined => {
-			if (!fileContent || !snippet) return undefined;
-			const normSnippet = normalizeLineEndings(snippet);
-			const idx = fileContent.indexOf(normSnippet);
-			if (idx === -1) return undefined;
-			let lineNum = 1;
-			for (let k = 0; k < idx; k++) {
-				if (fileContent.charCodeAt(k) === 10) lineNum++;
-			}
-			return lineNum;
-		};
-
-		for (let editIdx = 0; editIdx < edits.length; editIdx++) {
-			const edit = edits[editIdx]!;
-			const oldLines = normalizeLineEndings(edit.oldText ?? "").split("\n");
-			const newLines = normalizeLineEndings(edit.newText ?? "").split("\n");
-			const resolvedStart =
-				locateSnippetLine(edit.newText) ??
-				locateSnippetLine(edit.oldText) ??
-				(editIdx === 0 ? detailFirstLine : undefined);
-
-			lines.push({
-				kind: "hunk",
-				text:
-					resolvedStart !== undefined
-						? `@@ ${filePath}:${resolvedStart} @@`
-						: `@@ edit ${filePath} @@`,
-			});
-			let delLn = resolvedStart;
-			for (const l of oldLines) {
-				if (l.length === 0 && oldLines.length === 1) continue;
-				removed++;
-				lines.push({
-					kind: "del",
-					lineNo: delLn !== undefined ? delLn++ : undefined,
-					text: `-${l}`,
-				});
-			}
-			let addLn = resolvedStart;
-			for (const l of newLines) {
-				if (l.length === 0 && newLines.length === 1) continue;
-				added++;
-				lines.push({
-					kind: "add",
-					lineNo: addLn !== undefined ? addLn++ : undefined,
-					text: `+${l}`,
-				});
-			}
-		}
-		if (added > 0 || removed > 0) {
-			return { path: filePath, status: "M", source: "checkpoint", added, removed, lines };
-		}
+		if (added || removed) return { path: filePath, status: "M", source: "checkpoint", added, removed, lines };
 	}
-
-	const writeContent =
-		typeof args.content === "string"
-			? args.content
-			: typeof args.Content === "string"
-				? args.Content
-				: undefined;
-	if (isWriteLikeTool(name) && writeContent !== undefined) {
-		const rawLines = normalizeLineEndings(writeContent).split("\n");
-		const preview = rawLines.slice(0, 200);
+	const content = text(args.content) ?? text(args.Content);
+	if (isWriteLikeTool(name) && content !== undefined) {
+		const rawLines = normalizeLineEndings(content).split("\n"), preview = rawLines.slice(0, 200);
 		const lines: DiffHunkLine[] = [
 			{ kind: "hunk", text: `@@ new file ${filePath} (${rawLines.length} lines) @@` },
-			...preview.map<DiffHunkLine>((text, idx) => ({
-				kind: "add",
-				lineNo: idx + 1,
-				text: `+ ${text}`,
-			})),
+			...preview.map((line, i): DiffHunkLine => ({ kind: "add", lineNo: i + 1, text: `+ ${line}` })),
 		];
-		if (rawLines.length > preview.length) {
-			lines.push({
-				kind: "ctx",
-				text: `  … ${rawLines.length - preview.length} more lines`,
-			});
-		}
-		return {
-			path: filePath,
-			status: "A",
-			source: "checkpoint",
-			added: rawLines.length,
-			removed: 0,
-			lines,
-		};
+		if (rawLines.length > preview.length) lines.push({ kind: "ctx", text: `  … ${rawLines.length - preview.length} more lines` });
+		return { path: filePath, status: "A", source: "checkpoint", added: rawLines.length, removed: 0, lines };
 	}
-
 	return null;
 }
 
-function isCodemodeTool(name: string): boolean {
-	const lower = name.toLowerCase();
-	return lower === "codemode" || lower.endsWith("_codemode");
-}
-
 function extractTruncatedJsonPath(rawArgs: string): string | undefined {
-	const m = rawArgs.match(/"(?:path|Path)"\s*:\s*"((?:\\.|[^"\\])*)"/);
-	if (!m || !m[1]) return undefined;
-	try {
-		return JSON.parse(`"${m[1]}"`) as string;
-	} catch {
-		return m[1];
-	}
+	const match = rawArgs.match(/"(?:path|Path)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+	if (!match?.[1]) return undefined;
+	try { return JSON.parse(`"${match[1]}"`) as string; } catch { return match[1]; }
 }
 
-/**
- * Extract one or more per-file diff records from a tool call, including nested
- * `edit` / `write` sub-calls inside `codemode` tool results (`details.calls`).
- */
 export function buildDiffsFromToolCall(
-	name: string,
-	args: Record<string, unknown>,
-	details?: unknown,
+	name: string, args: Record<string, unknown>, details?: unknown,
 ): FileDiffRecord[] {
 	const single = buildDiffFromToolCall(name, args, details);
 	if (single) return [single];
-
-	if (!isCodemodeTool(name) || !details || typeof details !== "object") {
-		return [];
-	}
-
-	const calls = (details as { calls?: unknown }).calls;
-	if (!Array.isArray(calls)) return [];
-
+	const lower = name.toLowerCase();
+	if ((lower !== "codemode" && !lower.endsWith("_codemode")) || !Array.isArray(record(details).calls)) return [];
 	const out: FileDiffRecord[] = [];
-	for (const rawCall of calls) {
-		if (!rawCall || typeof rawCall !== "object") continue;
-		const call = rawCall as {
-			name?: unknown;
-			args?: unknown;
-			status?: unknown;
-			details?: unknown;
-		};
-		if (typeof call.name !== "string") continue;
-		if (call.status === "error") continue;
-		if (!isEditLikeTool(call.name) && !isWriteLikeTool(call.name)) continue;
-
-		if (call.args && typeof call.args === "object") {
-			const parsedDiff = buildDiffFromToolCall(
-				call.name,
-				call.args as Record<string, unknown>,
-				call.details,
-			);
-			if (parsedDiff) {
-				out.push(parsedDiff);
-				continue;
-			}
-		}
-
-		if (typeof call.args === "string") {
+	for (const raw of record(details).calls as unknown[]) {
+		if (!raw || typeof raw !== "object") continue;
+		const call = raw as { name?: unknown; args?: unknown; status?: unknown; details?: unknown };
+		if (typeof call.name !== "string" || call.status === "error" || (!isEditLikeTool(call.name) && !isWriteLikeTool(call.name))) continue;
+		let callArgs = call.args && typeof call.args === "object" ? call.args as Record<string, unknown> : undefined;
+		if (!callArgs && typeof call.args === "string") {
 			try {
-				const parsedObj = JSON.parse(call.args);
-				if (parsedObj && typeof parsedObj === "object") {
-					const parsedDiff = buildDiffFromToolCall(
-						call.name,
-						parsedObj as Record<string, unknown>,
-						call.details,
-					);
-					if (parsedDiff) {
-						out.push(parsedDiff);
-						continue;
-					}
-				}
-			} catch {
-				// Pi truncates codemode details.calls[].args at 200 chars; recover path
-			}
-
-			const filePath = extractTruncatedJsonPath(call.args);
-			if (filePath) {
-				out.push({
-					path: filePath,
-					status: isWriteLikeTool(call.name) ? "A" : "M",
-					source: "checkpoint",
-					added: 0,
-					removed: 0,
-					lines: [],
-				});
-			}
+				const parsed = JSON.parse(call.args);
+				if (parsed && typeof parsed === "object") callArgs = parsed as Record<string, unknown>;
+			} catch {}
+		}
+		const diff = callArgs && buildDiffFromToolCall(call.name, callArgs, call.details);
+		if (diff) out.push(diff);
+		else if (typeof call.args === "string") {
+			const path = extractTruncatedJsonPath(call.args);
+			if (path) out.push({ path, status: isWriteLikeTool(call.name) ? "A" : "M", source: "checkpoint", added: 0, removed: 0, lines: [] });
 		}
 	}
-
 	return out;
 }
 
 const PI_NUMBERED_DIFF_LINE_RE = /^([+\- ]) *(\d+)(?: (.*))?$/;
 const PI_DIFF_ELLIPSIS_RE = /^ +\.\.\.$/;
 
-/**
- * Detect Pi's display-oriented edit diff format (e.g. "+143 code", "-143 old", " 144 ctx", "    ...")
- * which embeds real file line numbers directly after the +/-/' ' prefix without @@ headers.
- */
 function isPiNumberedDiff(rawLines: readonly string[]): boolean {
 	let matched = 0;
 	for (const raw of rawLines) {
-		if (!raw) continue;
+		if (!raw || PI_DIFF_ELLIPSIS_RE.test(raw)) continue;
 		if (raw.startsWith("@@ ")) return false;
-		if (PI_DIFF_ELLIPSIS_RE.test(raw)) continue;
-		if (PI_NUMBERED_DIFF_LINE_RE.test(raw)) {
-			matched++;
-		} else {
-			return false;
-		}
+		if (PI_NUMBERED_DIFF_LINE_RE.test(raw)) matched++;
+		else return false;
 	}
 	return matched > 0;
 }
 
 export function parseUnifiedDiff(path: string, diffText: string): FileDiffRecord {
-	const lines: DiffHunkLine[] = [];
-	let added = 0;
-	let removed = 0;
-	let oldLineNo: number | undefined;
-	let newLineNo: number | undefined;
-	let truncatedCount = 0;
-
-	const pushLine = (entry: DiffHunkLine) => {
-		if (lines.length < MAX_DIFF_LINES_PER_EDIT) {
-			lines.push(entry);
-		} else {
-			truncatedCount++;
-		}
-	};
-
-	const rawLines = normalizeLineEndings(diffText).split("\n");
+	const lines: DiffHunkLine[] = [], rawLines = normalizeLineEndings(diffText).split("\n");
+	let added = 0, removed = 0, oldLineNo: number | undefined, newLineNo: number | undefined, truncated = 0;
+	const push = (entry: DiffHunkLine) => { if (lines.length < MAX_DIFF_LINES_PER_EDIT) lines.push(entry); else truncated++; };
 	if (isPiNumberedDiff(rawLines)) {
 		for (const raw of rawLines) {
 			if (!raw) continue;
-			if (PI_DIFF_ELLIPSIS_RE.test(raw)) {
-				pushLine({ kind: "hunk", text: "···" });
-				continue;
-			}
-			const m = raw.match(PI_NUMBERED_DIFF_LINE_RE);
-			if (!m) continue;
-			const sign = m[1]!;
-			const fileLineNo = Number.parseInt(m[2]!, 10);
-			const code = m[3] ?? "";
-			if (sign === "+") {
-				added++;
-				pushLine({ kind: "add", lineNo: fileLineNo, text: `+${code}` });
-			} else if (sign === "-") {
-				removed++;
-				pushLine({ kind: "del", lineNo: fileLineNo, text: `-${code}` });
-			} else {
-				pushLine({ kind: "ctx", lineNo: fileLineNo, text: ` ${code}` });
-			}
+			if (PI_DIFF_ELLIPSIS_RE.test(raw)) { push({ kind: "hunk", text: "···" }); continue; }
+			const match = raw.match(PI_NUMBERED_DIFF_LINE_RE);
+			if (!match) continue;
+			const sign = match[1]!, lineNo = Number.parseInt(match[2]!, 10), code = match[3] ?? "";
+			if (sign === "+") { added++; push({ kind: "add", lineNo, text: `+${code}` }); }
+			else if (sign === "-") { removed++; push({ kind: "del", lineNo, text: `-${code}` }); }
+			else push({ kind: "ctx", lineNo, text: ` ${code}` });
 		}
-	} else {
-		for (const raw of rawLines) {
-			if (raw.startsWith("@@")) {
-				const match = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-				if (match) {
-					oldLineNo = Number.parseInt(match[1] ?? "1", 10);
-					newLineNo = Number.parseInt(match[2] ?? "1", 10);
-				} else {
-					const plusOnly = raw.match(/\+(\d+)/);
-					if (plusOnly) {
-						newLineNo = Number.parseInt(plusOnly[1] ?? "1", 10);
-						oldLineNo = newLineNo;
-					}
-				}
-				pushLine({ kind: "hunk", text: raw });
-			} else if (raw.startsWith("+") && !raw.startsWith("+++")) {
-				added++;
-				pushLine({
-					kind: "add",
-					lineNo: newLineNo !== undefined ? newLineNo++ : undefined,
-					text: raw,
-				});
-			} else if (raw.startsWith("-") && !raw.startsWith("---")) {
-				removed++;
-				pushLine({
-					kind: "del",
-					lineNo: oldLineNo !== undefined ? oldLineNo++ : undefined,
-					text: raw,
-				});
-			} else if (raw.trim().length > 0 && !raw.startsWith("---") && !raw.startsWith("+++")) {
-				const ctxLn = newLineNo !== undefined ? newLineNo++ : undefined;
-				if (oldLineNo !== undefined) oldLineNo++;
-				pushLine({ kind: "ctx", lineNo: ctxLn, text: raw });
+	} else for (const raw of rawLines) {
+		if (raw.startsWith("\\") && raw.includes("No newline at end of file")) continue;
+		if (raw.startsWith("@@")) {
+			const match = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+			if (match) { oldLineNo = Number.parseInt(match[1]!, 10); newLineNo = Number.parseInt(match[2]!, 10); }
+			else {
+				const plus = raw.match(/\+(\d+)/);
+				if (plus) oldLineNo = newLineNo = Number.parseInt(plus[1]!, 10);
 			}
+			push({ kind: "hunk", text: raw });
+		} else if (raw.startsWith("+") && !raw.startsWith("+++")) {
+			added++; push({ kind: "add", lineNo: newLineNo !== undefined ? newLineNo++ : undefined, text: raw });
+		} else if (raw.startsWith("-") && !raw.startsWith("---")) {
+			removed++; push({ kind: "del", lineNo: oldLineNo !== undefined ? oldLineNo++ : undefined, text: raw });
+		} else if (raw.trim() && !raw.startsWith("---") && !raw.startsWith("+++")) {
+			const lineNo = newLineNo !== undefined ? newLineNo++ : undefined;
+			if (oldLineNo !== undefined) oldLineNo++;
+			push({ kind: "ctx", lineNo, text: raw });
 		}
 	}
-
-	if (truncatedCount > 0) {
-		lines.push({ kind: "ctx", text: `  … ${truncatedCount} more diff lines` });
-	}
-
+	if (truncated) lines.push({ kind: "ctx", text: `  … ${truncated} more diff lines` });
 	return { path, added, removed, lines };
 }
 
 function mergeDiff(diffs: FileDiffRecord[], incoming: FileDiffRecord): void {
 	const existing = diffs.find((d) => d.path === incoming.path);
-	if (!existing) {
-		diffs.push(incoming);
-		return;
-	}
+	if (!existing) { diffs.push(incoming); return; }
 	existing.added += incoming.added;
 	existing.removed += incoming.removed;
 	existing.lines.push(...incoming.lines);
 }
 
-/**
- * Manages pseudo-commit checkpoints:
- * - Reconstructs full history from Pi session branch entries on startup/resume.
- * - Updates live during streaming turns and tool calls (even while sidebar/zen is collapsed!).
- * - Supports explicit model-emitted `checkpoint` tool calls without duplicate spam.
- */
 export function formatDurationCompact(ms: number | undefined): string {
 	if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "";
 	if (ms < 1000) return `${Math.round(ms)}ms`;
-	const sec = ms / 1000;
-	if (sec < 60) return `${sec.toFixed(1)}s`;
-	const mins = Math.floor(sec / 60);
-	const rem = Math.round(sec % 60);
-	return `${mins}m ${rem}s`;
+	const seconds = ms / 1000;
+	return seconds < 60 ? `${seconds.toFixed(1)}s` : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
 }
 
 export function formatUserBashSummary(
 	bash: Pick<UserBashRecord, "status" | "exitCode" | "cancelled" | "durationMs">,
 ): string {
 	if (bash.status === "running") return "running…";
-	const dur = formatDurationCompact(bash.durationMs);
-	const suffix = dur ? ` · ${dur}` : "";
+	const duration = formatDurationCompact(bash.durationMs), suffix = duration ? ` · ${duration}` : "";
 	if (bash.status === "cancelled" || bash.cancelled) return `cancelled${suffix}`;
-	if (bash.status === "error") {
-		return bash.exitCode !== undefined ? `exit ${bash.exitCode}${suffix}` : `failed${suffix}`;
-	}
+	if (bash.status === "error") return `${bash.exitCode !== undefined ? `exit ${bash.exitCode}` : "failed"}${suffix}`;
 	return `exit ${bash.exitCode ?? 0}${suffix}`;
+}
+
+const AGENT_PING_CUSTOM_TYPES = new Set([
+	"subagent_result", "subagent_ping", "entwurf-complete", "entwurf-message",
+]);
+
+export function isAgentPingMessage(raw: Record<string, unknown>): boolean {
+	if (!raw || typeof raw !== "object") return false;
+	if (raw.display === false) return false;
+	const customType = text(raw.customType);
+	if (customType && AGENT_PING_CUSTOM_TYPES.has(customType)) return true;
+	const body = extractPlainMessageText(raw.content);
+	return body.includes("<subagent_report ");
+}
+
+export function parseAgentPingMeta(raw: Record<string, unknown>): { title: string; promptText: string; ping: AgentPingRecord } | null {
+	if (!isAgentPingMessage(raw)) return null;
+	const customType = text(raw.customType);
+	const details = record(raw.details);
+	const wt = record(details.worktree);
+	const rawBody = extractPlainMessageText(raw.content) || text(details.resultContent) || "";
+	const reportMatch = rawBody.match(/<subagent_report\s+from="([^"]+)"(?:\s+kind="([^"]+)")?/i);
+	const name =
+		text(details.name)?.trim() ||
+		text(details.agent)?.trim() ||
+		text(details.from)?.trim() ||
+		text(details.sender)?.trim() ||
+		reportMatch?.[1]?.trim() ||
+		(customType?.startsWith("entwurf") ? "sibling" : "subagent");
+	const isSibling = Boolean(customType?.startsWith("entwurf")) || text(details.kind) === "sibling";
+	const kind: AgentPingRecord["kind"] = isSibling ? "sibling" : "subagent";
+	const errText = text(details.error) ?? "";
+	const exitCode = typeof details.exitCode === "number" ? details.exitCode : undefined;
+	const status: AgentPingRecord["status"] =
+		customType === "subagent_ping" || reportMatch?.[2] === "help-request"
+			? "ping"
+			: errText === "cancelled" || /was cancelled/i.test(rawBody)
+				? "cancelled"
+				: errText || (exitCode !== undefined && exitCode !== 0)
+					? "error"
+					: "done";
+	const sessionPath = text(details.sessionFile)?.trim() || undefined;
+	const worktreePath = text(details.worktreePath)?.trim() || text(wt.path)?.trim() || undefined;
+	const worktreeBranch = text(details.worktreeBranch)?.trim() || text(wt.branch)?.trim() || undefined;
+	const suffix = status === "ping" ? "ping" : status === "cancelled" ? "cancelled" : status === "error" ? "failed" : "done";
+	const title = short(`${kind}: ${name} · ${suffix}`, 52);
+	return {
+		title,
+		promptText: rawBody || title,
+		ping: { name, kind, status, sessionPath, worktreePath, worktreeBranch, customType },
+	};
+}
+
+export function extractDiffsFromChildSessionFile(sessionPath: string | undefined, cwd?: string): FileDiffRecord[] {
+	if (!sessionPath) return [];
+	const raw = readTextFile(sessionPath);
+	if (!raw) return [];
+	const entries: Record<string, unknown>[] = [];
+	for (const line of raw.split(/\r?\n/)) {
+		if (!line.trim()) continue;
+		try {
+			const parsed = JSON.parse(line);
+			if (parsed && typeof parsed === "object") entries.push(parsed as Record<string, unknown>);
+		} catch {}
+	}
+	if (entries.length === 0) return [];
+	const childStore = new CheckpointStore();
+	childStore.loadFromSessionEntries(entries);
+	return childStore.getSessionDiffs(cwd);
+}
+
+let nextRevision = 1;
+
+function newCheckpoint(index: number, title: string, createdAt: number, prompt = ""): Checkpoint {
+	return {
+		id: formatCheckpointId(index), index, title, explicitTitle: false, pinned: false,
+		streaming: false, createdAt, userPrompt: prompt, assistantText: "", thinkingText: "",
+		tools: [], diffs: [], timeline: [], version: ++nextRevision,
+	};
+}
+
+function newTool(id: string, name: string, target: string, startedAt: number): ToolCallRecord {
+	return { id, name, target, status: "running", summary: "running…", output: "", startedAt, expanded: false, version: ++nextRevision };
+}
+
+function appendJoined(current: string, addition: string): string {
+	return current ? `${current}\n\n${addition}` : addition;
 }
 
 export class CheckpointStore {
@@ -620,108 +426,81 @@ export class CheckpointStore {
 	private liveAssistantEntry: Extract<RawTimelineEntry, { kind: "assistant" }> | null = null;
 	private readonly cacheTracker = new PromptCacheTracker();
 	private lastCacheTurnResult: CacheTurnResult | undefined;
-	private toolArgsById = new Map<string, { name: string; args: Record<string, unknown> }>();
+	private toolArgsById = new Map<string, ToolArgs>();
+	private revision = 0;
+
+	private touch(ckpt?: Checkpoint, tool?: ToolCallRecord): void {
+		const rev = ++nextRevision;
+		if (tool) tool.version = rev;
+		if (ckpt) ckpt.version = rev;
+		this.revision = rev;
+	}
+
+	getRevision(): number { return this.revision; }
 
 	private ensureTimeline(ckpt: Checkpoint): RawTimelineEntry[] {
-		if (!ckpt.timeline) ckpt.timeline = [];
-		return ckpt.timeline;
+		return ckpt.timeline ??= [];
 	}
 
 	private appendTimelineTool(ckpt: Checkpoint, toolId: string): void {
-		const tl = this.ensureTimeline(ckpt);
-		if (!tl.some((e) => e.kind === "tool" && e.toolId === toolId)) {
-			tl.push({ kind: "tool", toolId });
-		}
+		const timeline = this.ensureTimeline(ckpt);
+		if (!timeline.some((e) => e.kind === "tool" && e.toolId === toolId)) timeline.push({ kind: "tool", toolId });
 	}
 
 	private pushCheckpoint(ckpt: Checkpoint): void {
 		this.checkpoints.push(ckpt);
 		this.checkpointsById.set(ckpt.id, ckpt);
+		this.touch(ckpt);
 	}
 
-	getAll(): Checkpoint[] {
-		return this.checkpoints;
+	private clearLive(): void {
+		this.streamingAssistantText = this.streamingThinkingText = "";
+		this.liveThinkingEntry = this.liveAssistantEntry = null;
 	}
 
-	/** Ascending chronological order (c01, c02, ...) matching transcript order */
+	private resetTurnText(): void {
+		this.committedAssistantText = this.committedThinkingText = "";
+		this.clearLive();
+	}
+
+	getAll(): Checkpoint[] { return this.checkpoints; }
+
 	getFiltered(filter: CheckpointFilter): Checkpoint[] {
 		if (filter === "forks") return [];
-		const out: Checkpoint[] = [];
-		for (let i = 0; i < this.checkpoints.length; i++) {
-			const c = this.checkpoints[i]!;
-			if (filter === "code" && c.diffs.length === 0) continue;
-			if (filter === "pinned" && !c.pinned) continue;
-			out.push(c);
-		}
-		return out;
+		return this.checkpoints.filter((c) => (filter !== "code" || c.diffs.length > 0) && (filter !== "pinned" || c.pinned));
 	}
 
-	getById(id: string | undefined): Checkpoint | undefined {
-		if (!id) return undefined;
-		return this.checkpointsById.get(id);
-	}
+	getById(id: string | undefined): Checkpoint | undefined { return id ? this.checkpointsById.get(id) : undefined; }
+	getLatest(): Checkpoint | undefined { return this.checkpoints.at(-1); }
+	getTotalCostUsd(): number { return this.checkpoints.reduce((sum, c) => sum + (c.costUsd || 0), 0); }
+	getCacheSummary(): PromptCacheSummary { return this.cacheTracker.getSummary(); }
+	getLastCacheTurnResult(): CacheTurnResult | undefined { return this.lastCacheTurnResult; }
+	recordPrefixMutation(reason: string): void { this.cacheTracker.recordPrefixMutation(reason); this.touch(); }
+	recordCompaction(): void { this.cacheTracker.recordCompaction(); this.touch(); }
 
-	getLatest(): Checkpoint | undefined {
-		return this.checkpoints.at(-1);
-	}
-
-	getTotalCostUsd(): number {
-		let total = 0;
-		for (const ckpt of this.checkpoints) {
-			if (ckpt.costUsd) total += ckpt.costUsd;
-		}
-		return total;
-	}
-
-	/** Counts unique changed file paths across all checkpoints without cloning diff records or line arrays. */
 	collectSessionDiffPaths(cwd: string | undefined, target: Set<string>): void {
-		for (const ckpt of this.checkpoints) {
-			for (const d of ckpt.diffs) {
-				target.add(normalizeDiffPath(d.path, cwd));
-			}
-		}
+		for (const c of this.checkpoints) for (const d of c.diffs) target.add(normalizeDiffPath(d.path, cwd));
 	}
 
 	getTotalDiffStats(): { added: number; removed: number; files: number } {
-		let added = 0;
-		let removed = 0;
+		let added = 0, removed = 0;
 		const files = new Set<string>();
-		for (const ckpt of this.checkpoints) {
-			for (const d of ckpt.diffs) {
-				added += d.added;
-				removed += d.removed;
-				files.add(normalizeDiffPath(d.path));
-			}
+		for (const c of this.checkpoints) for (const d of c.diffs) {
+			added += d.added; removed += d.removed; files.add(normalizeDiffPath(d.path));
 		}
 		return { added, removed, files: files.size };
 	}
 
-	/** Aggregate all file diffs across every checkpoint in the session (deduplicated by normalized path). */
 	getSessionDiffs(cwd?: string): FileDiffRecord[] {
-		const byPath = new Map<string, FileDiffRecord>();
-		const ordered: FileDiffRecord[] = [];
-		for (const ckpt of this.checkpoints) {
-			for (const d of ckpt.diffs) {
-				const normPath = normalizeDiffPath(d.path, cwd);
-				const existing = byPath.get(normPath);
-				if (!existing) {
-					const clone: FileDiffRecord = {
-						path: normPath,
-						status: d.status ?? "M",
-						source: "checkpoint",
-						checkpointId: ckpt.id,
-						added: d.added,
-						removed: d.removed,
-						lines: [...d.lines],
-					};
-					byPath.set(normPath, clone);
-					ordered.push(clone);
-				} else {
-					existing.added += d.added;
-					existing.removed += d.removed;
-					existing.checkpointId = ckpt.id;
-					existing.lines.push(...d.lines);
-				}
+		const byPath = new Map<string, FileDiffRecord>(), ordered: FileDiffRecord[] = [];
+		for (const c of this.checkpoints) for (const d of c.diffs) {
+			const path = normalizeDiffPath(d.path, cwd), existing = byPath.get(path);
+			if (existing) {
+				existing.added += d.added; existing.removed += d.removed; existing.checkpointId = c.id;
+				existing.lines.push(...d.lines);
+			} else {
+				const clone = { ...d, path, status: d.status ?? "M", source: "checkpoint" as const, checkpointId: c.id, lines: [...d.lines] };
+				byPath.set(path, clone); ordered.push(clone);
 			}
 		}
 		return ordered;
@@ -731,667 +510,335 @@ export class CheckpointStore {
 		const ckpt = this.getById(id);
 		if (!ckpt) return undefined;
 		ckpt.pinned = !ckpt.pinned;
+		this.touch(ckpt);
 		return ckpt.pinned;
-	}
-
-	getCacheSummary(): PromptCacheSummary {
-		return this.cacheTracker.getSummary();
-	}
-
-	getLastCacheTurnResult(): CacheTurnResult | undefined {
-		return this.lastCacheTurnResult;
-	}
-
-	recordPrefixMutation(reason: string): void {
-		this.cacheTracker.recordPrefixMutation(reason);
-	}
-
-	recordCompaction(): void {
-		this.cacheTracker.recordCompaction();
 	}
 
 	toggleToolExpanded(checkpointId: string, toolIndex: number): boolean {
 		const ckpt = this.getById(checkpointId);
 		const tool = ckpt?.tools[toolIndex];
-		if (!tool) return false;
+		if (!ckpt || !tool) return false;
 		tool.expanded = !tool.expanded;
+		this.touch(ckpt, tool);
 		return true;
 	}
 
-	/**
-	 * Rebuild complete checkpoint timeline from Pi's persisted SessionEntry branch.
-	 * Called on session_start, session_tree, session_compact, or manual reload.
-	 */
+	private addUsage(ckpt: Checkpoint, usage: Partial<PromptCacheUsage>, meta: CacheMeta): void {
+		if (typeof usage.totalTokens === "number") ckpt.tokensUsed = (ckpt.tokensUsed ?? 0) + usage.totalTokens;
+		if (typeof usage.cost?.total === "number") ckpt.costUsd = (ckpt.costUsd ?? 0) + usage.cost.total;
+		const result = this.cacheTracker.recordTurn({ usage, timestamp: meta.timestamp, model: meta.model,
+			thinkingLevel: meta.thinkingLevel, checkpointId: ckpt.id });
+		if (!result.recorded) return;
+		const amounts = {
+			inputTokens: result.input, outputTokens: result.output, cacheReadTokens: result.cacheRead,
+			cacheWriteTokens: result.cacheWrite, cacheSavingsUsd: result.savingsUsd > 0 ? result.savingsUsd : 0,
+		};
+		for (const [key, amount] of Object.entries(amounts)) if (amount) {
+			const field = key as keyof typeof amounts;
+			(ckpt[field] as number | undefined) = (ckpt[field] as number | undefined ?? 0) + amount;
+		}
+		if (result.isMiss && result.breakEvent) {
+			ckpt.cacheMiss = true;
+			ckpt.cacheBreakReason = result.breakEvent.reason;
+			ckpt.cacheBreakDetail = result.breakEvent.detail;
+		}
+		this.lastCacheTurnResult = result;
+	}
+
+	private addDiffs(ckpt: Checkpoint, saved: ToolArgs, details: unknown, rec?: ToolCallRecord, live = false): void {
+		const diffs = buildDiffsFromToolCall(saved.name, saved.args, details);
+		let added = 0, removed = 0;
+		for (const diff of diffs) { mergeDiff(ckpt.diffs, diff); added += diff.added; removed += diff.removed; }
+		if (rec && (added || removed)) rec.summary = `+${added} -${removed}${live ? ` · ${rec.durationMs ?? 1}ms` : ""}`;
+	}
+
+	private finishTool(rec: ToolCallRecord, saved: ToolArgs | undefined, msg: Record<string, unknown>, output: string): void {
+		const isError = msg.isError === true;
+		if (saved && isAskUserQuestionTool(saved.name)) {
+			const result = formatAskUserResult(saved.args, msg.details, output, isError);
+			rec.status = isError ? "error" : result.cancelled ? "cancelled" : "ok";
+			rec.output = result.output; rec.summary = result.summary;
+			return;
+		}
+		rec.status = isError ? "error" : "ok";
+		rec.output = output;
+		rec.summary = short(firstNonEmptyLine(output) ?? "done", 40);
+	}
+
 	loadFromSessionEntries(entries: readonly Record<string, unknown>[]): void {
 		this.checkpoints = [];
 		this.checkpointsById.clear();
-		this.activeTurn = null;
-		this.activeUserBash = null;
-		this.committedAssistantText = "";
-		this.committedThinkingText = "";
-		this.streamingAssistantText = "";
-		this.streamingThinkingText = "";
-		this.liveThinkingEntry = null;
-		this.liveAssistantEntry = null;
+		this.activeTurn = this.activeUserBash = null;
 		this.toolArgsById.clear();
 		this.cacheTracker.reset();
 		this.lastCacheTurnResult = undefined;
-
-		const pendingPins = new Map<string, boolean>();
-		const explicitByIndex: SessionCheckpointEntry[] = [];
-		const persistedDiffsById = new Map<string, FileDiffRecord[]>();
-
-		let current: Checkpoint | null = null;
+		this.resetTurnText();
+		const pendingPins = new Map<string, boolean>(), explicit: SessionCheckpointEntry[] = [];
+		const persistedDiffs = new Map<string, FileDiffRecord[]>();
 		const toolById = new Map<string, { ckpt: Checkpoint; record: ToolCallRecord }>();
-
+		let current: Checkpoint | null = null, activeModel: string | undefined, activeThinking: string | undefined;
 		const ensureCurrent = (createdAt: number, prompt = "", entryId?: string): Checkpoint => {
-			if (current) {
-				if (entryId) current.tailEntryId = entryId;
-				return current;
-			}
+			if (current) { if (entryId) current.tailEntryId = entryId; return current; }
 			const index = this.checkpoints.length + 1;
-			current = {
-				id: formatCheckpointId(index),
-				index,
-				title: prompt ? summarizePromptTitle(prompt) : `Turn ${index}`,
-				explicitTitle: false,
-				firstEntryId: entryId,
-				tailEntryId: entryId,
-				pinned: false,
-				streaming: false,
-				createdAt,
-				userPrompt: prompt,
-				assistantText: "",
-				thinkingText: "",
-				tools: [],
-				diffs: [],
-				timeline: [],
-			};
+			current = newCheckpoint(index, prompt ? summarizePromptTitle(prompt) : `Turn ${index}`, createdAt, prompt);
+			current.firstEntryId = current.tailEntryId = entryId;
 			this.pushCheckpoint(current);
 			return current;
 		};
-
-		let activeModel: string | undefined;
-		let activeThinking: string | undefined;
-
 		for (const raw of entries) {
-			if (raw && typeof raw === "object") {
-				if (raw.type === "compaction") {
-					this.cacheTracker.recordCompaction();
-					continue;
-				}
-				if (raw.type === "model_change") {
-					if (typeof raw.modelId === "string" && raw.modelId) activeModel = raw.modelId;
-					continue;
-				}
-				if (raw.type === "thinking_level_change") {
-					if (typeof raw.thinkingLevel === "string" && raw.thinkingLevel) {
-						activeThinking = raw.thinkingLevel;
-					}
-					continue;
-				}
-			}
-			const type = raw.type;
-			const entryId = typeof raw.id === "string" ? raw.id : undefined;
-			const ts =
-				typeof raw.timestamp === "string"
-					? Date.parse(raw.timestamp) || Date.now()
-					: typeof raw.timestamp === "number"
-						? raw.timestamp
-						: Date.now();
-
+			if (raw.type === "compaction") { this.cacheTracker.recordCompaction(); continue; }
+			if (raw.type === "model_change") { if (text(raw.modelId)) activeModel = raw.modelId as string; continue; }
+			if (raw.type === "thinking_level_change") { if (text(raw.thinkingLevel)) activeThinking = raw.thinkingLevel as string; continue; }
+			const entryId = text(raw.id), type = raw.type;
+			const ts = typeof raw.timestamp === "string" ? Date.parse(raw.timestamp) || Date.now() :
+				typeof raw.timestamp === "number" ? raw.timestamp : Date.now();
 			if (type === "message" && raw.message && typeof raw.message === "object") {
-				const msg = raw.message as Record<string, unknown>;
-				const role = msg.role;
-				const parsed = extractTextFromContent(msg.content);
-
+				const msg = raw.message as Record<string, unknown>, role = msg.role, parsed = extractTextFromContent(msg.content);
 				if (role === "user") {
-					// Start a new turn checkpoint for each user prompt
 					current = null;
 					current = ensureCurrent(ts, parsed.text, entryId);
 				} else if (role === "bashExecution") {
-					const command = typeof msg.command === "string" ? msg.command : "";
-					const excludeFromContext = msg.excludeFromContext === true;
-					const output = typeof msg.output === "string" ? msg.output : "";
-					const exitCode = typeof msg.exitCode === "number" ? msg.exitCode : undefined;
-					const cancelled = msg.cancelled === true;
-					const truncated = msg.truncated === true;
-					const fullOutputPath =
-						typeof msg.fullOutputPath === "string" ? msg.fullOutputPath : undefined;
-					const fullOutputError =
-						typeof msg.fullOutputError === "string" ? msg.fullOutputError : undefined;
-					const status: UserBashRecord["status"] = cancelled
-						? "cancelled"
-						: exitCode !== undefined && exitCode !== 0
-							? "error"
-							: "ok";
-					const prefix = excludeFromContext ? "!!" : "!";
 					current = null;
-					const ckpt = ensureCurrent(ts, `${prefix}${command}`, entryId);
-					const bashRec: UserBashRecord = {
-						command,
-						excludeFromContext,
-						status,
-						output,
-						exitCode,
-						cancelled,
-						truncated,
-						fullOutputPath,
-						fullOutputError,
+					const command = text(msg.command) ?? "", excluded = msg.excludeFromContext === true;
+					current = ensureCurrent(ts, `${excluded ? "!!" : "!"}${command}`, entryId);
+					const ckpt = current;
+					const exitCode = typeof msg.exitCode === "number" ? msg.exitCode : undefined, cancelled = msg.cancelled === true;
+					const bash: UserBashRecord = {
+						command, excludeFromContext: excluded, status: cancelled ? "cancelled" : exitCode !== undefined && exitCode !== 0 ? "error" : "ok",
+						output: text(msg.output) ?? "", exitCode, cancelled, truncated: msg.truncated === true,
+						fullOutputPath: text(msg.fullOutputPath), fullOutputError: text(msg.fullOutputError),
 					};
-					ckpt.userBash = bashRec;
-					const toolId = entryId ? `user-bash-${entryId}` : `user-bash-${ckpt.index}`;
-					ckpt.tools.push({
-						id: toolId,
-						name: excludeFromContext ? "!!bash" : "!bash",
-						target: command,
-						status,
-						summary: formatUserBashSummary(bashRec),
-						output,
-						startedAt: ts,
-						expanded: true,
-						args: { command, excludeFromContext },
-					});
+					const toolId = `user-bash-${entryId ?? ckpt.index}`;
+					ckpt.userBash = bash;
+					ckpt.tools.push({ ...newTool(toolId, excluded ? "!!bash" : "!bash", command, ts), status: bash.status,
+						summary: formatUserBashSummary(bash), output: bash.output, expanded: true, args: { command, excludeFromContext: excluded } });
 					this.appendTimelineTool(ckpt, toolId);
 					current = null;
 				} else if (role === "assistant") {
-					const ckpt = ensureCurrent(ts, "", entryId);
-					const tl = this.ensureTimeline(ckpt);
-					if (parsed.thinking) {
-						ckpt.thinkingText = ckpt.thinkingText
-							? `${ckpt.thinkingText}\n\n${parsed.thinking}`
-							: parsed.thinking;
-						tl.push({ kind: "thinking", text: parsed.thinking });
-					}
-					if (parsed.text) {
-						ckpt.assistantText = ckpt.assistantText
-							? `${ckpt.assistantText}\n\n${parsed.text}`
-							: parsed.text;
-						tl.push({ kind: "assistant", text: parsed.text });
-					}
-					if (
-						(msg.stopReason === "error" || msg.stopReason === "aborted") &&
-						typeof msg.errorMessage === "string" &&
-						msg.errorMessage.trim()
-					) {
-						const aborted = msg.stopReason === "aborted";
-						const notice = aborted ? `_${msg.errorMessage}_` : `**Error:** ${msg.errorMessage}`;
-						ckpt.assistantText = ckpt.assistantText ? `${ckpt.assistantText}\n\n${notice}` : notice;
-						tl.push({ kind: "error", text: msg.errorMessage, aborted });
+					const ckpt = ensureCurrent(ts, "", entryId), timeline = this.ensureTimeline(ckpt);
+					if (parsed.thinking) { ckpt.thinkingText = appendJoined(ckpt.thinkingText, parsed.thinking); timeline.push({ kind: "thinking", text: parsed.thinking }); }
+					if (parsed.text) { ckpt.assistantText = appendJoined(ckpt.assistantText, parsed.text); timeline.push({ kind: "assistant", text: parsed.text }); }
+					if ((msg.stopReason === "error" || msg.stopReason === "aborted") && text(msg.errorMessage)?.trim()) {
+						const aborted = msg.stopReason === "aborted", error = msg.errorMessage as string;
+						ckpt.assistantText = appendJoined(ckpt.assistantText, aborted ? `_${error}_` : `**Error:** ${error}`);
+						timeline.push({ kind: "error", text: error, aborted });
 					}
 					if (msg.usage && typeof msg.usage === "object") {
-						const u = msg.usage as Partial<PromptCacheUsage>;
-						if (typeof u.totalTokens === "number") {
-							ckpt.tokensUsed = (ckpt.tokensUsed ?? 0) + u.totalTokens;
-						}
-						if (typeof u.cost?.total === "number") {
-							ckpt.costUsd = (ckpt.costUsd ?? 0) + u.cost.total;
-						}
-						const msgModel = typeof msg.model === "string" && msg.model ? msg.model : activeModel;
-						if (msgModel) activeModel = msgModel;
-						const msgTs =
-							typeof msg.timestamp === "number"
-								? msg.timestamp
-								: typeof raw.timestamp === "string"
-									? Date.parse(raw.timestamp)
-									: undefined;
-						const cacheRes = this.cacheTracker.recordTurn({
-							usage: u,
-							timestamp: Number.isFinite(msgTs) ? msgTs : undefined,
-							model: msgModel,
-							thinkingLevel: activeThinking,
-							checkpointId: ckpt.id,
+						const model = text(msg.model) || activeModel;
+						if (model) activeModel = model;
+						const stamp = typeof msg.timestamp === "number" ? msg.timestamp : typeof raw.timestamp === "string" ? Date.parse(raw.timestamp) : undefined;
+						this.addUsage(ckpt, msg.usage as Partial<PromptCacheUsage>, {
+							model, thinkingLevel: activeThinking, timestamp: Number.isFinite(stamp) ? stamp : undefined,
 						});
-						if (cacheRes.recorded) {
-							ckpt.inputTokens = (ckpt.inputTokens ?? 0) + cacheRes.input;
-							ckpt.outputTokens = (ckpt.outputTokens ?? 0) + cacheRes.output;
-							ckpt.cacheReadTokens = (ckpt.cacheReadTokens ?? 0) + cacheRes.cacheRead;
-							ckpt.cacheWriteTokens = (ckpt.cacheWriteTokens ?? 0) + cacheRes.cacheWrite;
-							if (cacheRes.savingsUsd > 0) {
-								ckpt.cacheSavingsUsd = (ckpt.cacheSavingsUsd ?? 0) + cacheRes.savingsUsd;
-							}
-							if (cacheRes.isMiss && cacheRes.breakEvent) {
-								ckpt.cacheMiss = true;
-								ckpt.cacheBreakReason = cacheRes.breakEvent.reason;
-								ckpt.cacheBreakDetail = cacheRes.breakEvent.detail;
-							}
-							this.lastCacheTurnResult = cacheRes;
-						}
 					}
-
 					for (const tc of parsed.toolCalls) {
 						if (tc.name === "checkpoint") {
-							if (typeof tc.arguments.title === "string" && tc.arguments.title.trim()) {
-								ckpt.title = tc.arguments.title.trim();
-								ckpt.explicitTitle = true;
-							}
-							if (typeof tc.arguments.summary === "string" && tc.arguments.summary.trim()) {
-								ckpt.summary = tc.arguments.summary.trim();
-							}
-							if (tc.arguments.pin === true) {
-								ckpt.pinned = true;
-							}
+							if (text(tc.arguments.title)?.trim()) { ckpt.title = (tc.arguments.title as string).trim(); ckpt.explicitTitle = true; }
+							if (text(tc.arguments.summary)?.trim()) ckpt.summary = (tc.arguments.summary as string).trim();
+							if (tc.arguments.pin === true) ckpt.pinned = true;
 							continue;
 						}
-
 						this.toolArgsById.set(tc.id, { name: tc.name, args: tc.arguments });
-						const rec: ToolCallRecord = {
-							id: tc.id,
-							name: tc.name,
-							target: describeToolTarget(tc.name, tc.arguments),
-							status: "ok",
-							summary: "done",
-							output: "",
-							startedAt: ts,
-							expanded: false,
-							args: tc.arguments,
-						};
-						ckpt.tools.push(rec);
-						this.appendTimelineTool(ckpt, tc.id);
-						toolById.set(tc.id, { ckpt, record: rec });
+						const rec = { ...newTool(tc.id, tc.name, describeToolTarget(tc.name, tc.arguments), ts), status: "ok" as const,
+							summary: "done", args: tc.arguments };
+						ckpt.tools.push(rec); this.appendTimelineTool(ckpt, tc.id); toolById.set(tc.id, { ckpt, record: rec });
 					}
 				} else if (role === "toolResult") {
 					if (current && entryId) current.tailEntryId = entryId;
-					const tcId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
-					const bound = toolById.get(tcId);
-					const outText = parsed.text;
-					const isError = msg.isError === true;
+					const id = text(msg.toolCallId) ?? "", bound = toolById.get(id);
 					if (bound) {
-						const savedArgs = this.toolArgsById.get(tcId);
-						if (savedArgs && isAskUserQuestionTool(savedArgs.name)) {
-							const formatted = formatAskUserResult(
-								savedArgs.args,
-								msg.details,
-								outText,
-								isError,
-							);
-							bound.record.status = isError
-								? "error"
-								: formatted.cancelled
-									? "cancelled"
-									: "ok";
-							bound.record.output = formatted.output;
-							bound.record.summary = formatted.summary;
-						} else {
-							bound.record.status = isError ? "error" : "ok";
-							bound.record.output = outText;
-							const firstLine = firstNonEmptyLine(outText) ?? "done";
-							bound.record.summary =
-								firstLine.length > 40 ? `${firstLine.slice(0, 37)}…` : firstLine;
-
-							if (savedArgs) {
-								const diffs = buildDiffsFromToolCall(savedArgs.name, savedArgs.args, msg.details);
-								if (diffs.length > 0) {
-									let addSum = 0;
-									let delSum = 0;
-									for (const diff of diffs) {
-										mergeDiff(bound.ckpt.diffs, diff);
-										addSum += diff.added;
-										delSum += diff.removed;
-									}
-									if (addSum > 0 || delSum > 0) {
-										bound.record.summary = `+${addSum} -${delSum}`;
-									}
-								}
-							}
-						}
+						const saved = this.toolArgsById.get(id);
+						this.finishTool(bound.record, saved, msg, parsed.text);
+						if (saved && !isAskUserQuestionTool(saved.name)) this.addDiffs(bound.ckpt, saved, msg.details, bound.record);
 					}
 				}
-			} else if (type === "custom" && typeof raw.customType === "string") {
-				if (raw.customType === CHECKPOINT_ENTRY_TYPE && raw.data && typeof raw.data === "object") {
-					const data = raw.data as SessionCheckpointEntry;
-					explicitByIndex.push(data);
-				} else if (raw.customType === PIN_ENTRY_TYPE && raw.data && typeof raw.data === "object") {
+			} else if (type === "custom_message" && isAgentPingMessage(raw)) {
+				const pingMeta = parseAgentPingMeta(raw);
+				if (pingMeta) {
+					current = null;
+					const index = this.checkpoints.length + 1;
+					current = newCheckpoint(index, pingMeta.title, ts, pingMeta.promptText);
+					current.agentPing = pingMeta.ping;
+					current.firstEntryId = current.tailEntryId = entryId;
+					this.pushCheckpoint(current);
+				}
+			} else if (type === "custom" && typeof raw.customType === "string" && raw.data && typeof raw.data === "object") {
+				if (raw.customType === CHECKPOINT_ENTRY_TYPE) explicit.push(raw.data as SessionCheckpointEntry);
+				else if (raw.customType === PIN_ENTRY_TYPE) {
 					const data = raw.data as SessionPinEntry;
-					if (typeof data.id === "string" && typeof data.pinned === "boolean") {
-						pendingPins.set(data.id, data.pinned);
-					}
-				} else if (
-					raw.customType === CHECKPOINT_DIFF_ENTRY_TYPE &&
-					raw.data &&
-					typeof raw.data === "object"
-				) {
+					if (typeof data.id === "string" && typeof data.pinned === "boolean") pendingPins.set(data.id, data.pinned);
+				} else if (raw.customType === CHECKPOINT_DIFF_ENTRY_TYPE) {
 					const data = raw.data as SessionCheckpointDiffEntry;
-					if (typeof data.checkpointId === "string" && Array.isArray(data.diffs)) {
-						persistedDiffsById.set(data.checkpointId, data.diffs);
-					}
+					if (typeof data.checkpointId === "string" && Array.isArray(data.diffs)) persistedDiffs.set(data.checkpointId, data.diffs);
 				}
 			}
 		}
-
-		// Apply persisted explicit checkpoint metadata & pin toggles
-		for (const explicit of explicitByIndex) {
-			const existing = this.getById(explicit.id);
-			if (existing) {
-				existing.title = explicit.title;
-				existing.summary = explicit.summary ?? existing.summary;
-				existing.explicitTitle = true;
-				if (explicit.pinned !== undefined) existing.pinned = explicit.pinned;
-			}
+		for (const item of explicit) {
+			const ckpt = this.getById(item.id);
+			if (!ckpt) continue;
+			ckpt.title = item.title; ckpt.summary = item.summary ?? ckpt.summary; ckpt.explicitTitle = true;
+			if (item.pinned !== undefined) ckpt.pinned = item.pinned;
 		}
-		for (const [id, pinned] of pendingPins) {
-			const existing = this.getById(id);
-			if (existing) existing.pinned = pinned;
+		for (const [id, pinned] of pendingPins) { const ckpt = this.getById(id); if (ckpt) ckpt.pinned = pinned; }
+		for (const [id, diffs] of persistedDiffs) this.applyTurnDiffs(id, diffs);
+		for (const ckpt of this.checkpoints) {
+			for (const tool of ckpt.tools) tool.version = ++nextRevision;
+			ckpt.version = ++nextRevision;
 		}
-		for (const [checkpointId, diffs] of persistedDiffsById) {
-			this.applyTurnDiffs(checkpointId, diffs);
-		}
+		this.touch();
 	}
 
-	/**
-	 * Applies authoritative per-turn diffs (e.g. from pre/post git tree snapshots or
-	 * persisted session entries) onto a checkpoint. Replaces 0-line codemode stubs and
-	 * captures bash/committed edits while preserving any non-empty diffs for files outside git.
-	 */
-	applyTurnDiffs(
-		checkpointId: string,
-		turnDiffs: readonly FileDiffRecord[],
-		cwd?: string,
-	): boolean {
+	applyTurnDiffs(checkpointId: string, turnDiffs: readonly FileDiffRecord[], cwd?: string): boolean {
 		const ckpt = this.getById(checkpointId);
-		if (!ckpt || turnDiffs.length === 0) return false;
-
-		const normalizedIncoming = turnDiffs
-			.filter((d) => d && typeof d.path === "string" && d.path.trim().length > 0)
-			.map((d) => ({
-				...d,
-				path: normalizeDiffPath(d.path, cwd),
-				source: "checkpoint" as const,
-				checkpointId: ckpt.id,
-				lines: Array.isArray(d.lines) ? d.lines : [],
-			}));
-		if (normalizedIncoming.length === 0) return false;
-
+		if (!ckpt || !turnDiffs.length) return false;
 		const byPath = new Map<string, FileDiffRecord>();
-		for (const d of normalizedIncoming) {
-			byPath.set(d.path, d);
+		for (const d of turnDiffs) if (d && typeof d.path === "string" && d.path.trim()) {
+			const path = normalizeDiffPath(d.path, cwd);
+			byPath.set(path, { ...d, path, source: "checkpoint", checkpointId: ckpt.id, lines: Array.isArray(d.lines) ? d.lines : [] });
 		}
-		// Preserve any existing non-empty diffs for files not in the git snapshot (e.g. outside repo)
+		if (!byPath.size) return false;
 		for (const existing of ckpt.diffs) {
-			const key = normalizeDiffPath(existing.path, cwd);
-			if (!byPath.has(key) && existing.lines.length > 0) {
-				byPath.set(key, { ...existing, path: key, checkpointId: ckpt.id });
-			}
+			const path = normalizeDiffPath(existing.path, cwd);
+			if (!byPath.has(path) && existing.lines.length) byPath.set(path, { ...existing, path, checkpointId: ckpt.id });
 		}
 		ckpt.diffs = [...byPath.values()];
+		this.touch(ckpt);
 		return true;
 	}
 
-	// ── Live Event Updaters (work even when sidebar/Zen is collapsed!) ────────
-
-	private static joinParagraphs(committed: string, streaming: string): string {
-		const left = committed.trim();
-		const right = streaming.trim();
-		if (left && right) return `${left}\n\n${right}`;
-		return left || right;
-	}
-
-	onUserPrompt(text: string): Checkpoint {
-		if (this.activeTurn) {
-			this.activeTurn.streaming = false;
-			this.activeTurn.livePhase = undefined;
-		}
-		this.committedAssistantText = "";
-		this.committedThinkingText = "";
-		this.streamingAssistantText = "";
-		this.streamingThinkingText = "";
-		this.liveThinkingEntry = null;
-		this.liveAssistantEntry = null;
-		const index = this.checkpoints.length + 1;
-		const ckpt: Checkpoint = {
-			id: formatCheckpointId(index),
-			index,
-			title: summarizePromptTitle(text),
-			explicitTitle: false,
-			pinned: false,
-			streaming: true,
-			livePhase: "thinking",
-			createdAt: Date.now(),
-			userPrompt: text,
-			assistantText: "",
-			thinkingText: "",
-			tools: [],
-			diffs: [],
-			timeline: [],
-		};
+	onUserPrompt(prompt: string): Checkpoint {
+		if (this.activeTurn) { this.activeTurn.streaming = false; this.activeTurn.livePhase = undefined; this.touch(this.activeTurn); }
+		this.resetTurnText();
+		const ckpt = newCheckpoint(this.checkpoints.length + 1, summarizePromptTitle(prompt), Date.now(), prompt);
+		ckpt.streaming = true; ckpt.livePhase = "thinking";
 		this.pushCheckpoint(ckpt);
-		this.activeTurn = ckpt;
-		return ckpt;
+		return this.activeTurn = ckpt;
 	}
 
-	/** Called on `message_start` for an assistant message within a multi-step turn. */
+	onAgentPing(meta: { title: string; promptText: string; ping: AgentPingRecord; createdAt?: number }): Checkpoint {
+		if (this.activeTurn) { this.activeTurn.streaming = false; this.activeTurn.livePhase = undefined; this.touch(this.activeTurn); }
+		this.resetTurnText();
+		const ckpt = newCheckpoint(this.checkpoints.length + 1, meta.title, meta.createdAt ?? Date.now(), meta.promptText);
+		ckpt.agentPing = meta.ping;
+		ckpt.streaming = true; ckpt.livePhase = "thinking";
+		this.pushCheckpoint(ckpt);
+		return this.activeTurn = ckpt;
+	}
+
+	private commitStream(kind: "assistant" | "thinking"): void {
+		const streaming = kind === "assistant" ? this.streamingAssistantText : this.streamingThinkingText;
+		if (!streaming) return;
+		if (kind === "assistant") {
+			this.committedAssistantText = joinParagraphs(this.committedAssistantText, streaming);
+			this.streamingAssistantText = "";
+		} else {
+			this.committedThinkingText = joinParagraphs(this.committedThinkingText, streaming);
+			this.streamingThinkingText = "";
+		}
+	}
+
 	onAssistantStart(content?: unknown): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		ckpt.streaming = true;
-		// Commit any prior un-ended streaming buffer before starting the next assistant message
-		if (this.streamingAssistantText) {
-			this.committedAssistantText = CheckpointStore.joinParagraphs(
-				this.committedAssistantText,
-				this.streamingAssistantText,
-			);
-			this.streamingAssistantText = "";
-		}
-		if (this.streamingThinkingText) {
-			this.committedThinkingText = CheckpointStore.joinParagraphs(
-				this.committedThinkingText,
-				this.streamingThinkingText,
-			);
-			this.streamingThinkingText = "";
-		}
-		this.liveThinkingEntry = null;
-		this.liveAssistantEntry = null;
+		this.commitStream("assistant"); this.commitStream("thinking");
+		this.liveThinkingEntry = this.liveAssistantEntry = null;
 		ckpt.livePhase = "thinking";
-		if (content !== undefined) {
-			return this.onAssistantUpdate(content);
+		if (content === undefined) {
+			this.touch(ckpt);
+			return ckpt;
 		}
-		return ckpt;
+		return this.onAssistantUpdate(content);
 	}
 
-	onAssistantUpdate(
-		content: unknown,
-		assistantMessageEvent?: Record<string, unknown>,
-	): Checkpoint {
-		const ckpt = this.ensureActiveTurn();
+	private updateLiveEntry(ckpt: Checkpoint, kind: "assistant" | "thinking", value: string): void {
+		if (!value) return;
+		const current = kind === "assistant" ? this.liveAssistantEntry : this.liveThinkingEntry;
+		if (current) { current.text = value; return; }
+		if (kind === "assistant") {
+			const entry = { kind, text: value } as const;
+			this.ensureTimeline(ckpt).push(entry);
+			this.liveAssistantEntry = entry;
+		} else {
+			const entry = { kind, text: value } as const;
+			this.ensureTimeline(ckpt).push(entry);
+			this.liveThinkingEntry = entry;
+		}
+	}
+
+	onAssistantUpdate(content: unknown, event?: Record<string, unknown>): Checkpoint {
+		const ckpt = this.ensureActiveTurn(), parsed = extractTextFromContent(content);
 		ckpt.streaming = true;
-
-		const parsed = extractTextFromContent(content);
-		const evType =
-			assistantMessageEvent && typeof assistantMessageEvent.type === "string"
-				? assistantMessageEvent.type
-				: undefined;
-		const evDelta =
-			assistantMessageEvent && typeof assistantMessageEvent.delta === "string"
-				? assistantMessageEvent.delta
-				: undefined;
-
-		if (parsed.text) {
-			this.streamingAssistantText = parsed.text;
-		} else if (evType === "text_delta" && evDelta) {
-			this.streamingAssistantText += evDelta;
-		}
-
-		if (parsed.thinking) {
-			this.streamingThinkingText = parsed.thinking;
-		} else if (evType === "thinking_delta" && evDelta) {
-			this.streamingThinkingText += evDelta;
-		}
-
-		const tl = this.ensureTimeline(ckpt);
-		if (this.streamingThinkingText) {
-			if (!this.liveThinkingEntry) {
-				this.liveThinkingEntry = { kind: "thinking", text: this.streamingThinkingText };
-				tl.push(this.liveThinkingEntry);
-			} else {
-				this.liveThinkingEntry.text = this.streamingThinkingText;
-			}
-		}
-		if (this.streamingAssistantText) {
-			if (!this.liveAssistantEntry) {
-				this.liveAssistantEntry = { kind: "assistant", text: this.streamingAssistantText };
-				tl.push(this.liveAssistantEntry);
-			} else {
-				this.liveAssistantEntry.text = this.streamingAssistantText;
-			}
-		}
-
-		if (evType === "text_delta" || evType === "text_start" || parsed.text) {
-			ckpt.livePhase = "text";
-		} else if (evType === "thinking_delta" || evType === "thinking_start" || parsed.thinking) {
-			ckpt.livePhase = "thinking";
-		}
-
-		// Surface in-flight toolCall blocks as soon as the model starts generating them
-		if (parsed.toolCalls.length > 0) {
+		const type = text(event?.type), delta = text(event?.delta);
+		if (parsed.text) this.streamingAssistantText = parsed.text;
+		else if (type === "text_delta" && delta) this.streamingAssistantText += delta;
+		if (parsed.thinking) this.streamingThinkingText = parsed.thinking;
+		else if (type === "thinking_delta" && delta) this.streamingThinkingText += delta;
+		this.updateLiveEntry(ckpt, "thinking", this.streamingThinkingText);
+		this.updateLiveEntry(ckpt, "assistant", this.streamingAssistantText);
+		if (type === "text_delta" || type === "text_start" || parsed.text) ckpt.livePhase = "text";
+		else if (type === "thinking_delta" || type === "thinking_start" || parsed.thinking) ckpt.livePhase = "thinking";
+		if (parsed.toolCalls.length) {
 			ckpt.livePhase = "tool";
 			for (const tc of parsed.toolCalls) {
 				if (tc.name === "checkpoint") continue;
-				const target = describeToolTarget(tc.name, tc.arguments);
-				const existing = ckpt.tools.find((t) => t.id === tc.id);
-				if (!existing) {
-					ckpt.tools.push({
-						id: tc.id,
-						name: tc.name,
-						target,
-						status: "running",
-						summary: "preparing…",
-						output: "",
-						startedAt: Date.now(),
-						expanded: false,
-					});
-				} else if (existing.status === "running" && target && target !== tc.name) {
+				const target = describeToolTarget(tc.name, tc.arguments), existing = ckpt.tools.find((t) => t.id === tc.id);
+				if (!existing) ckpt.tools.push({ ...newTool(tc.id, tc.name, target, Date.now()), summary: "preparing…" });
+				else if (existing.status === "running" && target && target !== tc.name && existing.target !== target) {
 					existing.target = target;
+					existing.version = ++nextRevision;
 				}
 				this.appendTimelineTool(ckpt, tc.id);
 			}
-		} else if (evType === "toolcall_start" || evType === "toolcall_delta") {
-			ckpt.livePhase = "tool";
-		}
-
-		ckpt.assistantText = CheckpointStore.joinParagraphs(
-			this.committedAssistantText,
-			this.streamingAssistantText,
-		);
-		ckpt.thinkingText = CheckpointStore.joinParagraphs(
-			this.committedThinkingText,
-			this.streamingThinkingText,
-		);
+		} else if (type === "toolcall_start" || type === "toolcall_delta") ckpt.livePhase = "tool";
+		ckpt.assistantText = joinParagraphs(this.committedAssistantText, this.streamingAssistantText);
+		ckpt.thinkingText = joinParagraphs(this.committedThinkingText, this.streamingThinkingText);
+		this.touch(ckpt);
 		return ckpt;
 	}
 
 	onAssistantEnd(
-		content: unknown,
-		usage?: Partial<PromptCacheUsage> & { totalTokens?: number; cost?: { total?: number } },
-		meta?: { stopReason?: string; errorMessage?: string; model?: string; thinkingLevel?: string; timestamp?: number },
+		content: unknown, usage?: Partial<PromptCacheUsage> & { totalTokens?: number; cost?: { total?: number } },
+		meta?: CacheMeta & { stopReason?: string; errorMessage?: string },
 	): Checkpoint {
-		const ckpt = this.ensureActiveTurn();
-		const parsed = extractTextFromContent(content);
-		const finalText = parsed.text || this.streamingAssistantText;
-		const finalThinking = parsed.thinking || this.streamingThinkingText;
-
-		const tl = this.ensureTimeline(ckpt);
+		const ckpt = this.ensureActiveTurn(), parsed = extractTextFromContent(content);
+		const finalText = parsed.text || this.streamingAssistantText, finalThinking = parsed.thinking || this.streamingThinkingText;
 		if (finalThinking) {
-			this.committedThinkingText = CheckpointStore.joinParagraphs(
-				this.committedThinkingText,
-				finalThinking,
-			);
-			if (this.liveThinkingEntry) {
-				this.liveThinkingEntry.text = finalThinking;
-			} else {
-				tl.push({ kind: "thinking", text: finalThinking });
-			}
+			this.committedThinkingText = joinParagraphs(this.committedThinkingText, finalThinking);
+			this.updateLiveEntry(ckpt, "thinking", finalThinking);
 		}
 		if (finalText) {
-			this.committedAssistantText = CheckpointStore.joinParagraphs(
-				this.committedAssistantText,
-				finalText,
-			);
-			if (this.liveAssistantEntry) {
-				this.liveAssistantEntry.text = finalText;
-			} else {
-				tl.push({ kind: "assistant", text: finalText });
-			}
+			this.committedAssistantText = joinParagraphs(this.committedAssistantText, finalText);
+			this.updateLiveEntry(ckpt, "assistant", finalText);
 		}
 		if ((meta?.stopReason === "error" || meta?.stopReason === "aborted") && meta.errorMessage) {
 			const aborted = meta.stopReason === "aborted";
-			const notice = aborted ? `_${meta.errorMessage}_` : `**Error:** ${meta.errorMessage}`;
-			this.committedAssistantText = CheckpointStore.joinParagraphs(
-				this.committedAssistantText,
-				notice,
-			);
-			tl.push({ kind: "error", text: meta.errorMessage, aborted });
+			this.committedAssistantText = joinParagraphs(this.committedAssistantText, aborted ? `_${meta.errorMessage}_` : `**Error:** ${meta.errorMessage}`);
+			this.ensureTimeline(ckpt).push({ kind: "error", text: meta.errorMessage, aborted });
 		}
-
-		this.streamingAssistantText = "";
-		this.streamingThinkingText = "";
-		this.liveThinkingEntry = null;
-		this.liveAssistantEntry = null;
+		this.clearLive();
 		ckpt.assistantText = this.committedAssistantText;
 		ckpt.thinkingText = this.committedThinkingText;
-
-		if (typeof usage?.totalTokens === "number") {
-			ckpt.tokensUsed = (ckpt.tokensUsed ?? 0) + usage.totalTokens;
-		}
-		if (typeof usage?.cost?.total === "number") {
-			ckpt.costUsd = (ckpt.costUsd ?? 0) + usage.cost.total;
-		}
-		if (usage) {
-			const cacheRes = this.cacheTracker.recordTurn({
-				usage,
-				timestamp: meta?.timestamp,
-				model: meta?.model,
-				thinkingLevel: meta?.thinkingLevel,
-				checkpointId: ckpt.id,
-			});
-			if (cacheRes.recorded) {
-				ckpt.inputTokens = (ckpt.inputTokens ?? 0) + cacheRes.input;
-				ckpt.outputTokens = (ckpt.outputTokens ?? 0) + cacheRes.output;
-				ckpt.cacheReadTokens = (ckpt.cacheReadTokens ?? 0) + cacheRes.cacheRead;
-				ckpt.cacheWriteTokens = (ckpt.cacheWriteTokens ?? 0) + cacheRes.cacheWrite;
-				if (cacheRes.savingsUsd > 0) {
-					ckpt.cacheSavingsUsd = (ckpt.cacheSavingsUsd ?? 0) + cacheRes.savingsUsd;
-				}
-				if (cacheRes.isMiss && cacheRes.breakEvent) {
-					ckpt.cacheMiss = true;
-					ckpt.cacheBreakReason = cacheRes.breakEvent.reason;
-					ckpt.cacheBreakDetail = cacheRes.breakEvent.detail;
-				}
-				this.lastCacheTurnResult = cacheRes;
-			}
-		}
+		if (usage) this.addUsage(ckpt, usage, meta ?? {});
+		this.touch(ckpt);
 		return ckpt;
 	}
 
 	onToolStart(toolCallId: string, toolName: string, args: Record<string, unknown>): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		if (toolName === "checkpoint") return ckpt;
-		const isAsk = isAskUserQuestionTool(toolName);
-		ckpt.streaming = true;
-		ckpt.livePhase = isAsk ? "waiting_user" : "tool";
+		const asking = isAskUserQuestionTool(toolName), target = describeToolTarget(toolName, args);
+		ckpt.streaming = true; ckpt.livePhase = asking ? "waiting_user" : "tool";
 		this.toolArgsById.set(toolCallId, { name: toolName, args });
-		const target = describeToolTarget(toolName, args);
-		const initialSummary = isAsk ? "awaiting answer…" : "running…";
-		const existing = ckpt.tools.find((t) => t.id === toolCallId);
-		if (!existing) {
-			ckpt.tools.push({
-				id: toolCallId,
-				name: toolName,
-				target,
-				status: "running",
-				summary: initialSummary,
-				output: "",
-				startedAt: Date.now(),
-				expanded: false,
-				args,
-			});
+		let rec = ckpt.tools.find((t) => t.id === toolCallId);
+		if (!rec) {
+			rec = { ...newTool(toolCallId, toolName, target, Date.now()), summary: asking ? "awaiting answer…" : "running…", args };
+			ckpt.tools.push(rec);
 		} else {
-			existing.target = target;
-			existing.status = "running";
-			existing.summary = initialSummary;
-			existing.args = args;
+			Object.assign(rec, { target, status: "running", summary: asking ? "awaiting answer…" : "running…", args });
 		}
 		this.appendTimelineTool(ckpt, toolCallId);
-		this.liveThinkingEntry = null;
-		this.liveAssistantEntry = null;
+		this.liveThinkingEntry = this.liveAssistantEntry = null;
+		this.touch(ckpt, rec);
 		return ckpt;
 	}
 
@@ -1401,202 +848,86 @@ export class CheckpointStore {
 		ckpt.livePhase = "waiting_user";
 		const rec = ckpt.tools.find((t) => t.id === toolCallId);
 		if (rec) {
-			if (target && target !== "questionnaire") {
-				rec.target = target;
-			}
-			if (rec.status === "running") {
-				rec.summary = "awaiting answer…";
-			}
+			if (target && target !== "questionnaire") rec.target = target;
+			if (rec.status === "running") rec.summary = "awaiting answer…";
 		}
+		this.touch(ckpt, rec);
 	}
 
 	onToolUpdate(toolCallId: string, toolName: string, partialResult: unknown): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		if (toolName === "checkpoint") return ckpt;
-		const rec = ckpt.tools.find((t) => t.id === toolCallId);
-		if (!rec) return ckpt;
-		const resObj =
-			partialResult && typeof partialResult === "object"
-				? (partialResult as Record<string, unknown>)
-				: {};
-		const parsed = extractTextFromContent(resObj.content);
-		if (parsed.text) {
+		const rec = ckpt.tools.find((t) => t.id === toolCallId), parsed = extractTextFromContent(record(partialResult).content);
+		if (rec && parsed.text) {
 			rec.output = parsed.text;
-			const lastLine = lastNonEmptyLine(parsed.text) ?? "running…";
-			const short = lastLine.length > 36 ? `${lastLine.slice(0, 33)}…` : lastLine;
-			rec.summary = `… ${short}`;
+			rec.summary = `… ${short(lastNonEmptyLine(parsed.text) ?? "running…", 36)}`;
+			this.touch(ckpt, rec);
 		}
 		return ckpt;
 	}
 
-	onToolEnd(
-		toolCallId: string,
-		toolName: string,
-		result: unknown,
-		isError: boolean,
-	): Checkpoint {
+	onToolEnd(toolCallId: string, toolName: string, result: unknown, isError: boolean): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		if (toolName === "checkpoint") return ckpt;
-		const rec = ckpt.tools.find((t) => t.id === toolCallId);
-		const now = Date.now();
-		const resObj = result && typeof result === "object" ? (result as Record<string, unknown>) : {};
-		const parsed = extractTextFromContent(resObj.content);
-
+		const rec = ckpt.tools.find((t) => t.id === toolCallId), res = record(result), parsed = extractTextFromContent(res.content);
 		const saved = this.toolArgsById.get(toolCallId);
 		if (rec) {
-			rec.durationMs = Math.max(1, now - rec.startedAt);
+			rec.durationMs = Math.max(1, Date.now() - rec.startedAt);
 			if (isAskUserQuestionTool(toolName)) {
-				const formatted = formatAskUserResult(
-					saved?.args,
-					resObj.details,
-					parsed.text,
-					isError,
-				);
+				const formatted = formatAskUserResult(saved?.args, res.details, parsed.text, isError);
 				rec.status = isError ? "error" : formatted.cancelled ? "cancelled" : "ok";
-				rec.output = formatted.output;
-				rec.summary = formatted.summary;
-				if (ckpt.livePhase === "waiting_user") {
-					ckpt.livePhase = "tool";
-				}
+				rec.output = formatted.output; rec.summary = formatted.summary;
+				if (ckpt.livePhase === "waiting_user") ckpt.livePhase = "tool";
 			} else {
-				rec.status = isError ? "error" : "ok";
-				rec.output = parsed.text;
-				const firstLine = firstNonEmptyLine(parsed.text) ?? "done";
-				const short = firstLine.length > 36 ? `${firstLine.slice(0, 33)}…` : firstLine;
-				rec.summary = `${short} · ${rec.durationMs}ms`;
+				rec.status = isError ? "error" : "ok"; rec.output = parsed.text;
+				rec.summary = `${short(firstNonEmptyLine(parsed.text) ?? "done", 36)} · ${rec.durationMs}ms`;
 			}
 		}
-
-		if (saved && !isError && !isAskUserQuestionTool(toolName)) {
-			const diffs = buildDiffsFromToolCall(saved.name, saved.args, resObj.details);
-			if (diffs.length > 0) {
-				let addSum = 0;
-				let delSum = 0;
-				for (const diff of diffs) {
-					mergeDiff(ckpt.diffs, diff);
-					addSum += diff.added;
-					delSum += diff.removed;
-				}
-				if (rec && (addSum > 0 || delSum > 0)) {
-					rec.summary = `+${addSum} -${delSum} · ${rec.durationMs ?? 1}ms`;
-				}
-			}
-		}
+		if (saved && !isError && !isAskUserQuestionTool(toolName)) this.addDiffs(ckpt, saved, res.details, rec, true);
+		this.touch(ckpt, rec);
 		return ckpt;
 	}
 
 	onAgentEnd(): void {
-		if (this.activeTurn) {
-			if (this.streamingAssistantText) {
-				this.committedAssistantText = CheckpointStore.joinParagraphs(
-					this.committedAssistantText,
-					this.streamingAssistantText,
-				);
-				this.activeTurn.assistantText = this.committedAssistantText;
-				this.streamingAssistantText = "";
-			}
-			if (this.streamingThinkingText) {
-				this.committedThinkingText = CheckpointStore.joinParagraphs(
-					this.committedThinkingText,
-					this.streamingThinkingText,
-				);
-				this.activeTurn.thinkingText = this.committedThinkingText;
-				this.streamingThinkingText = "";
-			}
-			for (const tool of this.activeTurn.tools) {
-				if (tool.status === "running") {
-					tool.status = "cancelled";
-					if (!tool.output) tool.summary = "interrupted";
-				}
-			}
-			this.liveThinkingEntry = null;
-			this.liveAssistantEntry = null;
-			this.activeTurn.streaming = false;
-			this.activeTurn.livePhase = undefined;
+		const ckpt = this.activeTurn;
+		if (!ckpt) return;
+		this.commitStream("assistant"); this.commitStream("thinking");
+		ckpt.assistantText = this.committedAssistantText;
+		ckpt.thinkingText = this.committedThinkingText;
+		for (const tool of ckpt.tools) if (tool.status === "running") {
+			tool.status = "cancelled";
+			if (!tool.output) tool.summary = "interrupted";
+			tool.version = ++nextRevision;
 		}
+		this.liveThinkingEntry = this.liveAssistantEntry = null;
+		ckpt.streaming = false; ckpt.livePhase = undefined;
+		this.touch(ckpt);
 	}
 
-	/**
-	 * Called by the model's lightweight `checkpoint` tool.
-	 * Upgrades the active turn checkpoint with a clean commit-style title & summary
-	 * (or creates a new milestone checkpoint if the active turn already has a distinct explicit checkpoint).
-	 */
 	recordExplicitCheckpoint(title: string, summary?: string, pin?: boolean): Checkpoint {
-		const cleanTitle = title.trim().slice(0, 80) || "Milestone checkpoint";
-		const cleanSummary = summary?.trim();
-
+		const cleanTitle = title.trim().slice(0, 80) || "Milestone checkpoint", cleanSummary = summary?.trim();
 		if (this.activeTurn && !this.activeTurn.explicitTitle) {
-			this.activeTurn.title = cleanTitle;
-			this.activeTurn.explicitTitle = true;
+			Object.assign(this.activeTurn, { title: cleanTitle, explicitTitle: true });
 			if (cleanSummary) this.activeTurn.summary = cleanSummary;
 			if (pin !== undefined) this.activeTurn.pinned = pin;
+			this.touch(this.activeTurn);
 			return this.activeTurn;
 		}
-
-		const index = this.checkpoints.length + 1;
-		const ckpt: Checkpoint = {
-			id: formatCheckpointId(index),
-			index,
-			title: cleanTitle,
-			summary: cleanSummary,
-			explicitTitle: true,
-			pinned: pin ?? false,
-			streaming: false,
-			createdAt: Date.now(),
-			userPrompt: this.activeTurn?.userPrompt ?? "",
-			assistantText: cleanSummary ?? "",
-			thinkingText: "",
-			tools: [],
-			diffs: [],
-		};
+		const ckpt = newCheckpoint(this.checkpoints.length + 1, cleanTitle, Date.now(), this.activeTurn?.userPrompt ?? "");
+		Object.assign(ckpt, { summary: cleanSummary, explicitTitle: true, pinned: pin ?? false, assistantText: cleanSummary ?? "" });
+		delete ckpt.timeline;
 		this.pushCheckpoint(ckpt);
 		return ckpt;
 	}
 
 	onUserBashStart(command: string, excludeFromContext = false): Checkpoint {
-		if (this.activeUserBash) {
-			this.onUserBashEnd({ cancelled: true });
-		}
-		const now = Date.now();
-		const index = this.checkpoints.length + 1;
-		const prefix = excludeFromContext ? "!!" : "!";
-		const promptText = `${prefix}${command}`;
-		const toolId = `user-bash-live-${++this.userBashSeq}`;
-		const bashRec: UserBashRecord = {
-			command,
-			excludeFromContext,
-			status: "running",
-			output: "",
-		};
-		const ckpt: Checkpoint = {
-			id: formatCheckpointId(index),
-			index,
-			title: summarizePromptTitle(promptText),
-			explicitTitle: false,
-			pinned: false,
-			streaming: true,
-			livePhase: "bash",
-			createdAt: now,
-			userPrompt: promptText,
-			assistantText: "",
-			thinkingText: "",
-			tools: [
-				{
-					id: toolId,
-					name: excludeFromContext ? "!!bash" : "!bash",
-					target: command,
-					status: "running",
-					summary: "running…",
-					output: "",
-					startedAt: now,
-					expanded: true,
-					args: { command, excludeFromContext },
-				},
-			],
-			diffs: [],
-			userBash: bashRec,
-			timeline: [{ kind: "tool", toolId }],
-		};
+		if (this.activeUserBash) this.onUserBashEnd({ cancelled: true });
+		const now = Date.now(), prompt = `${excludeFromContext ? "!!" : "!"}${command}`, toolId = `user-bash-live-${++this.userBashSeq}`;
+		const ckpt = newCheckpoint(this.checkpoints.length + 1, summarizePromptTitle(prompt), now, prompt);
+		ckpt.streaming = true; ckpt.livePhase = "bash";
+		ckpt.userBash = { command, excludeFromContext, status: "running", output: "" };
+		ckpt.tools = [{ ...newTool(toolId, excludeFromContext ? "!!bash" : "!bash", command, now), expanded: true, args: { command, excludeFromContext } }];
+		ckpt.timeline = [{ kind: "tool", toolId }];
 		this.pushCheckpoint(ckpt);
 		this.activeUserBash = { ckpt, toolId, startedAt: now };
 		return ckpt;
@@ -1605,85 +936,47 @@ export class CheckpointStore {
 	onUserBashUpdate(output: string): Checkpoint | undefined {
 		const active = this.activeUserBash;
 		if (!active) return undefined;
-		const { ckpt, toolId } = active;
-		if (ckpt.userBash) {
-			ckpt.userBash.output = output;
-		}
-		const rec = ckpt.tools.find((t) => t.id === toolId);
+		const { ckpt, toolId } = active, rec = ckpt.tools.find((t) => t.id === toolId);
+		if (ckpt.userBash) ckpt.userBash.output = output;
 		if (rec) {
 			rec.output = output;
-			const lastLine = lastNonEmptyLine(output);
-			if (lastLine) {
-				const short = lastLine.length > 36 ? `${lastLine.slice(0, 33)}…` : lastLine;
-				rec.summary = `… ${short}`;
-			}
+			const line = lastNonEmptyLine(output);
+			if (line) rec.summary = `… ${short(line, 36)}`;
 		}
+		this.touch(ckpt, rec);
 		return ckpt;
 	}
 
 	onUserBashEnd(result: {
-		output?: string;
-		exitCode?: number;
-		cancelled?: boolean;
-		truncated?: boolean;
-		fullOutputPath?: string;
-		fullOutputError?: string;
-		errorMessage?: string;
-		entryId?: string;
+		output?: string; exitCode?: number; cancelled?: boolean; truncated?: boolean;
+		fullOutputPath?: string; fullOutputError?: string; errorMessage?: string; entryId?: string;
 	}): Checkpoint | undefined {
 		const active = this.activeUserBash;
 		if (!active) return undefined;
 		this.activeUserBash = null;
-		const { ckpt, toolId, startedAt } = active;
-		const durationMs = Math.max(0, Date.now() - startedAt);
-		const cancelled = result.cancelled === true;
-		const exitCode = result.exitCode;
+		const { ckpt, toolId, startedAt } = active, durationMs = Math.max(0, Date.now() - startedAt);
+		const cancelled = result.cancelled === true, exitCode = result.exitCode;
 		const failed = Boolean(result.errorMessage) || (exitCode !== undefined && exitCode !== 0);
 		const status: UserBashRecord["status"] = cancelled ? "cancelled" : failed ? "error" : "ok";
-		const finalOutput =
-			result.output !== undefined
-				? result.output
-				: result.errorMessage && !ckpt.userBash?.output
-					? result.errorMessage
-					: (ckpt.userBash?.output ?? "");
-
-		ckpt.streaming = false;
-		ckpt.livePhase = undefined;
-		if (result.entryId) {
-			if (!ckpt.firstEntryId) ckpt.firstEntryId = result.entryId;
-			ckpt.tailEntryId = result.entryId;
-		}
-		if (ckpt.userBash) {
-			ckpt.userBash.status = status;
-			ckpt.userBash.output = finalOutput;
-			ckpt.userBash.exitCode = exitCode;
-			ckpt.userBash.cancelled = cancelled;
-			ckpt.userBash.truncated = result.truncated === true;
-			ckpt.userBash.fullOutputPath = result.fullOutputPath;
-			ckpt.userBash.fullOutputError = result.fullOutputError;
-			ckpt.userBash.durationMs = durationMs;
-		}
+		const output = result.output ?? (result.errorMessage && !ckpt.userBash?.output ? result.errorMessage : ckpt.userBash?.output ?? "");
+		ckpt.streaming = false; ckpt.livePhase = undefined;
+		if (result.entryId) { if (!ckpt.firstEntryId) ckpt.firstEntryId = result.entryId; ckpt.tailEntryId = result.entryId; }
+		if (ckpt.userBash) Object.assign(ckpt.userBash, {
+			status, output, exitCode, cancelled, truncated: result.truncated === true,
+			fullOutputPath: result.fullOutputPath, fullOutputError: result.fullOutputError, durationMs,
+		});
 		const rec = ckpt.tools.find((t) => t.id === toolId);
-		if (rec && ckpt.userBash) {
-			rec.status = status;
-			rec.durationMs = durationMs;
-			rec.output = finalOutput;
-			rec.summary = formatUserBashSummary(ckpt.userBash);
-		}
+		if (rec && ckpt.userBash) Object.assign(rec, { status, durationMs, output, summary: formatUserBashSummary(ckpt.userBash) });
+		this.touch(ckpt, rec);
 		return ckpt;
 	}
 
-	getActiveUserBash(): Checkpoint | undefined {
-		return this.activeUserBash?.ckpt;
-	}
+	getActiveUserBash(): Checkpoint | undefined { return this.activeUserBash?.ckpt; }
 
 	private ensureActiveTurn(): Checkpoint {
 		if (this.activeTurn) return this.activeTurn;
 		const latest = this.checkpoints.at(-1);
-		if (latest && latest.streaming && !latest.userBash) {
-			this.activeTurn = latest;
-			return latest;
-		}
+		if (latest?.streaming && !latest.userBash) return this.activeTurn = latest;
 		return this.onUserPrompt("");
 	}
 }

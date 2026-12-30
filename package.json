@@ -17,7 +17,11 @@
   },
   "scripts": {
     "test": "node --import ./tests/register-pi-host.mjs --test tests/*.test.ts",
-    "typecheck": "npx --no-install tsc --noEmit"
+    "typecheck": "npx --no-install tsc --noEmit",
+    "lint:comments": "eslint . && node scripts/ratchet-comments.mjs --check-elisp",
+    "lint:comments:ratchet": "node scripts/ratchet-comments.mjs --update",
+    "lint:comments:init": "node scripts/ratchet-comments.mjs --init",
+    "lint:comments:stats": "node scripts/ratchet-comments.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
@@ -25,5 +29,9 @@
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
+  },
+  "devDependencies": {
+    "@typescript-eslint/parser": "^8.50.0",
+    "eslint": "^9.39.0"
   }
 }
