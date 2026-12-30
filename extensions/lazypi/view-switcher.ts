@@ -162,10 +162,8 @@ export interface DefaultViewHandlers {
 	kanban?: (args?: string) => void | Promise<void>;
 	btw?: (args?: string) => void | Promise<void>;
 	handoff?: (args?: string) => void | Promise<void>;
-	workflows?: (args?: string) => void | Promise<void>;
 	quota?: (args?: string) => void | Promise<void>;
 	applyPreset?: (args?: string) => void | Promise<void>;
-	remote?: (args?: string) => void | Promise<void>;
 	emacs?: (args?: string) => void | Promise<void>;
 	presets?: (args?: string) => void | Promise<void>;
 	isActive?: (id: string) => boolean;
@@ -181,10 +179,8 @@ const DEFAULT_VIEW_SPECS: ReadonlyArray<
 	["kanban", "kanban", "Org Kanban", "/kanban", ["board", "org-kanban"], "view", "Org-mode taskboard columns & status triage", "output-mode", "g k"],
 	["btw", "btw", "Side-Question Overlay", "/btw", ["aside", "side"], "command", "Ask a transient side question without polluting main thread", "overlay", "g b"],
 	["handoff", "handoff", "Sibling Handoff", "/handoff", ["ho", "sibling"], "session", "Hand off current context into a fresh sibling session", "overlay"],
-	["workflows", "workflows", "Loops & Topologies", "/workflows", ["wf", "loops"], "mode", "Inspect and control active agent loops and topologies", "output-mode", "g w"],
 	["quota", "quota", "Usage & Quota", "/quota", ["usage", "limits"], "view", "Provider token usage, rate limits, and quota breakdown", "output-mode", "g q"],
 	["apply-preset", "applyPreset", "Apply Preset In-Place", "/apply-preset", ["ap", "preset-apply"], "mode", "Apply a subagent preset model and thinking budget in-place", "overlay"],
-	["remote", "remote", "Remote Herdr", "/remote", ["herdr", "ssh"], "tool", "Connect and manage remote Herdr workspaces", "overlay"],
 	["emacs", "emacs", "Emacs Companion", "/emacs", ["vterm", "elisp"], "tool", "Sync buffers, jump to definitions, and drive Emacs companion", "overlay"],
 	["presets", "presets", "Presets Modal", "/presets", ["subagents"], "command", "Configure and edit @preset subagent definitions", "overlay"],
 ];

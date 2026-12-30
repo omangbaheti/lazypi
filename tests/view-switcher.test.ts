@@ -17,21 +17,19 @@ const makeDefaultRegistry = (handlers: Parameters<typeof createDefaultViewEntrie
 
 describe("ViewSwitcherRegistry", () => {
 	it("registers, unregisters, lists, and ranks MRU/fuzzy entries", async () => {
-		const ids = ["review", "kanban", "btw", "handoff", "workflows", "quota", "apply-preset", "remote", "emacs", "presets"] as const;
+		const ids = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "emacs", "presets"] as const;
 		const called: string[] = [];
 		const registry = makeDefaultRegistry({
 			review: () => called.push("review"),
 			kanban: () => called.push("kanban"),
 			btw: () => called.push("btw"),
 			handoff: () => called.push("handoff"),
-			workflows: () => called.push("workflows"),
 			quota: () => called.push("quota"),
 			applyPreset: () => called.push("apply-preset"),
-			remote: () => called.push("remote"),
 			emacs: () => called.push("emacs"),
 			presets: () => called.push("presets"),
 		});
-		assert.equal(registry.list().length, 10);
+		assert.equal(registry.list().length, 8);
 		for (const id of ids) assert.ok(registry.has(id));
 		assert.equal(registry.unregister("emacs"), true);
 		assert.equal(registry.has("emacs"), false);
@@ -98,7 +96,6 @@ describe("ViewSwitcherModalController", () => {
 		const ran: string[] = [];
 		const registry = makeDefaultRegistry({
 			review: () => { ran.push("review"); },
-			workflows: () => { ran.push("workflows"); },
 			btw: () => { ran.push("btw"); },
 			kanban: () => { ran.push("kanban"); },
 			isActive: (id) => id === "review",
@@ -112,7 +109,7 @@ describe("ViewSwitcherModalController", () => {
 			["mode", undefined],
 			["command", undefined],
 			["session", "handoff"],
-			["tool", "remote"],
+			["tool", "emacs"],
 			["all", undefined],
 		] as const) {
 			modal.handleKey("\t");

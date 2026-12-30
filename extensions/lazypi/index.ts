@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { ASK_USER_BLOCKED_EVENT, ASK_USER_PROMPT_EVENT, AskUserQuestionTracker, describeAskUserTarget, isAskUserQuestionTool } from "./ask-user-question.ts";
-import { CHECKPOINT_ENTRY_TYPE, CheckpointStore, PIN_ENTRY_TYPE, UI_ENTRY_TYPE, extractPlainMessageText, resolveCheckpointForkEntryId } from "./checkpoints.ts";
+import { CHECKPOINT_ENTRY_TYPE, CheckpointStore, PIN_ENTRY_TYPE, UI_ENTRY_TYPE, extractPlainMessageText, isAgentPingMessage, parseAgentPingMeta, resolveCheckpointForkEntryId } from "./checkpoints.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
 import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
 import { emptyGitSummary, readGitSummary } from "./git.ts";
@@ -23,9 +23,9 @@ export { type AutoCompactionWarningInfo, type HarnessCompactionDropOptions, type
 const TASKBOARD_COMMANDS: ReadonlyArray<[string, string]> = [
 	["review", "Toggle LazyPi Diff Review mode"], ["kanban", "Open LazyPi Org-Mode Kanban board"],
 	["btw", "Open LazyPi /btw side-chat overlay"], ["aside", "Alias for /btw side-chat overlay"],
-	["handoff", "Distill context and spawn a clean sibling handoff session"], ["workflows", "Open LazyPi Workflows manager"],
+	["handoff", "Distill context and spawn a clean sibling handoff session"],
 	["quota", "Open LazyPi Provider Quota tracker"], ["apply-preset", "Apply a preset in-place to the current session (--revert to undo)"],
-	["remote", "Open LazyPi Remote Herdr hosts manager"], ["emacs", "Emacs Companion IPC status & jump"],
+	["emacs", "Emacs Companion IPC status & jump"],
 	["views", "Open LazyPi Taskboard View Switcher"],
 ];
 const LAZYPI_SUBCOMMANDS: ReadonlyArray<[string, string]> = [
@@ -56,7 +56,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let autocompleteInstalled = false, editorHookInstalled = false, inputGuardInstalled = false;
 	let pendingForkRequest: { checkpointId: string; entryId: string; name: string } | undefined;
 	let pendingPresetsModalArg: string | undefined;
-	let shutdownGen = 0, gitRefreshSeq = 0, lastStreamRenderAt = 0;
+	let shutdownGen = 0, gitRefreshSeq = 0, lastStreamRenderAt = 0, streamRenderIntervalMs = 50;
 	let mountTimer: ReturnType<typeof setTimeout> | undefined, refreshImmediate: ReturnType<typeof setImmediate> | undefined;
 	let gitRefreshTimer: ReturnType<typeof setTimeout> | undefined, streamRenderTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -72,15 +72,29 @@ export default function lazypi(pi: ExtensionAPI): void {
 		overlayMounted: false, lastSubmenuCommand: "", zenMode: false, lazyPiEnabled: true,
 		isStreaming: false, isShutDown: false, gitSummary: emptyGitSummary(), herdrSnapshot: null,
 		requestRender: () => state.overlayTui?.requestRender(),
-		flushStreamRender: () => { if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = undefined; } lastStreamRenderAt = Date.now(); state.view?.onCheckpointsChanged(); },
+		flushStreamRender: () => {
+			if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = undefined; }
+			const t0 = Date.now();
+			lastStreamRenderAt = t0;
+			state.view?.onCheckpointsChanged();
+			const dur = Date.now() - t0;
+			streamRenderIntervalMs = dur > 25 ? Math.min(120, Math.max(50, dur * 2)) : 50;
+		},
 		scheduleStreamRender: () => {
 			const elapsed = Date.now() - lastStreamRenderAt;
-			if (elapsed >= 33) { state.flushStreamRender(); return; }
-			streamRenderTimer ??= setTimeout(() => { streamRenderTimer = undefined; lastStreamRenderAt = Date.now(); state.view?.onCheckpointsChanged(); }, 33 - elapsed);
+			if (elapsed >= streamRenderIntervalMs) { state.flushStreamRender(); return; }
+			streamRenderTimer ??= setTimeout(() => {
+				streamRenderTimer = undefined;
+				const t0 = Date.now();
+				lastStreamRenderAt = t0;
+				state.view?.onCheckpointsChanged();
+				const dur = Date.now() - t0;
+				streamRenderIntervalMs = dur > 25 ? Math.min(120, Math.max(50, dur * 2)) : 50;
+			}, streamRenderIntervalMs - elapsed);
 		},
 		updateZenStatusBar: (ctx) => { const t = ctx ?? state.lastCtx; if (t?.hasUI) t.ui.setStatus("lazypi", state.lazyPiEnabled ? undefined : "LazyPi off (Alt+L / /lazypi on)"); },
 		refreshAll: (ctx) => refreshAll(ctx),
-		refreshThreads: (ctx) => threads.refreshThreads(ctx),
+		refreshThreads: (ctx, opts) => threads.refreshThreads(ctx, opts),
 		handlePromptSubmit: (ev) => handlePromptSubmit(ev),
 		openPresetsPopup: (args, ctx) => openPresetsPopup(args, ctx),
 		getAvailablePresetModels: () => getAvailableModelsRaw().map((m) => toPresetModelOption(m as unknown as Parameters<typeof toPresetModelOption>[0])),
@@ -105,7 +119,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	const overlay = createOverlayHost(state);
 	const services = createHostServices(state);
-	const threads = createThreadsController(state, { ensure: services.ensureWorkflowRuntime, sync: services.syncWorkflowsModal, dismiss: services.dismissWorkflowThread, extraNodes: services.getExtraThreadNodes });
+	const threads = createThreadsController(state);
 
 	const ensureExtensions = async (): Promise<ExtensionsManager> => {
 		if (!state.extensions) {
@@ -557,8 +571,8 @@ export default function lazypi(pi: ExtensionAPI): void {
 		state.isShutDown = false; shutdownGen++;
 		const nextSid = ctx.sessionManager?.getSessionId?.();
 		services.resetBtwIfSessionChanged(nextSid);
-		overlay.resetObservedContextBaseline(false, nextSid); overlay.observeInitialContext(ctx);
-		state.lastCtx = ctx; config = loadLazyPiConfig(); state.presetStore.reload(ctx.cwd);
+		overlay.resetObservedContextBaseline(false, nextSid); overlay.observeInitialContext(ctx); overlay.primeSessionGitBaseline(ctx.cwd);
+		state.lastCtx = ctx; config = loadLazyPiConfig(); state.presetStore.reload(ctx.cwd); threads.ensureArtifactWatcher(ctx);
 		state.lazyPiEnabled = config.autoOpen;
 		const restoredUi = restoreSessionState(ctx);
 		state.zenMode = restoredUi?.zenMode ?? (subagentContext.isSubagent ? true : config.zenMode);
@@ -661,6 +675,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (msg?.role === "user") {
 			const ckpt = state.checkpoints.onUserPrompt(extractPlainMessageText(msg.content));
 			overlay.bindTurnGitBaseline(ckpt.id, state.lastCtx?.cwd); state.view?.onNewTurnStarted(); state.updateZenStatusBar();
+		} else if (msg?.role === "custom" && isAgentPingMessage(msg)) {
+			const pingMeta = parseAgentPingMeta(msg);
+			if (pingMeta) {
+				const ckpt = state.checkpoints.onAgentPing({ ...pingMeta, createdAt: typeof msg.timestamp === "number" ? msg.timestamp : Date.now() });
+				threads.onSubagentPing(msg, state.lastCtx);
+				void overlay.captureAgentPingCheckpointDiff(ckpt.id, pingMeta.ping, state.lastCtx);
+				state.view?.onNewTurnStarted(); state.updateZenStatusBar(); state.flushStreamRender();
+			}
 		} else if (msg?.role === "assistant") { state.checkpoints.onAssistantStart(msg.content); state.flushStreamRender(); }
 	});
 	pi.on("message_update", async (ev) => {
@@ -687,16 +709,42 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("tool_execution_start", async (ev) => {
 		const args = (ev.args && typeof ev.args === "object" ? ev.args : {}) as Record<string, unknown>;
 		if (isAskUserQuestionTool(ev.toolName)) state.askUser.onToolStart(ev.toolCallId, args);
-		state.checkpoints.onToolStart(ev.toolCallId, ev.toolName, args); state.flushStreamRender();
+		state.checkpoints.onToolStart(ev.toolCallId, ev.toolName, args); state.scheduleStreamRender();
+		const l = ev.toolName.toLowerCase();
+		if (l === "edit" || l === "write" || l === "bash" || l.includes("edit") || l.includes("write")) {
+			overlay.markTurnModifyingTool();
+		}
+		if (l === "subagent" || l === "subagent_resume") {
+			overlay.recordSubagentGitBaseline(ev.toolCallId, typeof args.name === "string" ? args.name : undefined, state.lastCtx?.cwd);
+			threads.onSubagentToolStart(ev.toolCallId, ev.toolName, args, state.lastCtx);
+		} else if (l === "codemode") {
+			overlay.recordCodemodeGitBaseline(state.lastCtx?.cwd);
+			threads.ensureArtifactWatcher(state.lastCtx);
+		}
 	});
 	pi.on("tool_execution_update", async (ev) => { state.checkpoints.onToolUpdate(ev.toolCallId, ev.toolName, ev.partialResult); state.scheduleStreamRender(); });
 	pi.on("tool_execution_end", async (ev, ctx) => {
 		state.lastCtx = ctx;
 		if (isAskUserQuestionTool(ev.toolName)) state.askUser.onToolEnd(ev.toolCallId);
-		state.checkpoints.onToolEnd(ev.toolCallId, ev.toolName, ev.result, ev.isError); state.flushStreamRender();
+		state.checkpoints.onToolEnd(ev.toolCallId, ev.toolName, ev.result, ev.isError); state.scheduleStreamRender();
 		const l = ev.toolName.toLowerCase();
-		if (l === "edit" || l === "write" || l === "bash" || l === "codemode" || l.includes("edit") || l.includes("write")) { void overlay.syncLiveTurnDiff(ctx.cwd); scheduleGitRefresh(ctx, 200); }
-		if (l === "subagent" || l === "subagent_resume" || l === "subagent_cancel" || l === "subagent_stop") void threads.refreshThreads(ctx);
+		if (l === "edit" || l === "write" || l === "bash" || l.includes("edit") || l.includes("write")) {
+			overlay.markTurnModifyingTool();
+			overlay.scheduleLiveTurnDiff(ctx.cwd);
+			scheduleGitRefresh(ctx, 200);
+		} else if (l === "codemode") {
+			overlay.scheduleLiveTurnDiff(ctx.cwd);
+			scheduleGitRefresh(ctx, 200);
+		}
+		if (l === "subagent" || l === "subagent_resume") {
+			const details = ev.result && typeof ev.result === "object" ? ((ev.result as Record<string, unknown>).details as Record<string, unknown> | undefined) : undefined;
+			overlay.bindSubagentBaselineToSession(ev.toolCallId, details);
+			threads.onSubagentToolEnd(ev.toolCallId, ev.toolName, ev.result, Boolean(ev.isError), ctx);
+		} else if (l === "codemode") {
+			void threads.refreshThreads(ctx, { currentProjectOnly: true });
+		} else if (l === "subagent_cancel" || l === "subagent_stop") {
+			void threads.refreshThreads(ctx);
+		}
 	});
 	pi.on("user_bash", (ev, ctx) => { state.lastCtx = ctx; if (overlay.getActiveUserBash()?.command !== ev.command) overlay.beginUserBash(ev.command, ev.excludeFromContext, ctx, false); return undefined; });
 	pi.on("model_select", async (_e, ctx) => { state.lastCtx = ctx; state.requestRender(); });

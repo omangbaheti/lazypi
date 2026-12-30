@@ -3,7 +3,6 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { ApplicablePreset, PresetSessionAdapter, PresetSessionState } from "../extensions/lazypi/preset-apply.ts";
 import type { ProviderQuotaSnapshot } from "../extensions/lazypi/quota-tracker.ts";
-import type { RemoteHostSnapshot } from "../extensions/lazypi/remote-herdr.ts";
 import { TaskboardHub } from "../extensions/lazypi/taskboard-hub.ts";
 import type { FileDiffRecord } from "../extensions/lazypi/types.ts";
 import { assertNoForcedRgb, assertViewportBounds, stripAnsi, waitFor } from "./test-helpers.ts";
@@ -25,11 +24,6 @@ const sampleDiffFiles = (): FileDiffRecord[] => [{
 const sampleQuotas = (): ProviderQuotaSnapshot[] => [{
 	providerId: "claude", label: "Claude", state: "live", fetchedAt: Date.now(),
 	windows: [{ id: "5h", label: "5h", remainingPercent: 42, severity: "ok", resetsAt: Date.now() + 3600_000 }],
-}];
-const sampleRemotes = (): RemoteHostSnapshot[] => [{
-	host: { id: "devbox", label: "DevBox", sshTarget: "dev@example.com", enabled: true },
-	state: "online", fetchedAt: Date.now(),
-	sessions: [{ id: "sess-1", hostId: "devbox", name: "worker-1", status: "working", cwd: "/srv/app", updatedAt: Date.now() }],
 }];
 const fastPreset: ApplicablePreset = {
 	name: "fast", model: "openai/gpt-4o-mini", thinking: "low", skills: ["core"], tools: ["read"], mcpServers: [],
@@ -64,7 +58,6 @@ test("Ctrl+P View Switcher dispatches to Quota and slash commands/aliases route 
 		getPresetAdapter: () => adapter,
 		getPresets: () => [fastPreset],
 		getQuotaSnapshots: sampleQuotas,
-		getRemoteSnapshots: sampleRemotes,
 		onStatusMessage: (m) => messages.push(m),
 	});
 
@@ -78,7 +71,7 @@ test("Ctrl+P View Switcher dispatches to Quota and slash commands/aliases route 
 	assert.equal(hub.handleKey("\x1b"), true);
 	assert.equal(hub.isAnyModalOpen(), false);
 
-	for (const cmd of ["/views", "/kanban", "/workflows", "/quota", "/remote", "/board", "/usage", "/wf"]) {
+	for (const cmd of ["/views", "/kanban", "/quota", "/board", "/usage"]) {
 		assert.equal(await hub.dispatchSlashCommand(cmd), true, cmd);
 		assert.equal(hub.isAnyModalOpen(), true, cmd);
 		if (cmd === "/views") assert.equal(hub.viewSwitcherModal.isOpen, true);
@@ -222,14 +215,12 @@ test("/btw streams, runs in background with badge & toast, dismisses on Esc, and
 });
 
 test("compositeActiveModal stays bounded, dims backdrop, hit-tests mouse, and ViewOverlayHost unwinds cleanly", () => {
-	const hub = new TaskboardHub({ getQuotaSnapshots: sampleQuotas, getRemoteSnapshots: sampleRemotes, getDiffFiles: sampleDiffFiles });
+	const hub = new TaskboardHub({ getQuotaSnapshots: sampleQuotas, getDiffFiles: sampleDiffFiles });
 	for (const [name, open] of [
 		["view-switcher", () => hub.openViewSwitcher()],
 		["org-kanban", () => hub.openOrgKanban()],
 		["btw", () => hub.openBtw()],
-		["workflows", () => hub.openWorkflows()],
 		["quota", () => hub.openQuota()],
-		["remote", () => hub.openRemote()],
 	] as const) {
 		open();
 		assert.equal(hub.isAnyModalOpen(), true, name);
@@ -251,7 +242,8 @@ test("compositeActiveModal stays bounded, dims backdrop, hit-tests mouse, and Vi
 	hub.openQuota();
 	const dimScreen = Array.from({ length: 24 }, () => `\x1b[32m\x1b[1m${"G".repeat(50)}\x1b[0m\x1b[31m${"R".repeat(50)}\x1b[0m`);
 	hub.compositeActiveModal(dimScreen, 100, 24);
-	assert.ok(dimScreen[0]!.startsWith("\x1b[2;90m"));
+	assert.ok(dimScreen[0]!.startsWith("\x1b[2m"));
+	assert.equal(dimScreen[0]!.includes("\x1b[2;90m"), false);
 	assert.equal(dimScreen[0]!.includes("\x1b[32m") || dimScreen[0]!.includes("\x1b[31m"), false);
 	for (const line of dimScreen) assert.equal(visibleWidth(line), 100);
 	assertNoForcedRgb(dimScreen, "backdrop");

@@ -293,14 +293,14 @@ test("discovers sub-commands via public getSuggestions() even when another exten
 });
 
 test("all new LAZYPI_SUBCOMMANDS appear when typing /lazypi <subcmd>", () => {
-	const newSubcommands = ["review", "kanban", "btw", "handoff", "workflows", "quota", "apply-preset", "remote", "emacs", "views"]; const engine = makeEngine();
+	const newSubcommands = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "emacs", "views"]; const engine = makeEngine();
 	for (const sub of newSubcommands) {
 		assert.ok(engine.searchSlash(`/lazypi ${sub}`, 20).some((r) => r.value === `/lazypi ${sub}`), `expected /lazypi ${sub} to appear in slash suggestions`);
 	}
 });
 
 test("top-level taskboard slash commands are discoverable when registered in source.getCommands()", () => {
-	const topLevelCommands = ["review", "kanban", "btw", "handoff", "workflows", "quota", "apply-preset", "remote", "emacs", "views"];
+	const topLevelCommands = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "emacs", "views"];
 	const engine = makeEngine({
 		commands: topLevelCommands.map((name) => ({ name, description: `Open ${name}`, source: "extension" })) as any,
 		models: [],

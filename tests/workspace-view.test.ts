@@ -829,7 +829,7 @@ test("UI/UX audit regressions, compact tool interaction, context fill bars, Task
 		typeKeys(th.view, ["c", ..."Fix edge case here", "\r", "S"]);
 		assert.ok(th.getSubmitted().at(-1)?.includes("Fix edge case here"));
 		th.view.handleInput("\x1b");
-		for (const open of [() => th.view.openOrgKanban(), () => th.view.openBtwOverlay("Quick question"), () => th.view.openWorkflowsModal(), () => th.view.openQuotaModal(), () => th.view.openRemoteModal()]) {
+		for (const open of [() => th.view.openOrgKanban(), () => th.view.openBtwOverlay("Quick question"), () => th.view.openQuotaModal()]) {
 			open();
 			assert.ok(th.view.taskboardHub.isAnyModalOpen() && th.view.render(132).length > 0);
 			th.view.handleInput("i"); assert.notEqual(th.view.getActiveFocus(), "prompt");

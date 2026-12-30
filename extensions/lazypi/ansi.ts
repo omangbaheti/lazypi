@@ -95,6 +95,7 @@ export function wrapPlain(text: string, width: number): string[] {
 	for (const rawLine of normalizeLineEndings(text).split("\n")) {
 		const safeLine = sanitizeTerminalLine(rawLine);
 		if (!safeLine) out.push("");
+		else if (visibleWidth(safeLine) <= width) out.push(safeLine);
 		else out.push(...wrapTextWithAnsi(safeLine, width));
 	}
 	return out.length > 0 ? out : [""];
@@ -217,7 +218,7 @@ export function dimBackdropScreen(screen: string[], _width?: number, _height?: n
 		const raw = screen[i] ?? "";
 		if (!raw) continue;
 		const plain = raw.replace(STRIP_ALL_SGR_AND_CURSOR_RE, "");
-		screen[i] = plain.trim() ? `\x1b[2;90m${plain}${RESET}` : plain;
+		screen[i] = plain.trim() ? `\x1b[2m${plain}${RESET}` : plain;
 	}
 	return screen;
 }

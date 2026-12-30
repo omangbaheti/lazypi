@@ -1,9 +1,11 @@
-import { closeSync, type Dirent, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, type Dirent, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, type Stats, statSync, writeFileSync } from "node:fs";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import { fuzzyMatch } from "@earendil-works/pi-tui";
-import { readJsonFile, writeJsonAtomic } from "./fs-utils.ts";
+import { LruCache, readJsonFile, writeJsonAtomic } from "./fs-utils.ts";
 import type { HerdrPaneSnapshot, HerdrSnapshot } from "./herdr-bridge.ts";
 import { resolveAgentDir } from "./persistence.ts";
 import { normalizeLineEndings, normalizeWslPath, stripUtf8Bom } from "./terminal.ts";
@@ -33,7 +35,7 @@ export interface PersistedThreadStore {
 }
 export interface DiscoveredSubagentLink {
 	parentSessionPath: string; sessionPath: string; name: string; model?: string;
-	status: "working" | "done" | "error" | "cancelled"; worktreeBranch?: string; worktreePath?: string;
+	status: "working" | "done" | "error" | "cancelled"; live?: boolean; worktreeBranch?: string; worktreePath?: string;
 	createdMs: number; modifiedMs: number; summary?: string;
 }
 
@@ -52,7 +54,7 @@ const expandTilde = (raw: string, home: string): string =>
 	raw === "~" ? home : raw.startsWith("~/") || raw.startsWith("~\\") ? join(home, raw.slice(2)) : normalizeWslPath(raw);
 const treePrefix = (depth: number, anc: boolean[], isLast: boolean): string =>
 	depth > 0 ? anc.map((m) => (m ? "│ " : "  ")).join("") + (isLast ? "└─" : "├─") : "";
-const safeStat = (p: string) => { try { return statSync(p); } catch { return null; } };
+const safeStat = (p: string): Stats | null => { try { return statSync(p); } catch { return null; } };
 const isDirEntry = (parentDir: string, entry: Dirent): boolean =>
 	entry.isDirectory() || (entry.isSymbolicLink() && Boolean(safeStat(join(parentDir, entry.name))?.isDirectory()));
 const modelFromDetails = (details: Obj | undefined): string | undefined =>
@@ -64,6 +66,7 @@ const modelFromDetails = (details: Obj | undefined): string | undefined =>
 
 export function normalizeThreadPath(p: string | undefined): string {
 	if (!p) return "";
+	if (p.startsWith("pending-subagent:") || p.startsWith("synthetic:")) return p;
 	const wsl = normalizeWslPath(p);
 	try {
 		const resolved = resolve(wsl);
@@ -326,6 +329,119 @@ export function extractSubagentLinksFromEntries(parentSessionPath: string, entri
 export const extractSubagentLinksFromSessionFile = (sessionPath: string): DiscoveredSubagentLink[] =>
 	scanSessionFileFast(sessionPath).subagentLinks;
 
+const artifactScriptCache = new LruCache<string, { mtimeMs: number; size: number; parsed: { name?: string; sessionPath: string; childId?: string; createdMs: number; worktreePath?: string; model?: string } | null }>(1024);
+const subagentActivityCache = new LruCache<string, { mtimeMs: number; size: number; data: Record<string, unknown> | null }>(512);
+
+function readSubagentActivityCached(actPath: string): Record<string, unknown> | null {
+	const st = safeStat(actPath);
+	if (!st) {
+		subagentActivityCache.delete(actPath);
+		return null;
+	}
+	const cached = subagentActivityCache.get(actPath);
+	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.data;
+	const raw = readJsonFile<Record<string, unknown> | null>(actPath, null);
+	const data = isPlainObj(raw) ? raw : null;
+	subagentActivityCache.set(actPath, { mtimeMs: st.mtimeMs, size: st.size, data });
+	return data;
+}
+
+function parseSubagentLaunchScript(scriptPath: string, mtimeMs: number, size: number) {
+	const cached = artifactScriptCache.get(scriptPath);
+	if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.parsed;
+	let content = "";
+	try { content = readFileSync(scriptPath, "utf8"); } catch { return null; }
+	const sessionMatch = content.match(/^# Session:\s*(.+)$/m) ?? content.match(/PI_SUBAGENT_SESSION='([^']+)'/);
+	const sessionPath = normOpt(sessionMatch?.[1]?.trim());
+	if (!sessionPath) { artifactScriptCache.set(scriptPath, { mtimeMs, size, parsed: null }); return null; }
+	const nameMatch = content.match(/^# Subagent launch script for\s+(.+)$/m) ?? content.match(/PI_SUBAGENT_NAME='([^']+)'/);
+	const genMatch = content.match(/^# Generated:\s*(.+)$/m);
+	const idMatch = content.match(/PI_SUBAGENT_ID='([^']+)'/);
+	const cdMatch = content.match(/^cd\s+'([^']+)'/m);
+	const modelMatch = content.match(/--model\s+'([^']+)'/);
+	const createdMs = genMatch?.[1] && !Number.isNaN(Date.parse(genMatch[1].trim())) ? Date.parse(genMatch[1].trim()) : mtimeMs;
+	const parsed = {
+		name: trimStr(nameMatch?.[1]) ?? basename(sessionPath, ".jsonl"),
+		sessionPath,
+		childId: trimStr(idMatch?.[1]),
+		createdMs,
+		worktreePath: normOpt(cdMatch?.[1]),
+		model: trimStr(modelMatch?.[1]),
+	};
+	artifactScriptCache.set(scriptPath, { mtimeMs, size, parsed });
+	return parsed;
+}
+
+export function discoverSubagentLinksFromArtifacts(
+	sessionDirs: readonly string[],
+	sessionIdToPath: ReadonlyMap<string, string>,
+	now = Date.now(),
+): DiscoveredSubagentLink[] {
+	const out: DiscoveredSubagentLink[] = [];
+	const visitedDirs = new Set<string>();
+	for (const dir of sessionDirs) {
+		const normDir = normalizeThreadPath(dir);
+		if (!normDir || visitedDirs.has(normDir)) continue;
+		visitedDirs.add(normDir);
+		const artifactsRoot = join(normDir, "artifacts");
+		if (!existsSync(artifactsRoot)) continue;
+		let parentDirs: Dirent[] = [];
+		try { parentDirs = readdirSync(artifactsRoot, { withFileTypes: true }); } catch { continue; }
+		for (const pEntry of parentDirs) {
+			if (!isDirEntry(artifactsRoot, pEntry)) continue;
+			const parentSessionPath = sessionIdToPath.get(pEntry.name);
+			if (!parentSessionPath) continue;
+			const parentArtDir = join(artifactsRoot, pEntry.name);
+			const scriptsDir = join(parentArtDir, "subagent-scripts");
+			if (!existsSync(scriptsDir)) continue;
+			let scriptFiles: Dirent[] = [];
+			try { scriptFiles = readdirSync(scriptsDir, { withFileTypes: true }); } catch { continue; }
+			const activityDir = join(parentArtDir, "subagent-activity");
+			for (const sf of scriptFiles) {
+				if (!sf.isFile() || !sf.name.endsWith(".sh")) continue;
+				const full = join(scriptsDir, sf.name);
+				const st = safeStat(full);
+				if (!st) continue;
+				const parsed = parseSubagentLaunchScript(full, st.mtimeMs, st.size);
+				if (!parsed) continue;
+				let status: DiscoveredSubagentLink["status"] = "working";
+				let live = now - parsed.createdMs <= 60_000;
+				let modifiedMs = Math.max(parsed.createdMs, st.mtimeMs);
+				if (parsed.childId) {
+					const actPath = join(activityDir, `${parsed.childId}.json`);
+					const act = readSubagentActivityCached(actPath);
+					if (act) {
+						const phase = trimStr(act.phase)?.toLowerCase() ?? "";
+						const updated = typeof act.updatedAt === "number" && Number.isFinite(act.updatedAt) ? act.updatedAt : modifiedMs;
+						modifiedMs = Math.max(modifiedMs, updated);
+						if (phase === "done" || phase === "completed") { status = "done"; live = false; }
+						else if (phase === "cancelled" || phase === "canceled") { status = "cancelled"; live = false; }
+						else if (phase === "error" || phase === "failed") { status = "error"; live = false; }
+						else if (act.agentActive === true || act.turnActive === true || act.toolActive === true || phase === "running" || phase === "starting") {
+							status = "working";
+							live = true;
+						} else {
+							live = false;
+						}
+					}
+				}
+				out.push({
+					parentSessionPath,
+					sessionPath: parsed.sessionPath,
+					name: parsed.name || basename(parsed.sessionPath, ".jsonl"),
+					model: parsed.model,
+					status,
+					live,
+					worktreePath: parsed.worktreePath,
+					createdMs: parsed.createdMs,
+					modifiedMs,
+				});
+			}
+		}
+	}
+	return out;
+}
+
 const HERDR_STATUS_MAP: Record<string, ThreadStatus> = {
 	working: "working", running: "working", busy: "working",
 	blocked: "blocked", needs_input: "blocked", waiting: "blocked", question: "blocked",
@@ -401,12 +517,33 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 		if (!norm) continue;
 		const parentNorm = normalizeThreadPath(link.parentSessionPath);
 		const prev = subagentByPath.get(norm);
-		const take =
-			!prev ||
-			link.modifiedMs > prev.modifiedMs ||
+		if (!prev) {
+			subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
+			continue;
+		}
+		const prevTerminal = prev.status !== "working";
+		const linkTerminal = link.status !== "working";
+		const preferLink =
+			(linkTerminal && !prevTerminal) ||
+			(!prevTerminal && link.live && !prev.live) ||
+			(link.modifiedMs > prev.modifiedMs && (!prevTerminal || linkTerminal || Boolean(link.live))) ||
 			(link.modifiedMs === prev.modifiedMs && parentNorm && parentNorm !== prev.parentSessionPath &&
 				(sessionCreatedByPath.get(parentNorm) ?? Infinity) < (sessionCreatedByPath.get(prev.parentSessionPath) ?? Infinity));
-		if (take) subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
+		const chosen = preferLink ? link : prev;
+		const other = preferLink ? prev : link;
+		subagentByPath.set(norm, {
+			...other,
+			...chosen,
+			sessionPath: norm,
+			parentSessionPath: normalizeThreadPath(chosen.parentSessionPath) || normalizeThreadPath(other.parentSessionPath),
+			model: chosen.model ?? other.model,
+			worktreeBranch: chosen.worktreeBranch ?? other.worktreeBranch,
+			worktreePath: chosen.worktreePath ?? other.worktreePath,
+			summary: chosen.summary ?? other.summary,
+			createdMs: Math.min(prev.createdMs || Infinity, link.createdMs || Infinity) || chosen.createdMs,
+			modifiedMs: Math.max(prev.modifiedMs, link.modifiedMs),
+			live: chosen.status === "working" ? Boolean(chosen.live || other.live) : false,
+		});
 	}
 
 	const metadataByPath = normRecordMap(persisted.metadata);
@@ -447,7 +584,7 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 			kind: sub ? "subagent" : meta?.kind ?? resRec?.kind ?? (parentNorm ? "fork" : "main"),
 			name: (isCurrent && options.currentSessionName?.trim()) || sub?.name || meta?.name || s.name?.trim() || summarizeSessionLabel(s),
 			explicitName: s.name?.trim() || meta?.name || sub?.name,
-			status: isCurrent ? currentStatus(livePane, "idle") : livePane ? mapHerdrStatus(livePane.agent_status) : sub ? (sub.status === "working" ? "parked" : sub.status) : "parked",
+			status: isCurrent ? currentStatus(livePane, "idle") : livePane ? mapHerdrStatus(livePane.agent_status) : sub ? (sub.status === "working" ? (sub.live ? "working" : "parked") : sub.status) : "parked",
 			cwd: normalizeThreadPath(livePane?.cwd ?? s.cwd) || currentCwd, isCurrent, messageCount: s.messageCount,
 			createdMs: toMs(s.created) || Date.now(), modifiedMs: Math.max(toMs(s.modified) || Date.now(), sub?.modifiedMs ?? 0),
 		});
@@ -464,7 +601,7 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 			name: sub.name || meta?.name || resRec?.name || basename(childNorm, ".jsonl"), explicitName: sub.name || meta?.name,
 			status: isCurrent ? currentStatus(livePane, "idle") : livePane ? mapHerdrStatus(livePane.agent_status) : sub.status,
 			cwd: normalizeThreadPath(livePane?.cwd ?? sub.worktreePath ?? meta?.worktreePath ?? parentRec?.cwd) || currentCwd,
-			isCurrent, messageCount: 0, createdMs: sub.createdMs || fileTimes.createdMs || Date.now(), modifiedMs: Math.max(sub.modifiedMs, fileTimes.modifiedMs ?? 0),
+			isCurrent, isSynthetic: childNorm.startsWith("pending-subagent:"), messageCount: 0, createdMs: sub.createdMs || fileTimes.createdMs || Date.now(), modifiedMs: Math.max(sub.modifiedMs, fileTimes.modifiedMs ?? 0),
 		});
 	}
 
@@ -589,9 +726,18 @@ interface DiskSessionIndexFile {
 	entries: Record<string, { mtimeMs: number; size: number; info: SerializedSessionInfo | null; subagentLinks: DiscoveredSubagentLink[] }>;
 }
 
+interface FullProjectScanCache {
+	sessions: SessionInfo[];
+	subagentLinks: DiscoveredSubagentLink[];
+	updatedAt: number;
+}
 const FAST_SESSION_SCAN_CACHE_MAX = 2000;
 const fastSessionScanCache = new Map<string, FastSessionScanCacheEntry>();
 const loadedDiskIndexDirs = new Set<string>();
+const persistedDiskIndexAt = new Map<string, number>();
+const pendingDiskIndexWrites = new Map<string, { timer: ReturnType<typeof setTimeout>; activeFiles?: ReadonlySet<string> }>();
+const fullScanCacheByAgentDir = new LruCache<string, FullProjectScanCache>(8);
+const DISK_INDEX_DEBOUNCE_MS = 15_000;
 const SESSION_INDEX_VERSION = 1;
 const CHUNK_SCAN_THRESHOLD_BYTES = 512 * 1024;
 const CHUNK_SCAN_BUFFER_BYTES = 256 * 1024;
@@ -642,16 +788,149 @@ function ensureDiskSessionIndexLoaded(agentDir: string): void {
 	} catch {}
 }
 
-function persistDiskSessionIndex(agentDir: string, activeFiles?: ReadonlySet<string>): void {
-	const normAgent = normalizeThreadPath(agentDir);
-	if (!normAgent) return;
+function buildDiskSessionIndexPayload(normAgent: string, activeFiles?: ReadonlySet<string>): DiskSessionIndexFile {
 	const sessionsPrefix = `${normalizeThreadPath(join(normAgent, "sessions"))}${sep}`;
 	const entries: DiskSessionIndexFile["entries"] = {};
 	for (const [key, entry] of fastSessionScanCache) {
 		if (activeFiles ? !activeFiles.has(key) : !key.startsWith(sessionsPrefix)) continue;
 		entries[key] = { mtimeMs: entry.mtimeMs, size: entry.size, info: entry.info ? serializeSessionInfo(entry.info) : null, subagentLinks: entry.subagentLinks };
 	}
-	writeJsonAtomic(resolveSessionIndexPath(normAgent), { version: SESSION_INDEX_VERSION, entries });
+	return { version: SESSION_INDEX_VERSION, entries };
+}
+
+async function writeJsonAtomicAsync(filePath: string, data: unknown): Promise<void> {
+	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+	try {
+		await mkdir(dirname(filePath), { recursive: true });
+		await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+		await rename(tmp, filePath);
+	} catch {
+		await rm(tmp, { force: true }).catch(() => {});
+	}
+}
+
+function persistDiskSessionIndex(agentDir: string, activeFiles?: ReadonlySet<string>, defer = false): void {
+	const normAgent = normalizeThreadPath(agentDir);
+	if (!normAgent) return;
+	const indexPath = resolveSessionIndexPath(normAgent);
+	if (defer && (persistedDiskIndexAt.has(normAgent) || existsSync(indexPath))) {
+		const existing = pendingDiskIndexWrites.get(normAgent);
+		if (existing) clearTimeout(existing.timer);
+		const nextActiveFiles = activeFiles ?? undefined;
+		const timer = setTimeout(() => {
+			pendingDiskIndexWrites.delete(normAgent);
+			persistedDiskIndexAt.set(normAgent, Date.now());
+			void writeJsonAtomicAsync(indexPath, buildDiskSessionIndexPayload(normAgent, nextActiveFiles));
+		}, DISK_INDEX_DEBOUNCE_MS);
+		timer.unref?.();
+		pendingDiskIndexWrites.set(normAgent, { timer, activeFiles: nextActiveFiles });
+		return;
+	}
+	const existing = pendingDiskIndexWrites.get(normAgent);
+	if (existing) {
+		clearTimeout(existing.timer);
+		pendingDiskIndexWrites.delete(normAgent);
+	}
+	writeJsonAtomic(indexPath, buildDiskSessionIndexPayload(normAgent, activeFiles));
+	persistedDiskIndexAt.set(normAgent, Date.now());
+}
+
+export function flushDiskSessionIndex(): void {
+	for (const [normAgent, pending] of Array.from(pendingDiskIndexWrites.entries())) {
+		clearTimeout(pending.timer);
+		pendingDiskIndexWrites.delete(normAgent);
+		writeJsonAtomic(resolveSessionIndexPath(normAgent), buildDiskSessionIndexPayload(normAgent, pending.activeFiles));
+		persistedDiskIndexAt.set(normAgent, Date.now());
+	}
+}
+
+function readSessionHeaderOnly(norm: string): { id: string; cwd: string; parentSessionPath?: string; createdMs?: number } | null {
+	let fd: number | undefined;
+	try {
+		fd = openSync(norm, "r");
+		const buf = Buffer.allocUnsafe(16 * 1024);
+		const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+		if (bytesRead <= 0) return null;
+		const nl = buf.indexOf(0x0a);
+		const end = nl !== -1 && nl < bytesRead ? nl : bytesRead;
+		const line = stripUtf8Bom(buf.subarray(0, end).toString("utf8")).replace(/\r$/, "");
+		if (!line) return null;
+		const parsed = JSON.parse(line);
+		if (!isObj(parsed) || parsed.type !== "session") return null;
+		const headerTime = typeof parsed.timestamp === "string" ? Date.parse(parsed.timestamp) : NaN;
+		return {
+			id: typeof parsed.id === "string" && parsed.id ? parsed.id : basename(norm, ".jsonl"),
+			cwd: typeof parsed.cwd === "string" ? parsed.cwd : "",
+			parentSessionPath: typeof parsed.parentSession === "string" ? parsed.parentSession : undefined,
+			createdMs: Number.isNaN(headerTime) ? undefined : headerTime,
+		};
+	} catch {
+		return null;
+	} finally {
+		if (fd !== undefined) {
+			try { closeSync(fd); } catch {}
+		}
+	}
+}
+
+function synthesizeCurrentSessionInfo(
+	norm: string,
+	branchEntries: readonly Obj[],
+	opts: { cwd: string; currentSessionId?: string; currentSessionName?: string },
+): { info: SessionInfo | null; st: Stats | null } {
+	const st = safeStat(norm);
+	const cachedInfo = fastSessionScanCache.get(norm)?.info ?? null;
+	const header = cachedInfo ? null : (st ? readSessionHeaderOnly(norm) : null);
+	if (!cachedInfo && !header && !st) return { info: null, st: null };
+	let messageCount = 0;
+	let firstMessage = "";
+	let entryName: string | undefined;
+	let lastActivityMs = 0;
+	for (const entry of branchEntries) {
+		if (entry.type === "session_info") {
+			const n = trimStr(entry.name);
+			if (n) entryName = n;
+		} else if (entry.type === "message") {
+			messageCount++;
+			const msg = isObj(entry.message) ? entry.message : undefined;
+			const ts = typeof msg?.timestamp === "number"
+				? msg.timestamp
+				: typeof entry.timestamp === "string"
+					? Date.parse(entry.timestamp)
+					: typeof entry.timestamp === "number"
+						? entry.timestamp
+						: NaN;
+			if (Number.isFinite(ts) && ts > lastActivityMs) lastActivityMs = ts;
+			if (!firstMessage && msg && msg.role === "user") {
+				firstMessage = extractUserText(msg) || firstMessage;
+			}
+		}
+	}
+	const createdMs = cachedInfo
+		? toMs(cachedInfo.created)
+		: header?.createdMs ?? (st ? (st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs) : Date.now());
+	const modifiedMs = Math.max(
+		lastActivityMs,
+		st?.mtimeMs ?? 0,
+		cachedInfo ? toMs(cachedInfo.modified) : 0,
+		createdMs,
+	);
+	const cachedFirst = cachedInfo?.firstMessage && cachedInfo.firstMessage !== "(no messages)" ? cachedInfo.firstMessage : "";
+	return {
+		st,
+		info: {
+			path: norm,
+			id: cachedInfo?.id || header?.id || opts.currentSessionId || basename(norm, ".jsonl"),
+			cwd: cachedInfo?.cwd || header?.cwd || opts.cwd,
+			name: entryName || opts.currentSessionName?.trim() || cachedInfo?.name,
+			parentSessionPath: cachedInfo?.parentSessionPath ?? header?.parentSessionPath,
+			created: new Date(createdMs),
+			modified: new Date(modifiedMs),
+			messageCount: branchEntries.length > 0 ? messageCount : (cachedInfo?.messageCount ?? 0),
+			firstMessage: firstMessage || cachedFirst || "(no messages)",
+			allMessagesText: "",
+		},
+	};
 }
 
 function extractUserText(message: Obj): string {
@@ -673,7 +952,7 @@ function parseTimestampFromMessageLine(line: string): number {
 
 const hasSubTagStr = (s: string): boolean => s.includes('"subagent"') || s.includes('"subagent_result"') || s.includes('"subagent_resume"');
 
-function createSessionScanner(norm: string, st: ReturnType<typeof statSync>) {
+function createSessionScanner(norm: string, st: Stats) {
 	let header: Obj | null = null;
 	let invalidHeader = false;
 	let name: string | undefined;
@@ -762,7 +1041,7 @@ function createSessionScanner(norm: string, st: ReturnType<typeof statSync>) {
 	};
 }
 
-function scanLargeSessionFileChunked(norm: string, st: ReturnType<typeof statSync>) {
+function scanLargeSessionFileChunked(norm: string, st: Stats) {
 	const scanner = createSessionScanner(norm, st);
 	const fd = openSync(norm, "r");
 	try {
@@ -831,7 +1110,13 @@ function scanSessionFileFast(filePath: string): { info: SessionInfo | null; suba
 	}
 }
 
-async function scanSessionsFromDirsAsync(dirs: readonly string[], agentDir?: string, pruneMissing = false) {
+async function scanSessionsFromDirsAsync(
+	dirs: readonly string[],
+	agentDir?: string,
+	pruneMissing = false,
+	skipPaths?: ReadonlySet<string>,
+	deferIndexPersist = false,
+) {
 	if (agentDir) ensureDiskSessionIndexLoaded(agentDir);
 	const sessions: SessionInfo[] = [];
 	const subagentLinks: DiscoveredSubagentLink[] = [];
@@ -847,6 +1132,7 @@ async function scanSessionsFromDirsAsync(dirs: readonly string[], agentDir?: str
 			const full = normalizeThreadPath(join(dir, file));
 			if (!full || seenFiles.has(full)) continue;
 			seenFiles.add(full);
+			if (skipPaths?.has(full)) continue;
 			const scanned = scanSessionFileFast(full);
 			if (!scanned.cacheHit) {
 				dirty = true;
@@ -859,7 +1145,7 @@ async function scanSessionsFromDirsAsync(dirs: readonly string[], agentDir?: str
 			if (scanned.subagentLinks.length) subagentLinks.push(...scanned.subagentLinks);
 		}
 	}
-	if (agentDir && dirty) persistDiskSessionIndex(agentDir, pruneMissing ? seenFiles : undefined);
+	if (agentDir && dirty) persistDiskSessionIndex(agentDir, pruneMissing ? seenFiles : undefined, deferIndexPersist);
 	return { sessions, subagentLinks };
 }
 
@@ -872,19 +1158,31 @@ export async function listWorkspaceThreadTree(options: {
 	currentSessionFile?: string; currentSessionId?: string; currentSessionName?: string;
 	currentBranchEntries?: readonly Obj[]; currentStreaming?: boolean; currentBlocked?: boolean;
 	currentPaneId?: string; herdrSnapshot?: HerdrSnapshot | null; persisted?: PersistedThreadStore;
+	liveSubagentLinks?: readonly DiscoveredSubagentLink[];
+	deferIndexPersist?: boolean; currentProjectOnly?: boolean;
 }): Promise<ThreadNode[]> {
 	const resolvedAgentDir = options.agentDir ?? resolveAgentDir();
+	const normAgentDir = normalizeThreadPath(resolvedAgentDir);
 	const sessionsRoot = normalizeThreadPath(join(resolvedAgentDir, "sessions"));
 	const normSessionDir = options.sessionDir ? normalizeThreadPath(options.sessionDir) : "";
+	const currentNorm = normalizeThreadPath(options.currentSessionFile);
+	const activeProjectDir = normSessionDir || (currentNorm ? normalizeThreadPath(dirname(currentNorm)) : "");
 	const isCustomSessionDir = Boolean(
 		normSessionDir && sessionsRoot && normSessionDir !== sessionsRoot &&
 		!normSessionDir.startsWith(sessionsRoot.endsWith(sep) ? sessionsRoot : `${sessionsRoot}${sep}`) &&
 		!normSessionDir.startsWith(`${sessionsRoot}/`),
 	);
 	const includeAllProjects = options.includeAllProjects ?? !isCustomSessionDir;
+	const skipCurrentScan = Boolean(currentNorm && options.currentBranchEntries !== undefined);
+	const skipPaths = skipCurrentScan ? new Set<string>([currentNorm]) : undefined;
+	const deferPersist = Boolean(options.deferIndexPersist);
+	const cachedFull = options.currentProjectOnly && includeAllProjects && activeProjectDir && normAgentDir
+		? fullScanCacheByAgentDir.get(normAgentDir)
+		: undefined;
 	const sessionsByPath = new Map<string, SessionInfo>();
 	const subagentLinks: DiscoveredSubagentLink[] = [];
 	const scannedParents = new Set<string>();
+	const scannedDirs: string[] = [];
 	const addSessions = (list: readonly SessionInfo[], markScanned: boolean) => {
 		for (const s of list) {
 			const n = normalizeThreadPath(s.path);
@@ -894,7 +1192,25 @@ export async function listWorkspaceThreadTree(options: {
 		}
 	};
 
-	if (includeAllProjects) {
+	if (cachedFull && activeProjectDir) {
+		for (const s of cachedFull.sessions) {
+			const n = normalizeThreadPath(s.path);
+			if (!n || n === currentNorm || normalizeThreadPath(dirname(n)) === activeProjectDir) continue;
+			sessionsByPath.set(n, s);
+			scannedParents.add(n);
+		}
+		for (const l of cachedFull.subagentLinks) {
+			const pn = normalizeThreadPath(l.parentSessionPath);
+			if (!pn || pn === currentNorm || normalizeThreadPath(dirname(pn)) === activeProjectDir) continue;
+			subagentLinks.push(l);
+		}
+		if (existsSync(activeProjectDir)) {
+			scannedDirs.push(activeProjectDir);
+			const scanned = await scanSessionsFromDirsAsync([activeProjectDir], resolvedAgentDir, false, skipPaths, deferPersist);
+			addSessions(scanned.sessions, true);
+			subagentLinks.push(...scanned.subagentLinks);
+		}
+	} else if (includeAllProjects) {
 		const dirs: string[] = [];
 		if (sessionsRoot && existsSync(sessionsRoot)) {
 			try {
@@ -904,25 +1220,44 @@ export async function listWorkspaceThreadTree(options: {
 			} catch {}
 		}
 		if (normSessionDir && !dirs.includes(normSessionDir)) dirs.push(normSessionDir);
-		const scanned = await scanSessionsFromDirsAsync(dirs, resolvedAgentDir, true);
+		scannedDirs.push(...dirs);
+		const scanned = await scanSessionsFromDirsAsync(dirs, resolvedAgentDir, true, skipPaths, deferPersist);
 		addSessions(scanned.sessions, true);
 		subagentLinks.push(...scanned.subagentLinks);
 	} else if (normSessionDir && existsSync(normSessionDir)) {
-		const scanned = await scanSessionsFromDirsAsync([normSessionDir], resolvedAgentDir, false);
+		scannedDirs.push(normSessionDir);
+		const scanned = await scanSessionsFromDirsAsync([normSessionDir], resolvedAgentDir, false, skipPaths, deferPersist);
 		addSessions(scanned.sessions, true);
 		subagentLinks.push(...scanned.subagentLinks);
 	} else {
 		try { addSessions(await SessionManager.list(options.cwd, options.sessionDir), false); } catch {}
 	}
 
-	const currentNorm = normalizeThreadPath(options.currentSessionFile);
-	if (currentNorm && options.currentBranchEntries?.length) {
+	if (skipCurrentScan && currentNorm && options.currentBranchEntries) {
+		ensureDiskSessionIndexLoaded(resolvedAgentDir);
+		const currentLinks = options.currentBranchEntries.length > 0
+			? extractSubagentLinksFromEntries(currentNorm, options.currentBranchEntries)
+			: [];
+		const synth = synthesizeCurrentSessionInfo(currentNorm, options.currentBranchEntries, {
+			cwd: options.cwd,
+			currentSessionId: options.currentSessionId,
+			currentSessionName: options.currentSessionName,
+		});
+		if (synth.info) {
+			sessionsByPath.set(currentNorm, synth.info);
+			if (synth.st) {
+				cacheFastScan(currentNorm, { mtimeMs: synth.st.mtimeMs, size: synth.st.size, info: synth.info, subagentLinks: currentLinks });
+			}
+		}
+		scannedParents.add(currentNorm);
+		if (currentLinks.length > 0) subagentLinks.push(...currentLinks);
+	} else if (currentNorm && options.currentBranchEntries?.length) {
 		scannedParents.add(currentNorm);
 		subagentLinks.push(...extractSubagentLinksFromEntries(currentNorm, options.currentBranchEntries));
 	}
 
 	const extraPaths: string[] = [];
-	if (currentNorm) extraPaths.push(currentNorm);
+	if (currentNorm && !skipCurrentScan) extraPaths.push(currentNorm);
 	for (const pane of options.herdrSnapshot?.panes ?? []) {
 		const p = normOpt(pane.agent_session?.value);
 		if (p) extraPaths.push(p);
@@ -937,6 +1272,33 @@ export async function listWorkspaceThreadTree(options: {
 		} else if (!scannedParents.has(p)) {
 			scannedParents.add(p);
 			subagentLinks.push(...extractSubagentLinksFromSessionFile(p));
+		}
+	}
+
+	const sessionIdToPath = new Map<string, string>();
+	for (const [p, info] of sessionsByPath) { if (info.id) sessionIdToPath.set(info.id, p); }
+	if (options.currentSessionId && currentNorm) sessionIdToPath.set(options.currentSessionId, currentNorm);
+	if (currentNorm) scannedDirs.push(dirname(currentNorm));
+	if (normSessionDir) scannedDirs.push(normSessionDir);
+	const artifactLinks = discoverSubagentLinksFromArtifacts(scannedDirs, sessionIdToPath);
+	subagentLinks.push(...artifactLinks);
+	if (includeAllProjects && !cachedFull && normAgentDir) {
+		fullScanCacheByAgentDir.set(normAgentDir, {
+			sessions: Array.from(sessionsByPath.values()),
+			subagentLinks: [...subagentLinks],
+			updatedAt: Date.now(),
+		});
+	}
+	if (options.liveSubagentLinks?.length) {
+		const realByParentAndName = new Set<string>();
+		for (const l of subagentLinks) {
+			if (!l.sessionPath.startsWith("pending-subagent:")) {
+				realByParentAndName.add(`${normalizeThreadPath(l.parentSessionPath)}::${l.name}`);
+			}
+		}
+		for (const l of options.liveSubagentLinks) {
+			if (l.sessionPath.startsWith("pending-subagent:") && realByParentAndName.has(`${normalizeThreadPath(l.parentSessionPath)}::${l.name}`)) continue;
+			subagentLinks.push(l);
 		}
 	}
 

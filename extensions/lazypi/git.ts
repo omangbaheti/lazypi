@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process"; import { randomBytes } from "node:crypto"; import { existsSync } from "node:fs"; import { copyFile, open, rm } from "node:fs/promises"; import { tmpdir } from "node:os"; import { isAbsolute, join, relative, resolve } from "node:path"; import { promisify } from "node:util"; import { normalizeFsPath } from "./fs-utils.ts"; import { normalizeLineEndings } from "./terminal.ts"; import type { DiffFileStatus, DiffHunkLine, FileDiffRecord, GitSummary } from "./types.ts";
+import { execFile } from "node:child_process"; import { randomBytes } from "node:crypto"; import { existsSync } from "node:fs"; import { copyFile, open, rm } from "node:fs/promises"; import { tmpdir } from "node:os"; import { isAbsolute, join, relative, resolve } from "node:path"; import { promisify } from "node:util"; import { LruCache, normalizeFsPath } from "./fs-utils.ts"; import { normalizeLineEndings } from "./terminal.ts"; import type { DiffFileStatus, DiffHunkLine, FileDiffRecord, GitSummary } from "./types.ts";
 
 const execFileAsync = promisify(execFile); const MAX_GIT_BUFFER = 8 * 1024 * 1024; const MAX_LINES_PER_FILE = 300; const MAX_UNTRACKED_BYTES = 128 * 1024; const UNTRACKED_READ_CONCURRENCY = 16;
 
@@ -298,19 +298,46 @@ export interface TurnGitSnapshot {
 	repoRoot: string; treeSha: string; capturedAt: number;
 }
 
-export async function captureTurnTreeSnapshot(cwd: string, timeoutMs = 2500): Promise<TurnGitSnapshot | null> {
-	if (!cwd) return null; let tmpIndexPath: string | undefined; try {
-		const [topRes, idxRes] = await Promise.all([
-			execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd, timeout: timeoutMs, maxBuffer: 256 * 1024 }),
-			execFileAsync("git", ["rev-parse", "--git-path", "index"], { cwd, timeout: timeoutMs, maxBuffer: 256 * 1024 }),
-		]); const repoRoot = topRes.stdout.trim(); if (!repoRoot) return null; const rawIndexPath = idxRes.stdout.trim(); const realIndexPath = rawIndexPath ? (isAbsolute(rawIndexPath) ? rawIndexPath : resolve(cwd, rawIndexPath)) : "";
+const GIT_REPO_META_TTL_MS = 60_000;
+const gitRepoMetaCache = new LruCache<string, { repoRoot: string; realIndexPath: string; expiresAt: number }>(64);
 
-		tmpIndexPath = join(tmpdir(), `lazypi-turn-idx-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`); if (realIndexPath && existsSync(realIndexPath)) {
+export async function captureTurnTreeSnapshot(cwd: string, timeoutMs = 2500): Promise<TurnGitSnapshot | null> {
+	if (!cwd) return null;
+	const cacheKey = normalizeFsPath(cwd);
+	let tmpIndexPath: string | undefined;
+	try {
+		const now = Date.now();
+		const cached = cacheKey ? gitRepoMetaCache.get(cacheKey) : undefined;
+		let repoRoot: string;
+		let realIndexPath: string;
+		if (cached && cached.expiresAt > now) {
+			repoRoot = cached.repoRoot;
+			realIndexPath = cached.realIndexPath;
+		} else {
+			const [topRes, idxRes] = await Promise.all([
+				execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd, timeout: timeoutMs, maxBuffer: 256 * 1024 }),
+				execFileAsync("git", ["rev-parse", "--git-path", "index"], { cwd, timeout: timeoutMs, maxBuffer: 256 * 1024 }),
+			]);
+			repoRoot = topRes.stdout.trim();
+			if (!repoRoot) return null;
+			const rawIndexPath = idxRes.stdout.trim();
+			realIndexPath = rawIndexPath ? (isAbsolute(rawIndexPath) ? rawIndexPath : resolve(cwd, rawIndexPath)) : "";
+			if (cacheKey) gitRepoMetaCache.set(cacheKey, { repoRoot, realIndexPath, expiresAt: now + GIT_REPO_META_TTL_MS });
+		}
+
+		tmpIndexPath = join(tmpdir(), `lazypi-turn-idx-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`);
+		if (realIndexPath && existsSync(realIndexPath)) {
 			await copyFile(realIndexPath, tmpIndexPath);
 		}
 
-		const env = { ...process.env, GIT_INDEX_FILE: tmpIndexPath }; await execFileAsync("git", ["add", "-A"], { cwd: repoRoot, env, timeout: timeoutMs, maxBuffer: MAX_GIT_BUFFER }); const treeRes = await execFileAsync("git", ["write-tree"], { cwd: repoRoot, env, timeout: timeoutMs, maxBuffer: 256 * 1024 }); const treeSha = treeRes.stdout.trim(); if (!/^[0-9a-f]{40,64}$/i.test(treeSha)) return null; return { repoRoot, treeSha, capturedAt: Date.now() };
+		const env = { ...process.env, GIT_INDEX_FILE: tmpIndexPath };
+		await execFileAsync("git", ["add", "-A"], { cwd: repoRoot, env, timeout: timeoutMs, maxBuffer: MAX_GIT_BUFFER });
+		const treeRes = await execFileAsync("git", ["write-tree"], { cwd: repoRoot, env, timeout: timeoutMs, maxBuffer: 256 * 1024 });
+		const treeSha = treeRes.stdout.trim();
+		if (!/^[0-9a-f]{40,64}$/i.test(treeSha)) return null;
+		return { repoRoot, treeSha, capturedAt: Date.now() };
 	} catch {
+		if (cacheKey) gitRepoMetaCache.delete(cacheKey);
 		return null;
 	} finally {
 		if (tmpIndexPath) {
@@ -334,4 +361,56 @@ export async function diffTurnTreeSnapshots(cwd: string, pre: TurnGitSnapshot, p
 	} catch {
 		return [];
 	}
+}
+
+export async function captureHeadSha(cwd: string, timeoutMs = 1500): Promise<string | null> {
+	if (!cwd) return null;
+	try {
+		const res = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd, timeout: timeoutMs, maxBuffer: 64 * 1024 });
+		const sha = res.stdout.trim();
+		return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : null;
+	} catch {
+		return null;
+	}
+}
+
+async function resolveTreeSha(repoRoot: string, ref: string, timeoutMs: number): Promise<string | null> {
+	try {
+		const res = await execFileAsync("git", ["rev-parse", `${ref}^{tree}`], { cwd: repoRoot, timeout: timeoutMs, maxBuffer: 64 * 1024 });
+		const sha = res.stdout.trim();
+		return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : null;
+	} catch {
+		return null;
+	}
+}
+
+export async function captureAgentDiffSnapshot(opts: {
+	parentCwd: string; worktreePath?: string; baseline?: TurnGitSnapshot | null;
+	parentHeadSha?: string | null; timeoutMs?: number;
+}): Promise<{ diffs: FileDiffRecord[]; cwd: string; endSnapshot: TurnGitSnapshot | null }> {
+	const timeoutMs = opts.timeoutMs ?? 3000;
+	const useWorktree = Boolean(opts.worktreePath && existsSync(opts.worktreePath));
+	const targetCwd = useWorktree ? opts.worktreePath! : opts.parentCwd;
+	if (!targetCwd) return { diffs: [], cwd: targetCwd, endSnapshot: null };
+	const endSnapshot = await captureTurnTreeSnapshot(targetCwd, timeoutMs);
+	if (!endSnapshot) return { diffs: [], cwd: targetCwd, endSnapshot: null };
+	let baseTreeSha: string | null = null;
+	if (opts.baseline && opts.baseline.repoRoot === endSnapshot.repoRoot) {
+		baseTreeSha = opts.baseline.treeSha;
+	} else if (useWorktree) {
+		const parentHead = opts.parentHeadSha ?? (await captureHeadSha(opts.parentCwd, 1500));
+		if (parentHead) {
+			try {
+				const mb = await execFileAsync("git", ["merge-base", "HEAD", parentHead], { cwd: endSnapshot.repoRoot, timeout: timeoutMs, maxBuffer: 64 * 1024 });
+				const baseCommit = mb.stdout.trim();
+				if (/^[0-9a-f]{40,64}$/i.test(baseCommit)) baseTreeSha = await resolveTreeSha(endSnapshot.repoRoot, baseCommit, timeoutMs);
+			} catch {}
+		}
+		if (!baseTreeSha) baseTreeSha = await resolveTreeSha(endSnapshot.repoRoot, "HEAD", timeoutMs);
+	} else {
+		baseTreeSha = await resolveTreeSha(endSnapshot.repoRoot, "HEAD", timeoutMs);
+	}
+	if (!baseTreeSha || baseTreeSha === endSnapshot.treeSha) return { diffs: [], cwd: targetCwd, endSnapshot };
+	const diffs = await diffTurnTreeSnapshots(targetCwd, { repoRoot: endSnapshot.repoRoot, treeSha: baseTreeSha, capturedAt: Date.now() }, endSnapshot, timeoutMs);
+	return { diffs, cwd: targetCwd, endSnapshot };
 }

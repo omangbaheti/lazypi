@@ -1,5 +1,5 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, padRight, paint, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import { LruCache } from "./fs-utils.ts";
 import { hashDualFnv1a } from "./text-utils.ts";
@@ -378,7 +378,7 @@ function highlightTextBlock(
 	if (looksLikeJsonBlock(bodyText)) return finish(highlightJsonLines(bodyText).map(sanitizeTerminalLine));
 	if (looksLikeJsonLines(bodyLines)) return finish(bodyLines.map((l) => sanitizeTerminalLine(highlightJsonLine(l))));
 	const lang = hintLang ?? sniffCodeLanguage(bodyLines);
-	if (lang) return finish(highlightCodeStage(bodyLines, bodyText, lang, { allowReadPrefix: true, forceJsonFallback: false, cache: false }));
+	if (lang) return finish(highlightCodeStage(bodyLines, bodyText, lang, { allowReadPrefix: true, forceJsonFallback: false, cache: true }));
 	if (toolStatus === "error") return finish(bodyLines.map((l) => (l ? paint(sanitizeTerminalLine(l), PALETTE.danger) : "")));
 	return finish(bodyLines.map((l) => sanitizeTerminalLine(highlightGenericTerminalLine(l))));
 }
@@ -482,8 +482,12 @@ export function resolveDiffHighlightBg(theme?: {
 
 export function applyDiffRowBg(styledPaddedText: string, bgAnsi: string): string {
 	if (!bgAnsi) return styledPaddedText;
+	if (!styledPaddedText.includes("\x1b[0") && !styledPaddedText.includes("\x1b[m") && !styledPaddedText.includes("\x1b[49") && !styledPaddedText.includes(";0") && !styledPaddedText.includes(";49")) {
+		return `${bgAnsi}${styledPaddedText}\x1b[0m`;
+	}
 	const reapplied = styledPaddedText.replace(/\x1b\[([0-9;:]*)m/g, (seq, params: string) => {
 		if (!params || params === "0" || params === "49") return `${seq}${bgAnsi}`;
+		if (!params.includes(";")) return seq;
 		const parts = params.split(";");
 		return parts.includes("0") || parts.includes("49") ? `${seq}${bgAnsi}` : seq;
 	});
@@ -496,7 +500,12 @@ export function resolveToolOutputBg(theme?: { getBgAnsi?: (color: "toolPendingBg
 
 export function applyToolOutputBg(styledText: string, boxWidth: number, bgAnsi: string): string {
 	const innerW = Math.max(1, Math.max(1, Math.floor(boxWidth)) - 2);
-	return applyDiffRowBg(` ${padRight(truncateToWidth(styledText, innerW, ""), innerW)} `, bgAnsi);
+	if (!styledText) return applyDiffRowBg(" ".repeat(innerW + 2), bgAnsi);
+	const w0 = visibleWidth(styledText);
+	const fitted = w0 > innerW ? truncateToWidth(styledText, innerW, "") : styledText;
+	const w = w0 > innerW ? visibleWidth(fitted) : w0;
+	const pad = w < innerW ? " ".repeat(innerW - w) : "";
+	return applyDiffRowBg(` ${fitted}${pad} `, bgAnsi);
 }
 
 export interface DiffHighlightLineInput {
@@ -545,16 +554,54 @@ export function highlightDiffLinesForFile(filePath: string | undefined, lines: r
 	return result;
 }
 
+function sliceRawLines(text: string, maxLines: number | undefined): { sliced: string; omittedRawLines: number } {
+	if (maxLines === undefined || maxLines < 0 || !text) return { sliced: text, omittedRawLines: 0 };
+	let nlCount = 0;
+	let pos = 0;
+	let cutIdx = -1;
+	while (true) {
+		const next = text.indexOf("\n", pos);
+		if (next < 0) break;
+		nlCount++;
+		if (nlCount === maxLines) {
+			cutIdx = next;
+			break;
+		}
+		pos = next + 1;
+	}
+	if (cutIdx < 0) return { sliced: text, omittedRawLines: 0 };
+	let omittedRawLines = 1;
+	let remPos = cutIdx + 1;
+	while (true) {
+		const next = text.indexOf("\n", remPos);
+		if (next < 0) break;
+		omittedRawLines++;
+		remPos = next + 1;
+	}
+	return { sliced: text.slice(0, cutIdx), omittedRawLines };
+}
+
+export function highlightRawToolArgsCapped(argsJson: string, maxLines?: number): { lines: string[]; omittedRawLines: number } {
+	if (!argsJson) return { lines: [], omittedRawLines: 0 };
+	const { sliced, omittedRawLines } = sliceRawLines(argsJson, maxLines);
+	return { lines: highlightJsonLines(sliced), omittedRawLines };
+}
+
 export function highlightRawToolArgs(argsJson: string): string[] {
-	return argsJson ? highlightJsonLines(argsJson) : [];
+	return highlightRawToolArgsCapped(argsJson).lines;
+}
+
+export function highlightRawToolOutputCapped(tool: ToolCallRecord, rawOutput: string, maxLines?: number): { lines: string[]; omittedRawLines: number } {
+	if (!rawOutput) return { lines: [], omittedRawLines: 0 };
+	const text = normalizeRawOutputText(rawOutput);
+	const { sliced, omittedRawLines } = sliceRawLines(text, maxLines);
+	const lower = tool.name.toLowerCase();
+	if (lower === "codemode" || lower.endsWith("_codemode") || /^Script (?:completed|failed)\n/.test(sliced)) {
+		return { lines: highlightCodemodeOutput(tool, sliced), omittedRawLines };
+	}
+	return { lines: highlightTextBlock(sliced, resolveToolLanguage(tool), tool.name, tool.status), omittedRawLines };
 }
 
 export function highlightRawToolOutput(tool: ToolCallRecord, rawText: string): string[] {
-	if (!rawText) return [];
-	const text = normalizeRawOutputText(rawText);
-	const lower = tool.name.toLowerCase();
-	if (lower === "codemode" || lower.endsWith("_codemode") || /^Script (?:completed|failed)\n/.test(text)) {
-		return highlightCodemodeOutput(tool, text);
-	}
-	return highlightTextBlock(text, resolveToolLanguage(tool), tool.name, tool.status);
+	return highlightRawToolOutputCapped(tool, rawText).lines;
 }

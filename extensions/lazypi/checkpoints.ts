@@ -6,7 +6,7 @@ import { normalizeDiffPath } from "./git.ts";
 import { formatPromptForDisplay } from "./skill-tags.ts";
 import { normalizeLineEndings, normalizeWslPath } from "./terminal.ts";
 import type {
-	Checkpoint, CheckpointFilter, DiffHunkLine, FileDiffRecord, PromptCacheSummary,
+	AgentPingRecord, Checkpoint, CheckpointFilter, DiffHunkLine, FileDiffRecord, PromptCacheSummary,
 	PromptCacheUsage, RawTimelineEntry, SessionCheckpointDiffEntry, SessionCheckpointEntry,
 	SessionPinEntry, ToolCallRecord, UserBashRecord,
 } from "./types.ts";
@@ -49,11 +49,28 @@ export function sanitizePersistedDiffs(diffs: readonly FileDiffRecord[]): FileDi
 }
 
 export function firstNonEmptyLine(value: string): string | undefined {
-	return value.split("\n").map((line) => line.trim()).find(Boolean);
+	let pos = 0;
+	const len = value.length;
+	while (pos < len) {
+		let nl = value.indexOf("\n", pos);
+		if (nl < 0) nl = len;
+		const trimmed = value.slice(pos, nl).trim();
+		if (trimmed.length > 0) return trimmed;
+		pos = nl + 1;
+	}
+	return undefined;
 }
 
 export function lastNonEmptyLine(value: string): string | undefined {
-	return value.split("\n").map((line) => line.trim()).findLast(Boolean);
+	let end = value.length;
+	while (end > 0) {
+		const nl = value.lastIndexOf("\n", end - 1);
+		const trimmed = value.slice(nl + 1, end).trim();
+		if (trimmed.length > 0) return trimmed;
+		if (nl < 0) break;
+		end = nl;
+	}
+	return undefined;
 }
 
 export function extractPlainMessageText(content: unknown): string {
@@ -93,10 +110,10 @@ export function describeToolTarget(name: string, args: Record<string, unknown>):
 	const lower = name.toLowerCase();
 	if (isAskUserQuestionTool(lower)) return describeAskUserTarget(args);
 	for (const key of ["path", "Path"]) if (typeof args[key] === "string") return args[key] as string;
-	if (typeof args.command === "string") return args.command.replace(/\s+/g, " ").slice(0, 80);
+	if (typeof args.command === "string") return args.command.slice(0, 256).replace(/\s+/g, " ").slice(0, 80);
 	for (const key of ["query", "title"]) if (typeof args[key] === "string") return args[key] as string;
 	const first = Object.values(args).find((v): v is string => typeof v === "string");
-	return first ? first.replace(/\s+/g, " ").slice(0, 72) : name;
+	return first ? first.slice(0, 256).replace(/\s+/g, " ").slice(0, 72) : name;
 }
 
 export function resolveCheckpointForkEntryId(
@@ -308,16 +325,87 @@ export function formatUserBashSummary(
 	return `exit ${bash.exitCode ?? 0}${suffix}`;
 }
 
+const AGENT_PING_CUSTOM_TYPES = new Set([
+	"subagent_result", "subagent_ping", "entwurf-complete", "entwurf-message",
+]);
+
+export function isAgentPingMessage(raw: Record<string, unknown>): boolean {
+	if (!raw || typeof raw !== "object") return false;
+	if (raw.display === false) return false;
+	const customType = text(raw.customType);
+	if (customType && AGENT_PING_CUSTOM_TYPES.has(customType)) return true;
+	const body = extractPlainMessageText(raw.content);
+	return body.includes("<subagent_report ");
+}
+
+export function parseAgentPingMeta(raw: Record<string, unknown>): { title: string; promptText: string; ping: AgentPingRecord } | null {
+	if (!isAgentPingMessage(raw)) return null;
+	const customType = text(raw.customType);
+	const details = record(raw.details);
+	const wt = record(details.worktree);
+	const rawBody = extractPlainMessageText(raw.content) || text(details.resultContent) || "";
+	const reportMatch = rawBody.match(/<subagent_report\s+from="([^"]+)"(?:\s+kind="([^"]+)")?/i);
+	const name =
+		text(details.name)?.trim() ||
+		text(details.agent)?.trim() ||
+		text(details.from)?.trim() ||
+		text(details.sender)?.trim() ||
+		reportMatch?.[1]?.trim() ||
+		(customType?.startsWith("entwurf") ? "sibling" : "subagent");
+	const isSibling = Boolean(customType?.startsWith("entwurf")) || text(details.kind) === "sibling";
+	const kind: AgentPingRecord["kind"] = isSibling ? "sibling" : "subagent";
+	const errText = text(details.error) ?? "";
+	const exitCode = typeof details.exitCode === "number" ? details.exitCode : undefined;
+	const status: AgentPingRecord["status"] =
+		customType === "subagent_ping" || reportMatch?.[2] === "help-request"
+			? "ping"
+			: errText === "cancelled" || /was cancelled/i.test(rawBody)
+				? "cancelled"
+				: errText || (exitCode !== undefined && exitCode !== 0)
+					? "error"
+					: "done";
+	const sessionPath = text(details.sessionFile)?.trim() || undefined;
+	const worktreePath = text(details.worktreePath)?.trim() || text(wt.path)?.trim() || undefined;
+	const worktreeBranch = text(details.worktreeBranch)?.trim() || text(wt.branch)?.trim() || undefined;
+	const suffix = status === "ping" ? "ping" : status === "cancelled" ? "cancelled" : status === "error" ? "failed" : "done";
+	const title = short(`${kind}: ${name} · ${suffix}`, 52);
+	return {
+		title,
+		promptText: rawBody || title,
+		ping: { name, kind, status, sessionPath, worktreePath, worktreeBranch, customType },
+	};
+}
+
+export function extractDiffsFromChildSessionFile(sessionPath: string | undefined, cwd?: string): FileDiffRecord[] {
+	if (!sessionPath) return [];
+	const raw = readTextFile(sessionPath);
+	if (!raw) return [];
+	const entries: Record<string, unknown>[] = [];
+	for (const line of raw.split(/\r?\n/)) {
+		if (!line.trim()) continue;
+		try {
+			const parsed = JSON.parse(line);
+			if (parsed && typeof parsed === "object") entries.push(parsed as Record<string, unknown>);
+		} catch {}
+	}
+	if (entries.length === 0) return [];
+	const childStore = new CheckpointStore();
+	childStore.loadFromSessionEntries(entries);
+	return childStore.getSessionDiffs(cwd);
+}
+
+let nextRevision = 1;
+
 function newCheckpoint(index: number, title: string, createdAt: number, prompt = ""): Checkpoint {
 	return {
 		id: formatCheckpointId(index), index, title, explicitTitle: false, pinned: false,
 		streaming: false, createdAt, userPrompt: prompt, assistantText: "", thinkingText: "",
-		tools: [], diffs: [], timeline: [],
+		tools: [], diffs: [], timeline: [], version: ++nextRevision,
 	};
 }
 
 function newTool(id: string, name: string, target: string, startedAt: number): ToolCallRecord {
-	return { id, name, target, status: "running", summary: "running…", output: "", startedAt, expanded: false };
+	return { id, name, target, status: "running", summary: "running…", output: "", startedAt, expanded: false, version: ++nextRevision };
 }
 
 function appendJoined(current: string, addition: string): string {
@@ -339,6 +427,16 @@ export class CheckpointStore {
 	private readonly cacheTracker = new PromptCacheTracker();
 	private lastCacheTurnResult: CacheTurnResult | undefined;
 	private toolArgsById = new Map<string, ToolArgs>();
+	private revision = 0;
+
+	private touch(ckpt?: Checkpoint, tool?: ToolCallRecord): void {
+		const rev = ++nextRevision;
+		if (tool) tool.version = rev;
+		if (ckpt) ckpt.version = rev;
+		this.revision = rev;
+	}
+
+	getRevision(): number { return this.revision; }
 
 	private ensureTimeline(ckpt: Checkpoint): RawTimelineEntry[] {
 		return ckpt.timeline ??= [];
@@ -352,6 +450,7 @@ export class CheckpointStore {
 	private pushCheckpoint(ckpt: Checkpoint): void {
 		this.checkpoints.push(ckpt);
 		this.checkpointsById.set(ckpt.id, ckpt);
+		this.touch(ckpt);
 	}
 
 	private clearLive(): void {
@@ -376,8 +475,8 @@ export class CheckpointStore {
 	getTotalCostUsd(): number { return this.checkpoints.reduce((sum, c) => sum + (c.costUsd || 0), 0); }
 	getCacheSummary(): PromptCacheSummary { return this.cacheTracker.getSummary(); }
 	getLastCacheTurnResult(): CacheTurnResult | undefined { return this.lastCacheTurnResult; }
-	recordPrefixMutation(reason: string): void { this.cacheTracker.recordPrefixMutation(reason); }
-	recordCompaction(): void { this.cacheTracker.recordCompaction(); }
+	recordPrefixMutation(reason: string): void { this.cacheTracker.recordPrefixMutation(reason); this.touch(); }
+	recordCompaction(): void { this.cacheTracker.recordCompaction(); this.touch(); }
 
 	collectSessionDiffPaths(cwd: string | undefined, target: Set<string>): void {
 		for (const c of this.checkpoints) for (const d of c.diffs) target.add(normalizeDiffPath(d.path, cwd));
@@ -410,13 +509,17 @@ export class CheckpointStore {
 	togglePin(id: string): boolean | undefined {
 		const ckpt = this.getById(id);
 		if (!ckpt) return undefined;
-		return ckpt.pinned = !ckpt.pinned;
+		ckpt.pinned = !ckpt.pinned;
+		this.touch(ckpt);
+		return ckpt.pinned;
 	}
 
 	toggleToolExpanded(checkpointId: string, toolIndex: number): boolean {
-		const tool = this.getById(checkpointId)?.tools[toolIndex];
-		if (!tool) return false;
+		const ckpt = this.getById(checkpointId);
+		const tool = ckpt?.tools[toolIndex];
+		if (!ckpt || !tool) return false;
 		tool.expanded = !tool.expanded;
+		this.touch(ckpt, tool);
 		return true;
 	}
 
@@ -549,6 +652,16 @@ export class CheckpointStore {
 						if (saved && !isAskUserQuestionTool(saved.name)) this.addDiffs(bound.ckpt, saved, msg.details, bound.record);
 					}
 				}
+			} else if (type === "custom_message" && isAgentPingMessage(raw)) {
+				const pingMeta = parseAgentPingMeta(raw);
+				if (pingMeta) {
+					current = null;
+					const index = this.checkpoints.length + 1;
+					current = newCheckpoint(index, pingMeta.title, ts, pingMeta.promptText);
+					current.agentPing = pingMeta.ping;
+					current.firstEntryId = current.tailEntryId = entryId;
+					this.pushCheckpoint(current);
+				}
 			} else if (type === "custom" && typeof raw.customType === "string" && raw.data && typeof raw.data === "object") {
 				if (raw.customType === CHECKPOINT_ENTRY_TYPE) explicit.push(raw.data as SessionCheckpointEntry);
 				else if (raw.customType === PIN_ENTRY_TYPE) {
@@ -568,6 +681,11 @@ export class CheckpointStore {
 		}
 		for (const [id, pinned] of pendingPins) { const ckpt = this.getById(id); if (ckpt) ckpt.pinned = pinned; }
 		for (const [id, diffs] of persistedDiffs) this.applyTurnDiffs(id, diffs);
+		for (const ckpt of this.checkpoints) {
+			for (const tool of ckpt.tools) tool.version = ++nextRevision;
+			ckpt.version = ++nextRevision;
+		}
+		this.touch();
 	}
 
 	applyTurnDiffs(checkpointId: string, turnDiffs: readonly FileDiffRecord[], cwd?: string): boolean {
@@ -584,13 +702,24 @@ export class CheckpointStore {
 			if (!byPath.has(path) && existing.lines.length) byPath.set(path, { ...existing, path, checkpointId: ckpt.id });
 		}
 		ckpt.diffs = [...byPath.values()];
+		this.touch(ckpt);
 		return true;
 	}
 
 	onUserPrompt(prompt: string): Checkpoint {
-		if (this.activeTurn) { this.activeTurn.streaming = false; this.activeTurn.livePhase = undefined; }
+		if (this.activeTurn) { this.activeTurn.streaming = false; this.activeTurn.livePhase = undefined; this.touch(this.activeTurn); }
 		this.resetTurnText();
 		const ckpt = newCheckpoint(this.checkpoints.length + 1, summarizePromptTitle(prompt), Date.now(), prompt);
+		ckpt.streaming = true; ckpt.livePhase = "thinking";
+		this.pushCheckpoint(ckpt);
+		return this.activeTurn = ckpt;
+	}
+
+	onAgentPing(meta: { title: string; promptText: string; ping: AgentPingRecord; createdAt?: number }): Checkpoint {
+		if (this.activeTurn) { this.activeTurn.streaming = false; this.activeTurn.livePhase = undefined; this.touch(this.activeTurn); }
+		this.resetTurnText();
+		const ckpt = newCheckpoint(this.checkpoints.length + 1, meta.title, meta.createdAt ?? Date.now(), meta.promptText);
+		ckpt.agentPing = meta.ping;
 		ckpt.streaming = true; ckpt.livePhase = "thinking";
 		this.pushCheckpoint(ckpt);
 		return this.activeTurn = ckpt;
@@ -614,7 +743,11 @@ export class CheckpointStore {
 		this.commitStream("assistant"); this.commitStream("thinking");
 		this.liveThinkingEntry = this.liveAssistantEntry = null;
 		ckpt.livePhase = "thinking";
-		return content === undefined ? ckpt : this.onAssistantUpdate(content);
+		if (content === undefined) {
+			this.touch(ckpt);
+			return ckpt;
+		}
+		return this.onAssistantUpdate(content);
 	}
 
 	private updateLiveEntry(ckpt: Checkpoint, kind: "assistant" | "thinking", value: string): void {
@@ -650,12 +783,16 @@ export class CheckpointStore {
 				if (tc.name === "checkpoint") continue;
 				const target = describeToolTarget(tc.name, tc.arguments), existing = ckpt.tools.find((t) => t.id === tc.id);
 				if (!existing) ckpt.tools.push({ ...newTool(tc.id, tc.name, target, Date.now()), summary: "preparing…" });
-				else if (existing.status === "running" && target && target !== tc.name) existing.target = target;
+				else if (existing.status === "running" && target && target !== tc.name && existing.target !== target) {
+					existing.target = target;
+					existing.version = ++nextRevision;
+				}
 				this.appendTimelineTool(ckpt, tc.id);
 			}
 		} else if (type === "toolcall_start" || type === "toolcall_delta") ckpt.livePhase = "tool";
 		ckpt.assistantText = joinParagraphs(this.committedAssistantText, this.streamingAssistantText);
 		ckpt.thinkingText = joinParagraphs(this.committedThinkingText, this.streamingThinkingText);
+		this.touch(ckpt);
 		return ckpt;
 	}
 
@@ -682,6 +819,7 @@ export class CheckpointStore {
 		ckpt.assistantText = this.committedAssistantText;
 		ckpt.thinkingText = this.committedThinkingText;
 		if (usage) this.addUsage(ckpt, usage, meta ?? {});
+		this.touch(ckpt);
 		return ckpt;
 	}
 
@@ -691,11 +829,16 @@ export class CheckpointStore {
 		const asking = isAskUserQuestionTool(toolName), target = describeToolTarget(toolName, args);
 		ckpt.streaming = true; ckpt.livePhase = asking ? "waiting_user" : "tool";
 		this.toolArgsById.set(toolCallId, { name: toolName, args });
-		const existing = ckpt.tools.find((t) => t.id === toolCallId);
-		if (!existing) ckpt.tools.push({ ...newTool(toolCallId, toolName, target, Date.now()), summary: asking ? "awaiting answer…" : "running…", args });
-		else Object.assign(existing, { target, status: "running", summary: asking ? "awaiting answer…" : "running…", args });
+		let rec = ckpt.tools.find((t) => t.id === toolCallId);
+		if (!rec) {
+			rec = { ...newTool(toolCallId, toolName, target, Date.now()), summary: asking ? "awaiting answer…" : "running…", args };
+			ckpt.tools.push(rec);
+		} else {
+			Object.assign(rec, { target, status: "running", summary: asking ? "awaiting answer…" : "running…", args });
+		}
 		this.appendTimelineTool(ckpt, toolCallId);
 		this.liveThinkingEntry = this.liveAssistantEntry = null;
+		this.touch(ckpt, rec);
 		return ckpt;
 	}
 
@@ -708,6 +851,7 @@ export class CheckpointStore {
 			if (target && target !== "questionnaire") rec.target = target;
 			if (rec.status === "running") rec.summary = "awaiting answer…";
 		}
+		this.touch(ckpt, rec);
 	}
 
 	onToolUpdate(toolCallId: string, toolName: string, partialResult: unknown): Checkpoint {
@@ -717,6 +861,7 @@ export class CheckpointStore {
 		if (rec && parsed.text) {
 			rec.output = parsed.text;
 			rec.summary = `… ${short(lastNonEmptyLine(parsed.text) ?? "running…", 36)}`;
+			this.touch(ckpt, rec);
 		}
 		return ckpt;
 	}
@@ -739,6 +884,7 @@ export class CheckpointStore {
 			}
 		}
 		if (saved && !isError && !isAskUserQuestionTool(toolName)) this.addDiffs(ckpt, saved, res.details, rec, true);
+		this.touch(ckpt, rec);
 		return ckpt;
 	}
 
@@ -751,9 +897,11 @@ export class CheckpointStore {
 		for (const tool of ckpt.tools) if (tool.status === "running") {
 			tool.status = "cancelled";
 			if (!tool.output) tool.summary = "interrupted";
+			tool.version = ++nextRevision;
 		}
 		this.liveThinkingEntry = this.liveAssistantEntry = null;
 		ckpt.streaming = false; ckpt.livePhase = undefined;
+		this.touch(ckpt);
 	}
 
 	recordExplicitCheckpoint(title: string, summary?: string, pin?: boolean): Checkpoint {
@@ -762,6 +910,7 @@ export class CheckpointStore {
 			Object.assign(this.activeTurn, { title: cleanTitle, explicitTitle: true });
 			if (cleanSummary) this.activeTurn.summary = cleanSummary;
 			if (pin !== undefined) this.activeTurn.pinned = pin;
+			this.touch(this.activeTurn);
 			return this.activeTurn;
 		}
 		const ckpt = newCheckpoint(this.checkpoints.length + 1, cleanTitle, Date.now(), this.activeTurn?.userPrompt ?? "");
@@ -794,6 +943,7 @@ export class CheckpointStore {
 			const line = lastNonEmptyLine(output);
 			if (line) rec.summary = `… ${short(line, 36)}`;
 		}
+		this.touch(ckpt, rec);
 		return ckpt;
 	}
 
@@ -817,6 +967,7 @@ export class CheckpointStore {
 		});
 		const rec = ckpt.tools.find((t) => t.id === toolId);
 		if (rec && ckpt.userBash) Object.assign(rec, { status, durationMs, output, summary: formatUserBashSummary(ckpt.userBash) });
+		this.touch(ckpt, rec);
 		return ckpt;
 	}
 

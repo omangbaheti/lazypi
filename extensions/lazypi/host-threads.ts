@@ -1,13 +1,11 @@
 import { existsSync, watch, type FSWatcher } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { shellQuoteSessionPath } from "./herdr-bridge.ts";
 import { getSm, type HostState } from "./host-overlay.ts";
-import { parseWorkflowSessionPathFast } from "./host-services.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
-import type { PersistedThreadStore, SharedThreadsLeaderInfo, ThreadUiSyncState } from "./threads.ts";
+import type { DiscoveredSubagentLink, PersistedThreadStore, SharedThreadsLeaderInfo, ThreadUiSyncState } from "./threads.ts";
 import type { Checkpoint, ForkTreeNode, ThreadNode } from "./types.ts";
-import type { ParsedWorkflowThreadTarget } from "./workflows-runtime.ts";
 import type { WorkspaceCallbacks } from "./workspace-view.ts";
 
 type ThreadsMod = typeof import("./threads.ts");
@@ -19,18 +17,23 @@ export function detectSubagentContextFast(env: NodeJS.ProcessEnv = process.env):
 	return { isSubagent: Boolean(subagentId) || depth > 0, subagentId, depth };
 }
 
-export function createThreadsController(
-	s: HostState,
-	wf: { ensure: () => Promise<unknown>; sync: () => void; dismiss: (t: ParsedWorkflowThreadTarget) => Promise<void>; extraNodes: (cwd: string) => ThreadNode[] },
-) {
+export function createThreadsController(s: HostState) {
 	let tm: ThreadsMod | undefined, fm: ForksMod | undefined;
 	let storePath: string | undefined, store: PersistedThreadStore | undefined;
 	let threadTree: ThreadNode[] = [], forkTree: ForkTreeNode[] = [];
 	let threadRefreshSeq = 0, forkRefreshSeq = 0, lastAppliedUiSyncAt = 0;
+	let threadRefreshInFlight = false;
+	let queuedThreadRefresh: { ctx?: ExtensionContext; currentProjectOnly: boolean } | undefined;
+	let lastFullThreadScanAt = 0;
 	let sharedThreadsLeader: SharedThreadsLeaderInfo = { isLeader: true, siblingPaneCount: 1 };
 	let pollTimer: ReturnType<typeof setInterval> | undefined, storeWatcher: FSWatcher | undefined;
+	let artifactWatcher: FSWatcher | undefined, artifactScriptsWatcher: FSWatcher | undefined;
+	let watchedArtifactsDir: string | undefined, watchedScriptsDir: string | undefined;
+	let artifactDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let pendingSwitchSessionPath: string | undefined;
 	const consumedPrompts = new Set<string>();
+	const pendingSubagents = new Map<string, DiscoveredSubagentLink>();
+	const liveSubagents = new Map<string, DiscoveredSubagentLink>();
 
 	const ensureTm = async (): Promise<ThreadsMod> => {
 		if (!tm) { tm = await import("./threads.ts"); storePath = tm.resolveThreadsStorePath(); store = tm.emptyThreadStore(); }
@@ -44,9 +47,16 @@ export function createThreadsController(
 		s.pi.sendUserMessage("/lazypi switch-pending", { expandPromptTemplates: true });
 	};
 
+	const stopArtifactWatchers = () => {
+		if (artifactDebounceTimer) { clearTimeout(artifactDebounceTimer); artifactDebounceTimer = undefined; }
+		if (artifactWatcher) { try { artifactWatcher.close(); } catch {} artifactWatcher = undefined; watchedArtifactsDir = undefined; }
+		if (artifactScriptsWatcher) { try { artifactScriptsWatcher.close(); } catch {} artifactScriptsWatcher = undefined; watchedScriptsDir = undefined; }
+	};
+
 	const stopThreadPolling = () => {
 		if (pollTimer) { clearInterval(pollTimer); pollTimer = undefined; }
 		if (storeWatcher) { try { storeWatcher.close(); } catch {} storeWatcher = undefined; }
+		stopArtifactWatchers();
 	};
 
 	const writeUiSync = (sync: Omit<ThreadUiSyncState, "handedOffAt">) => {
@@ -100,35 +110,181 @@ export function createThreadsController(
 		if (!s.isShutDown && seq === forkRefreshSeq) { forkTree = next; s.requestRender(); }
 	};
 
-	const refreshThreads = async (ctx?: ExtensionContext) => {
+	const refreshThreads = async (ctx?: ExtensionContext, opts?: { currentProjectOnly?: boolean }) => {
 		const target = ctx ?? s.lastCtx;
 		if (!target || s.isShutDown) return;
-		const seq = ++threadRefreshSeq, mod = await ensureTm();
-		if (s.isShutDown || seq !== threadRefreshSeq) return;
-		store = mod.loadThreadStore(storePath!);
-		s.herdrSnapshot = s.herdrBridge.isAvailable() ? await s.herdrBridge.getSnapshot().catch(() => null) : null;
-		if (s.isShutDown || seq !== threadRefreshSeq) return;
-		const sm = getSm(target);
-		let branchEntries: Array<Record<string, unknown>> = [];
-		try { branchEntries = sm?.getBranch?.() ?? []; } catch {}
-		const next = await mod.listWorkspaceThreadTree({
-			cwd: target.cwd, sessionDir: sm?.getSessionDir?.(), currentSessionFile: sm?.getSessionFile?.(),
-			currentSessionId: sm?.getSessionId?.(), currentSessionName: sm?.getSessionName?.(),
-			currentBranchEntries: branchEntries, currentStreaming: s.isStreaming, currentBlocked: s.askUser.isBlocked(),
-			currentPaneId: process.env.HERDR_PANE_ID, herdrSnapshot: s.herdrSnapshot, persisted: store,
-		});
-		if (!s.isShutDown && seq === threadRefreshSeq) {
-			threadTree = next;
-			sharedThreadsLeader = mod.resolveSharedThreadsLeader(s.herdrSnapshot, process.env.HERDR_PANE_ID, next);
-			syncUiFromThreadStore(target, false);
-			s.requestRender();
+		const wantCurrentOnly = Boolean(opts?.currentProjectOnly);
+		if (threadRefreshInFlight) {
+			queuedThreadRefresh = {
+				ctx: ctx ?? queuedThreadRefresh?.ctx,
+				currentProjectOnly: queuedThreadRefresh ? (queuedThreadRefresh.currentProjectOnly && wantCurrentOnly) : wantCurrentOnly,
+			};
+			return;
+		}
+		threadRefreshInFlight = true;
+		try {
+			const seq = ++threadRefreshSeq, mod = await ensureTm();
+			if (s.isShutDown || seq !== threadRefreshSeq) return;
+			store = mod.loadThreadStore(storePath!);
+			s.herdrSnapshot = s.herdrBridge.isAvailable() ? await s.herdrBridge.getSnapshot().catch(() => null) : null;
+			if (s.isShutDown || seq !== threadRefreshSeq) return;
+			const sm = getSm(target);
+			let branchEntries: Array<Record<string, unknown>> = [];
+			try { branchEntries = sm?.getBranch?.() ?? []; } catch {}
+			const effectiveCurrentProjectOnly = wantCurrentOnly && lastFullThreadScanAt > 0 && Date.now() - lastFullThreadScanAt < 10_000;
+			const next = await mod.listWorkspaceThreadTree({
+				cwd: target.cwd, sessionDir: sm?.getSessionDir?.(), currentSessionFile: sm?.getSessionFile?.(),
+				currentSessionId: sm?.getSessionId?.(), currentSessionName: sm?.getSessionName?.(),
+				currentBranchEntries: branchEntries, currentStreaming: s.isStreaming, currentBlocked: s.askUser.isBlocked(),
+				currentPaneId: process.env.HERDR_PANE_ID, herdrSnapshot: s.herdrSnapshot, persisted: store,
+				liveSubagentLinks: [...pendingSubagents.values(), ...liveSubagents.values()],
+				deferIndexPersist: true,
+				currentProjectOnly: effectiveCurrentProjectOnly,
+			});
+			if (!effectiveCurrentProjectOnly) lastFullThreadScanAt = Date.now();
+			if (!s.isShutDown && seq === threadRefreshSeq) {
+				threadTree = next;
+				sharedThreadsLeader = mod.resolveSharedThreadsLeader(s.herdrSnapshot, process.env.HERDR_PANE_ID, next);
+				syncUiFromThreadStore(target, false);
+				s.requestRender();
+			}
+		} finally {
+			threadRefreshInFlight = false;
+			if (queuedThreadRefresh && !s.isShutDown) {
+				const nextReq = queuedThreadRefresh;
+				queuedThreadRefresh = undefined;
+				void refreshThreads(nextReq.ctx, nextReq.currentProjectOnly ? { currentProjectOnly: true } : undefined);
+			}
 		}
 	};
 
+	const scheduleArtifactRefresh = () => {
+		if (s.isShutDown) return;
+		if (artifactDebounceTimer) clearTimeout(artifactDebounceTimer);
+		artifactDebounceTimer = setTimeout(() => {
+			artifactDebounceTimer = undefined;
+			if (!s.isShutDown) { ensureArtifactWatcher(); void refreshThreads(undefined, { currentProjectOnly: true }); }
+		}, 60);
+		artifactDebounceTimer.unref?.();
+	};
+
+	const ensureArtifactWatcher = (ctx?: ExtensionContext) => {
+		if (s.isShutDown) return;
+		const target = ctx ?? s.lastCtx;
+		const sm = getSm(target);
+		const curFile = sm?.getSessionFile?.();
+		const sessionDir = sm?.getSessionDir?.() || (curFile ? dirname(curFile) : undefined);
+		const sessionId = sm?.getSessionId?.();
+		if (!sessionDir) return;
+		const artifactsRoot = join(sessionDir, "artifacts");
+		if (existsSync(artifactsRoot) && watchedArtifactsDir !== artifactsRoot) {
+			if (artifactWatcher) { try { artifactWatcher.close(); } catch {} }
+			try {
+				artifactWatcher = watch(artifactsRoot, () => scheduleArtifactRefresh());
+				(artifactWatcher as unknown as { unref?: () => void }).unref?.();
+				watchedArtifactsDir = artifactsRoot;
+			} catch { artifactWatcher = undefined; watchedArtifactsDir = undefined; }
+		}
+		if (sessionId) {
+			const scriptsDir = join(artifactsRoot, sessionId, "subagent-scripts");
+			if (existsSync(scriptsDir) && watchedScriptsDir !== scriptsDir) {
+				if (artifactScriptsWatcher) { try { artifactScriptsWatcher.close(); } catch {} }
+				try {
+					artifactScriptsWatcher = watch(scriptsDir, () => scheduleArtifactRefresh());
+					(artifactScriptsWatcher as unknown as { unref?: () => void }).unref?.();
+					watchedScriptsDir = scriptsDir;
+				} catch { artifactScriptsWatcher = undefined; watchedScriptsDir = undefined; }
+			}
+		}
+	};
+
+	const onSubagentToolStart = (toolCallId: string, _toolName: string, args: Record<string, unknown>, ctx?: ExtensionContext) => {
+		const target = ctx ?? s.lastCtx;
+		const parentFile = getSm(target)?.getSessionFile?.();
+		if (!parentFile) return;
+		const name = typeof args.name === "string" && args.name.trim() ? args.name.trim() : "subagent";
+		const wt = args.worktree && typeof args.worktree === "object" ? (args.worktree as Record<string, unknown>) : undefined;
+		const now = Date.now();
+		pendingSubagents.set(toolCallId, {
+			parentSessionPath: parentFile,
+			sessionPath: `pending-subagent:${toolCallId}`,
+			name,
+			model: typeof args.model === "string" ? args.model : undefined,
+			status: "working",
+			live: true,
+			worktreeBranch: typeof wt?.branch === "string" ? wt.branch : undefined,
+			createdMs: now,
+			modifiedMs: now,
+		});
+		ensureArtifactWatcher(target);
+		void refreshThreads(target, { currentProjectOnly: true });
+	};
+
+	const onSubagentToolEnd = (toolCallId: string, _toolName: string, result: unknown, isError: boolean, ctx?: ExtensionContext) => {
+		const pending = pendingSubagents.get(toolCallId);
+		pendingSubagents.delete(toolCallId);
+		const target = ctx ?? s.lastCtx;
+		const parentFile = getSm(target)?.getSessionFile?.() ?? pending?.parentSessionPath;
+		const resObj = result && typeof result === "object" ? (result as Record<string, unknown>) : undefined;
+		const details = resObj?.details && typeof resObj.details === "object" ? (resObj.details as Record<string, unknown>) : undefined;
+		const sessionFile = typeof details?.sessionFile === "string" && details.sessionFile.trim() ? details.sessionFile.trim() : undefined;
+		if (parentFile && sessionFile) {
+			const wt = details?.worktree && typeof details.worktree === "object" ? (details.worktree as Record<string, unknown>) : undefined;
+			const rp = details?.runtimePlan && typeof details.runtimePlan === "object" ? (details.runtimePlan as Record<string, unknown>) : undefined;
+			const model = typeof details?.model === "string" ? details.model : typeof rp?.model === "string" ? rp.model : pending?.model;
+			const failed = isError || Boolean(details?.error);
+			const exitCode = typeof details?.exitCode === "number" ? details.exitCode : undefined;
+			const status: DiscoveredSubagentLink["status"] = failed ? "error" : exitCode !== undefined ? (exitCode === 0 ? "done" : "error") : "working";
+			const now = Date.now();
+			liveSubagents.set(sessionFile, {
+				parentSessionPath: parentFile,
+				sessionPath: sessionFile,
+				name: (typeof details?.name === "string" && details.name.trim()) || pending?.name || basename(sessionFile, ".jsonl"),
+				model,
+				status,
+				live: status === "working",
+				worktreeBranch: (typeof wt?.branch === "string" ? wt.branch : undefined) ?? pending?.worktreeBranch,
+				worktreePath: (typeof details?.worktreePath === "string" ? details.worktreePath : typeof wt?.path === "string" ? wt.path : undefined),
+				createdMs: pending?.createdMs ?? now,
+				modifiedMs: now,
+			});
+		}
+		ensureArtifactWatcher(target);
+		void refreshThreads(target, { currentProjectOnly: true });
+	};
+
+	const onSubagentPing = (msg: Record<string, unknown>, ctx?: ExtensionContext) => {
+		const details = msg.details && typeof msg.details === "object" ? (msg.details as Record<string, unknown>) : undefined;
+		const sessionFile = typeof details?.sessionFile === "string" && details.sessionFile.trim() ? details.sessionFile.trim() : undefined;
+		const name = typeof details?.name === "string" ? details.name.trim() : undefined;
+		const customType = typeof msg.customType === "string" ? msg.customType : "";
+		if (customType === "subagent_result") {
+			const errText = typeof details?.error === "string" ? details.error : "";
+			const exitCode = typeof details?.exitCode === "number" ? details.exitCode : 0;
+			const nextStatus: DiscoveredSubagentLink["status"] =
+				errText === "cancelled" ? "cancelled" : errText || exitCode !== 0 ? "error" : "done";
+			const now = Date.now();
+			if (sessionFile && liveSubagents.has(sessionFile)) {
+				const cur = liveSubagents.get(sessionFile)!;
+				liveSubagents.set(sessionFile, { ...cur, status: nextStatus, live: false, modifiedMs: now });
+			} else if (name) {
+				for (const [k, v] of liveSubagents) {
+					if (v.name === name) liveSubagents.set(k, { ...v, status: nextStatus, live: false, modifiedMs: now });
+				}
+			}
+		}
+		void refreshThreads(ctx ?? s.lastCtx, { currentProjectOnly: true });
+	};
+
 	const startThreadPolling = () => {
-		if (!s.overlayMounted || !s.lazyPiEnabled || !s.herdrBridge.isAvailable() || s.isShutDown) return;
+		if (s.isShutDown) return;
+		ensureArtifactWatcher();
+		if (!s.overlayMounted || !s.lazyPiEnabled || !s.herdrBridge.isAvailable()) return;
 		if (!pollTimer) {
-			pollTimer = setInterval(() => { if (!s.overlayMounted || !s.lazyPiEnabled || s.isShutDown) stopThreadPolling(); else void refreshThreads(); }, 2500);
+			pollTimer = setInterval(() => {
+				if (!s.overlayMounted || !s.lazyPiEnabled || s.isShutDown) stopThreadPolling();
+				else void refreshThreads(undefined, { currentProjectOnly: s.isStreaming && Date.now() - lastFullThreadScanAt < 10_000 });
+			}, 2500);
 			pollTimer.unref?.();
 		}
 		if (!storeWatcher && storePath) {
@@ -162,15 +318,6 @@ export function createThreadsController(
 	};
 
 	const activateThread = async (node: ThreadNode, ctx?: ExtensionContext) => {
-		const wfTarget = parseWorkflowSessionPathFast(node.sessionPath);
-		if (wfTarget) {
-			if (wfTarget.kind === "node" && node.paneId && s.herdrBridge.isAvailable() && (await s.herdrBridge.focusThreadPane(node.paneId, node.workspaceId, node.tabId))) { s.view?.showToast(`Focused Herdr pane for ${node.name}`); return; }
-			await wf.ensure(); wf.sync();
-			if (wfTarget.kind === "loop") { s.view?.taskboardHub.openWorkflows("loops"); s.view?.taskboardHub.workflowsModal.focusLoop(wfTarget.loopId, true); }
-			else { s.view?.taskboardHub.openWorkflows("runs"); s.view?.taskboardHub.workflowsModal.focusRun(wfTarget.runId, wfTarget.kind === "node" ? wfTarget.nodeId : undefined, wfTarget.kind === "node"); }
-			s.requestRender();
-			return;
-		}
 		if (node.isCurrent) { s.view?.showToast("Already on current thread"); return; }
 		if (!node.paneId && (node.isSynthetic || !node.sessionPath)) { s.view?.showToast(s.herdrBridge.isAvailable() ? "Subagent has no saved session file to reopen" : "Subagent has no saved session file"); return; }
 		await ensureTm();
@@ -192,8 +339,6 @@ export function createThreadsController(
 	const resolvedMeta = (n: ThreadNode) => ({ name: n.name, kind: n.kind, parentSessionPath: n.parentSessionPath, worktreeBranch: n.worktreeBranch, worktreePath: n.worktreePath, summary: n.summary });
 
 	const resolveThread = async (node: ThreadNode) => {
-		const wfTarget = parseWorkflowSessionPathFast(node.sessionPath);
-		if (wfTarget) { await wf.dismiss(wfTarget); s.view?.showToast(`Dismissed ${node.name}`); s.requestRender(); return; }
 		const mod = await ensureTm();
 		store = mod.loadThreadStore(storePath!);
 		mod.markThreadResolved(store, node.sessionPath, resolvedMeta(node), storePath!);
@@ -287,7 +432,7 @@ export function createThreadsController(
 	const getWorkspaceCallbacks = (): Partial<WorkspaceCallbacks> => ({
 		onSubmitPromptToThread: (node, ev) => { void submitPromptToThread(node, ev); },
 		onCreateThread: (name, opts) => { if (!s.lastCtx) s.view?.showToast("No active Pi context"); else void executeCreateFreshThread(s.lastCtx, name, Boolean(opts?.worktree), opts?.cwd); },
-		getThreadTree: () => { const extra = wf.extraNodes(s.lastCtx?.cwd ?? process.cwd()); return extra.length === 0 ? threadTree : [...threadTree, ...extra]; },
+		getThreadTree: () => threadTree,
 		isThreadsDelegated: () => !sharedThreadsLeader.isLeader,
 		onFocusSharedThreads: (opts) => {
 			const l = sharedThreadsLeader;
@@ -325,7 +470,8 @@ export function createThreadsController(
 		getThreadTree: () => threadTree,
 		consumePendingSwitchPath: () => { const p = pendingSwitchSessionPath; pendingSwitchSessionPath = undefined; return p; },
 		syncUiFromThreadStore, refreshThreads, refreshForks, startThreadPolling, stopThreadPolling,
+		ensureArtifactWatcher, onSubagentToolStart, onSubagentToolEnd, onSubagentPing,
 		executeParallelForkInHerdr, executeCreateFreshThread, getWorkspaceCallbacks,
-		dispose: () => { stopThreadPolling(); threadRefreshSeq++; forkRefreshSeq++; },
+		dispose: () => { stopThreadPolling(); queuedThreadRefresh = undefined; threadRefreshSeq++; forkRefreshSeq++; tm?.flushDiskSessionIndex(); },
 	};
 }

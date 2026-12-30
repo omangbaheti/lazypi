@@ -50,6 +50,7 @@ export interface FileDiffRecord {
 export interface ToolCallRecord {
 	id: string; name: string; target: string; status: "running" | "ok" | "error" | "cancelled";
 	summary: string; output: string; startedAt: number; durationMs?: number; expanded: boolean; args?: Record<string, unknown>;
+	version?: number;
 }
 
 export type RawTimelineEntry =
@@ -64,15 +65,21 @@ export interface UserBashRecord {
 	fullOutputPath?: string; fullOutputError?: string; durationMs?: number;
 }
 
+export interface AgentPingRecord {
+	name: string; kind: "subagent" | "sibling"; status: "done" | "error" | "cancelled" | "ping";
+	sessionPath?: string; worktreePath?: string; worktreeBranch?: string; customType?: string;
+}
+
 export interface Checkpoint {
 	id: string; index: number; title: string; summary?: string; explicitTitle: boolean;
 	firstEntryId?: string; tailEntryId?: string; pinned: boolean; streaming: boolean;
 	livePhase?: "thinking" | "text" | "tool" | "waiting_user" | "bash"; createdAt: number;
 	userPrompt: string; assistantText: string; thinkingText: string;
-	tools: ToolCallRecord[]; diffs: FileDiffRecord[]; userBash?: UserBashRecord; timeline?: RawTimelineEntry[];
+	tools: ToolCallRecord[]; diffs: FileDiffRecord[]; userBash?: UserBashRecord; agentPing?: AgentPingRecord; timeline?: RawTimelineEntry[];
 	tokensUsed?: number; costUsd?: number; inputTokens?: number; outputTokens?: number;
 	cacheReadTokens?: number; cacheWriteTokens?: number; cacheSavingsUsd?: number; cacheMiss?: boolean;
 	cacheBreakReason?: CacheBreakReason; cacheBreakDetail?: string;
+	version?: number;
 }
 
 export interface ManagedSkill {

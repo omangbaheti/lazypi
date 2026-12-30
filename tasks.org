@@ -14,7 +14,7 @@
 
 * TODO [#B] Replace silent empty catch blocks with typed error handling and diagnostics :techdebt:errors:
   :PROPERTIES:
-  :SOURCE: extensions/lazypi/index.ts, extensions/lazypi/extensions-manager.ts, extensions/lazypi/workflows-runtime.ts, extensions/lazypi/threads.ts, extensions/lazypi/emacs-ipc.ts, extensions/lazypi/remote-herdr.ts
+  :SOURCE: extensions/lazypi/index.ts, extensions/lazypi/extensions-manager.ts, extensions/lazypi/threads.ts, extensions/lazypi/emacs-ipc.ts
   :END:
   Over 50 catch blocks across core modules silently swallow all exceptions (previously rationalized with `// ignore` / `// Best-effort`). Narrow each catch to expected error codes (e.g. `ENOENT`, `EPIPE`, `EACCES`, `SyntaxError`) and route unexpected failures to a structured debug logger or non-intrusive status warning.
 
@@ -59,12 +59,6 @@
   :SOURCE: extensions/lazypi/index.ts:338-360
   :END:
   `detectHarnessCompactionDrop` guesses silent server/harness compaction (e.g. `agy acp`) via hardcoded thresholds (`>=50k` prev, `>=35%` drop, `>=25k` delta). Emit a structured compaction notification from bridged harnesses or make detection thresholds explicitly configurable and tied to provider capabilities.
-
-* TODO [#C] Pass explicit omitPrompt option instead of slicing last arg in workflows-runtime :techdebt:workflows:
-  :PROPERTIES:
-  :SOURCE: extensions/lazypi/workflows-runtime.ts:792-797
-  :END:
-  `buildPiArgsForPreset({ prompt: "", ... }).slice(0, -1)` implicitly assumes the prompt is always the final element of the returned argv array. Add an explicit optional/omitted prompt parameter to `buildPiArgsForPreset` so argv construction cannot silently break if flag ordering changes.
 
 * TODO [#C] Disambiguate quota reset timestamps by header semantics instead of numeric magnitude :techdebt:quota:
   :PROPERTIES:

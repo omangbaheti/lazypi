@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -11,22 +9,10 @@ import type { EmacsIpcServer, KanbanRpcHandler } from "./emacs-ipc.ts";
 import { getSm, type HostState } from "./host-overlay.ts";
 import type { ApplicablePreset, InPlacePresetManager, PresetSessionAdapter, PresetSessionState } from "./preset-apply.ts";
 import type { ProviderQuotaSnapshot, QuotaTracker } from "./quota-tracker.ts";
-import type { RemoteHerdrManager, RemoteHostConfig, RemoteHostSnapshot, RemoteSessionInfo } from "./remote-herdr.ts";
-import type { Checkpoint, ThreadNode } from "./types.ts";
-import type { ParsedWorkflowThreadTarget, WorkflowRuntimeManager } from "./workflows-runtime.ts";
+import type { Checkpoint } from "./types.ts";
 import type { WorkspaceCallbacks } from "./workspace-view.ts";
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
-
-export function parseWorkflowSessionPathFast(sessionPath: string): ParsedWorkflowThreadTarget | null {
-	if (!sessionPath.startsWith("workflow://")) return null;
-	const node = sessionPath.match(/^workflow:\/\/run\/([^/]+)\/node\/([^/]+)$/);
-	if (node) return { kind: "node", runId: decodeURIComponent(node[1]!), nodeId: decodeURIComponent(node[2]!) };
-	const run = sessionPath.match(/^workflow:\/\/run\/([^/]+)$/);
-	if (run) return { kind: "run", runId: decodeURIComponent(run[1]!) };
-	const loop = sessionPath.match(/^workflow:\/\/loop\/([^/]+)$/);
-	return loop ? { kind: "loop", loopId: decodeURIComponent(loop[1]!) } : null;
-}
 
 export const maybeHasHandoffTrigger = (text: string): boolean => /[/@]handoff/i.test(text);
 
@@ -53,30 +39,14 @@ export const createLazyOrgKanbanTool = (getCwd: () => string) => ({
 	},
 });
 
-function hasEnabledRemoteHostsOnDisk(): boolean {
-	const cfgPath = join(homedir(), ".pi", "agent", "lazypi", "remote-hosts.json");
-	if (!existsSync(cfgPath)) return false;
-	try {
-		const p = JSON.parse(readFileSync(cfgPath, "utf8")) as unknown;
-		const list = Array.isArray(p) ? p : Array.isArray((p as { hosts?: unknown } | null)?.hosts) ? (p as { hosts: unknown[] }).hosts : [];
-		return list.some((h) => h && typeof h === "object" && (h as { enabled?: unknown }).enabled !== false);
-	} catch { return false; }
-}
-
 type BuildCtxFn = typeof import("./context-treemap.ts").buildContextTreemapSnapshot;
-type BuildWfNodesFn = typeof import("./workflows-runtime.ts").buildWorkflowThreadNodes;
-type BuildRemoteNodesFn = typeof import("./remote-herdr.ts").buildRemoteThreadNodes;
 
 export function createHostServices(s: HostState) {
 	let inPlacePresetManager: InPlacePresetManager | undefined;
 	let btwSessionManager: BtwEphemeralSessionManager | undefined;
 	let quotaTracker: QuotaTracker | undefined;
-	let remoteManager: RemoteHerdrManager | undefined;
-	let workflowRuntime: WorkflowRuntimeManager | undefined;
 	let emacsIpc: EmacsIpcServer | undefined;
 	let buildContextSnapshotFn: BuildCtxFn | undefined;
-	let buildWorkflowNodesFn: BuildWfNodesFn | undefined;
-	let buildRemoteNodesFn: BuildRemoteNodesFn | undefined;
 	let deferredImmediate: ReturnType<typeof setImmediate> | undefined;
 	let appliedSystemPrompt: string | undefined, appliedOnSkills: string[] | undefined, appliedVisibleSkills: string[] | undefined;
 
@@ -171,63 +141,7 @@ export function createHostServices(s: HostState) {
 		return btwSessionManager;
 	};
 
-	const syncWorkflowsModal = () => {
-		const modal = s.view?.taskboardHub.workflowsModal;
-		if (!modal || !workflowRuntime) return;
-		modal.setTemplates(workflowRuntime.getTemplates()); modal.setRuns(workflowRuntime.getRuns());
-		modal.setLoops(workflowRuntime.getLoops()); modal.setPresets(s.presetStore.getAll());
-		s.requestRender();
-	};
-	const syncWfTab = (tab: "templates" | "runs" | "loops") => { syncWorkflowsModal(); s.view?.taskboardHub.workflowsModal.setActiveTab(tab); s.requestRender(); };
 
-	const ensureWorkflowRuntime = async (): Promise<WorkflowRuntimeManager> => {
-		if (!workflowRuntime) {
-			const mod = await import("./workflows-runtime.ts");
-			buildWorkflowNodesFn = mod.buildWorkflowThreadNodes;
-			workflowRuntime ??= new mod.WorkflowRuntimeManager({
-				getCwd: () => s.lastCtx?.cwd ?? process.cwd(),
-				getDefaultGoal: () => { const latest = s.checkpoints.getAll().at(-1) as { promptText?: string; userPrompt?: string } | undefined; return (latest?.promptText ?? latest?.userPrompt)?.trim() || undefined; },
-				getModel: () => (s.lastCtx?.model ? { provider: s.lastCtx.model.provider, id: s.lastCtx.model.id } : undefined),
-				getPresets: () => { s.presetStore.reload(s.lastCtx?.cwd ?? process.cwd()); return s.presetStore.getAll(); },
-				getAvailableSkills: () => s.extensions?.getSkills() ?? [],
-				getAvailableMcpServers: () => s.extensions?.getMcpServers() ?? [],
-				herdr: {
-					isAvailable: () => s.herdrBridge.isAvailable(),
-					getWorkspaceId: () => s.herdrBridge.resolveCurrentWorkspaceId(s.herdrSnapshot),
-					spawnCommandInNewTab: (o) => s.herdrBridge.spawnCommandInNewTab(o),
-					closePane: (p) => s.herdrBridge.closePane(p),
-					focusPane: (p, w, t) => s.herdrBridge.focusThreadPane(p, w, t),
-				},
-				onUpdate: syncWorkflowsModal,
-				onStatusMessage: (msg) => s.view?.showToast(msg),
-			});
-		}
-		return workflowRuntime;
-	};
-
-	const handleWorkflowsCommand = async (args: string) => {
-		const rt = await ensureWorkflowRuntime(), trimmed = args.trim();
-		const startM = trimmed.match(/^start\s+(\S+)(?:\s+(.*))?$/i);
-		if (startM) {
-			rt.reloadTemplates();
-			const tpl = rt.findTemplateByQuery(startM[1]!);
-			if (!tpl) { s.view?.showToast(`Unknown workflow template "${startM[1]}" — pick one from Templates`); s.view?.taskboardHub.workflowsModal.setActiveTab("templates"); s.requestRender(); return; }
-			rt.startTemplate(tpl, startM[2]?.trim() || undefined); syncWfTab("runs"); return;
-		}
-		const loopM = trimmed.match(/^loop\s+(.+)$/i);
-		if (loopM) {
-			const raw = loopM[1]!.trim(), pipe = raw.indexOf("|");
-			let goal = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim();
-			const verifyCommand = pipe >= 0 ? raw.slice(pipe + 1).trim() || undefined : undefined;
-			const pm = goal.match(/^@([a-z0-9][a-z0-9_-]{0,39})\s+(.+)$/i);
-			if (pm) goal = pm[2]!.trim();
-			if (goal) { rt.startLoop({ goal, verifyCommand, preset: pm?.[1]?.toLowerCase(), maxIterations: 5 }); syncWfTab("loops"); }
-			return;
-		}
-		rt.reloadTemplates(); syncWorkflowsModal();
-		const tpl = rt.findTemplateByQuery(trimmed);
-		if (tpl) { rt.startTemplate(tpl); syncWfTab("runs"); }
-	};
 
 	const ensureQuota = async (): Promise<QuotaTracker> => {
 		if (!quotaTracker) {
@@ -241,12 +155,7 @@ export function createHostServices(s: HostState) {
 		return quotaTracker;
 	};
 
-	const ensureRemote = async () => {
-		const mod = await import("./remote-herdr.ts");
-		buildRemoteNodesFn = mod.buildRemoteThreadNodes;
-		remoteManager ??= new mod.RemoteHerdrManager({ onUpdate: s.requestRender });
-		return { mod, manager: remoteManager };
-	};
+
 
 	const ensureEmacsIpc = async (ctx: ExtensionContext) => {
 		if (!ctx.hasUI || emacsIpc || s.isShutDown) return;
@@ -327,37 +236,6 @@ export function createHostServices(s: HostState) {
 		onOpenEmacsStatus: async () => { if (!emacsIpc && s.lastCtx) await ensureEmacsIpc(s.lastCtx); s.view?.showToast(emacsIpc ? "Emacs IPC active" : "Emacs IPC inactive"); },
 		getQuotaSnapshots: (): readonly ProviderQuotaSnapshot[] => quotaTracker?.getSnapshots() ?? [],
 		onRefreshQuota: async () => { await (await ensureQuota()).refreshAll({ force: true }); s.requestRender(); },
-		workflowsOptions: {
-			templates: workflowRuntime?.reloadTemplates() ?? [], runs: workflowRuntime?.getRuns() ?? [], loops: workflowRuntime?.getLoops() ?? [],
-			getPresets: () => s.presetStore.getAll(),
-			getTemplateSource: (id) => workflowRuntime?.getTemplateSource(id) ?? "custom",
-			callbacks: {
-				onStartTemplate: (tpl, goal) => { void ensureWorkflowRuntime().then((rt) => { rt.startTemplate(tpl, goal); syncWfTab("runs"); }); },
-				onStartLoop: (input) => { void ensureWorkflowRuntime().then((rt) => { rt.startLoop(input); syncWfTab("loops"); }); },
-				onSaveTemplate: (def, orig) => { if (!workflowRuntime) return { ok: false, error: "Workflow runtime not initialized" }; const r = workflowRuntime.saveTemplate(def, orig); if (r.ok) syncWorkflowsModal(); return r; },
-				onDeleteTemplate: (tpl) => { if (!workflowRuntime) return { ok: false, error: "Workflow runtime not initialized" }; const r = workflowRuntime.deleteTemplate(tpl.id); syncWorkflowsModal(); return r; },
-				onPauseResumeRun: (run) => { workflowRuntime?.pauseOrResumeRun(run.runId); },
-				onCancelRun: (run) => { workflowRuntime?.cancelRun(run.runId); },
-				onRetryRun: (run) => { void ensureWorkflowRuntime().then((rt) => { rt.retryRun(run.runId); syncWfTab("runs"); }); },
-				onCancelLoop: (loop) => { workflowRuntime?.cancelLoop(loop.config.id); },
-				onFocusNodePane: (p, w, t) => { if (s.herdrBridge.isAvailable()) void s.herdrBridge.focusThreadPane(p, w, t); },
-			},
-		},
-		onWorkflowsOpened: () => {
-			s.presetStore.reload(s.lastCtx?.cwd ?? process.cwd());
-			if (workflowRuntime) { workflowRuntime.reloadTemplates(); syncWorkflowsModal(); }
-			else void ensureWorkflowRuntime().then((rt) => { if (!s.isShutDown) { rt.reloadTemplates(); syncWorkflowsModal(); } });
-		},
-		onWorkflowsCommand: (a) => { void handleWorkflowsCommand(a); },
-		getRemoteSnapshots: (): RemoteHostSnapshot[] => remoteManager?.getSnapshots() ?? [],
-		onRefreshRemote: async () => { await (await ensureRemote()).manager.pollAll(true); s.requestRender(); },
-		onAttachRemote: async (h: RemoteHostConfig, ses: RemoteSessionInfo) => { await (await ensureRemote()).mod.attachRemoteSession(h, ses, s.herdrBridge); },
-		onSpawnRemote: async (h: RemoteHostConfig, label?: string) => { const { mod, manager } = await ensureRemote(); await mod.spawnRemoteSession(h, { cwd: s.lastCtx?.cwd ?? process.cwd(), label: label?.trim() || h.label }); await manager.pollAll(true); },
-		onSteerRemote: async (h: RemoteHostConfig, ses: RemoteSessionInfo, msg: string) => { await (await ensureRemote()).mod.steerRemoteSession(h, ses, msg); },
-		onToggleRemoteHost: (id: string) => {
-			if (remoteManager) { remoteManager.toggleHostEnabled(id, true); s.requestRender(); }
-			else void ensureRemote().then(({ manager }) => { manager.toggleHostEnabled(id, true); s.requestRender(); });
-		},
 		getContextSnapshot: (targetCheckpoint?: Checkpoint, forkCheckpoints?: readonly Checkpoint[]): ContextTreemapSnapshot => {
 			const c = s.lastCtx;
 			let systemPrompt = "", promptOpts: { skills?: unknown[]; contextFiles?: unknown[] } | undefined, branchEntries: Array<Record<string, unknown>> | undefined;
@@ -375,20 +253,12 @@ export function createHostServices(s: HostState) {
 
 	return {
 		getPresetOverrides: () => ({ appliedSystemPrompt, appliedOnSkills, appliedVisibleSkills }),
-		handleApplyPresetCommand, executeHandoff, ensureWorkflowRuntime, syncWorkflowsModal,
+		handleApplyPresetCommand, executeHandoff,
 		resetBtwIfSessionChanged: (sid?: string) => { if (btwSessionManager?.getParentSessionId() && sid && btwSessionManager.getParentSessionId() !== sid) btwSessionManager.reset(); },
-		dismissWorkflowThread: async (t: ParsedWorkflowThreadTarget) => { const rt = await ensureWorkflowRuntime(); if (t.kind === "loop") rt.dismissLoop(t.loopId); else rt.dismissRun(t.runId); syncWorkflowsModal(); },
 		setContextSnapshotBuilder: (fn: BuildCtxFn) => { buildContextSnapshotFn = fn; },
 		getWorkspaceCallbacks,
-		getExtraThreadNodes: (cwd: string): ThreadNode[] => {
-			const rem = remoteManager?.getSnapshots() ?? [];
-			const wf = workflowRuntime && buildWorkflowNodesFn ? buildWorkflowNodesFn(workflowRuntime.getRuns(), workflowRuntime.getLoops(), { cwd }) : [];
-			return rem.length === 0 && wf.length === 0 ? [] : [...wf, ...(rem.length > 0 && buildRemoteNodesFn ? buildRemoteNodesFn(rem) : [])];
-		},
 		prepareForSlash: async (cmd: string) => {
-			if (cmd === "workflows") await ensureWorkflowRuntime();
-			else if (cmd === "quota") await ensureQuota();
-			else if (cmd === "remote") await ensureRemote();
+			if (cmd === "quota") await ensureQuota();
 		},
 		startDeferredPostMount: (ctx: ExtensionContext) => {
 			if (!ctx.hasUI || ctx.mode !== "tui" || process.env.NODE_TEST_CONTEXT) return;
@@ -398,16 +268,14 @@ export function createHostServices(s: HostState) {
 				if (s.isShutDown) return;
 				void ensureEmacsIpc(ctx);
 				void ensureQuota().then((qt) => { if (!s.isShutDown) qt.startPolling(); });
-				if (hasEnabledRemoteHostsOnDisk()) void ensureRemote().then(({ manager }) => { if (!s.isShutDown && manager.getHosts().some((h) => h.enabled !== false)) manager.startPolling(); });
 			});
 		},
 		dispose: async () => {
 			if (deferredImmediate) { clearImmediate(deferredImmediate); deferredImmediate = undefined; }
-			workflowRuntime?.dispose(); btwSessionManager?.dispose();
+			btwSessionManager?.dispose();
 			try { await emacsIpc?.stop(); } catch {}
 			emacsIpc = undefined;
 			try { quotaTracker?.stopPolling(); } catch {}
-			try { remoteManager?.stopPolling(); } catch {}
 		},
 	};
 }

@@ -33,6 +33,6 @@ test("no-comments-ratchet enforces per-file ceilings and requires tightening whe
 
 test("tasks.org parses cleanly in Org-Kanban and tracks filed Excuse TODO cards", () => {
 	const board = loadKanbanBoard({ cwd: process.cwd(), files: ["tasks.org"] }); assert.equal(board.warnings.length, 0); const todoCards = board.cards.filter((c) => c.status === "TODO");
-	assert.ok(todoCards.length >= 14, `expected at least 14 Excuse TODO cards, found ${todoCards.length}`);
+	assert.ok(todoCards.length >= 13, `expected at least 13 Excuse TODO cards, found ${todoCards.length}`);
 	assert.ok(todoCards.every((c) => c.tags.includes("techdebt")));
 });

@@ -1,4 +1,4 @@
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { compositeTuiLine, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { dimBackdropScreen, padRight, stripForcedBg } from "./ansi.ts";
 import {
 	extractBracketedPasteText,
@@ -283,14 +283,8 @@ export function compositeCenteredModal(
 	const dimmed = dimBackdropScreen(screen, width, height);
 	const out = dimmed.slice();
 	for (let row = 0; row < boxHeight && y + row < out.length; row++) {
-		const bg = out[y + row]!;
-		const left = x > 0 ? truncateToWidth(bg, x, "") : "";
-		const leftPad = " ".repeat(Math.max(0, x - visibleWidth(left)));
-		const rightStart = x + boxWidth;
-		const rightWidth = Math.max(0, width - rightStart);
-		const right = rightWidth > 0 ? "\x1b[2;90m" + " ".repeat(rightWidth) + "\x1b[0m" : "";
 		const mid = stripForcedBg(padRight(truncateToWidth(boxLines[row]!, boxWidth), boxWidth));
-		out[y + row] = padRight(truncateToWidth(left + leftPad + "\x1b[0m" + mid + "\x1b[0m" + right, width), width);
+		out[y + row] = compositeTuiLine(out[y + row]!, mid, x, boxWidth, width);
 	}
 	return { lines: out, x, y, boxWidth, boxHeight };
 }

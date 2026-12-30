@@ -60,7 +60,7 @@ test("taskboard integration: registers org_kanban tool, 10 slash commands, in-pl
 			writeFileSync(orgFile, "#+TODO: TODO IN-PROGRESS | DONE\n\n* TODO Existing task\n", "utf8");
 
 			const { handlers, tools, commands, notifications, mockCtx, emit } = createMockHarness(tempProjectDir, tempSessionDir);
-			for (const cmd of ["review", "kanban", "btw", "handoff", "workflows", "quota", "apply-preset", "remote", "emacs", "views"]) {
+			for (const cmd of ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "emacs", "views"]) {
 				assert.ok(commands.has(cmd), `slash command /${cmd} must be registered`);
 			}
 			await emit("session_start", {}, mockCtx);

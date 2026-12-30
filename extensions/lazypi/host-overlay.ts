@@ -2,15 +2,15 @@ import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, OverlayHandle, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { AskUserQuestionTracker } from "./ask-user-question.ts";
-import { CHECKPOINT_DIFF_ENTRY_TYPE, type CheckpointStore, formatDurationCompact, sanitizePersistedDiffs } from "./checkpoints.ts";
+import { CHECKPOINT_DIFF_ENTRY_TYPE, type CheckpointStore, extractDiffsFromChildSessionFile, formatDurationCompact, sanitizePersistedDiffs } from "./checkpoints.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
-import { captureTurnTreeSnapshot, diffTurnTreeSnapshots, type TurnGitSnapshot } from "./git.ts";
+import { captureAgentDiffSnapshot, captureHeadSha, captureTurnTreeSnapshot, diffTurnTreeSnapshots, type TurnGitSnapshot } from "./git.ts";
 import type { HerdrBridge, HerdrSnapshot } from "./herdr-bridge.ts";
 import { DISABLE_SGR_MOUSE, ENABLE_SGR_MOUSE, parseTerminalMouseSequences, TerminalMouseBridge } from "./mouse.ts";
 import type { SubagentPresetStore } from "./presets-store.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
 import { getGlyphs } from "./terminal.ts";
-import type { GitSummary, PresetModelOption } from "./types.ts";
+import type { AgentPingRecord, GitSummary, PresetModelOption } from "./types.ts";
 import type { LazyPiWorkspaceView } from "./workspace-view.ts";
 
 export interface PiBashExecutionComponentLike {
@@ -49,7 +49,7 @@ export interface HostState {
 	requestRender: () => void; flushStreamRender: () => void; scheduleStreamRender: () => void;
 	updateZenStatusBar: (ctx?: ExtensionContext) => void;
 	refreshAll: (ctx?: ExtensionContext) => Promise<void>;
-	refreshThreads: (ctx?: ExtensionContext) => Promise<void>;
+	refreshThreads: (ctx?: ExtensionContext, opts?: { currentProjectOnly?: boolean }) => Promise<void>;
 	handlePromptSubmit: (event: PromptSubmitEvent) => Promise<void>;
 	openPresetsPopup: (args: string | undefined, ctx: ExtensionContext) => Promise<void>;
 	getAvailablePresetModels: () => PresetModelOption[];
@@ -141,6 +141,13 @@ export function createOverlayHost(s: HostState) {
 	let pendingGit: { cwd: string; promise: Promise<TurnGitSnapshot | null> } | undefined;
 	let activeGit: { checkpointId: string; cwd: string; promise: Promise<TurnGitSnapshot | null> } | undefined;
 	let liveDiffInFlight = false;
+	let liveDiffDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+	let turnHadModifyingTool = false;
+	let lastKnownGit: { cwd: string; snap: TurnGitSnapshot; headSha: string | null } | undefined;
+	type BaselineEntry = { cwd: string; worktreePath?: string; promise: Promise<TurnGitSnapshot | null>; headShaPromise: Promise<string | null>; capturedAt: number };
+	const subagentBaselines = new Map<string, BaselineEntry>();
+	let lastCodemodeBaseline: BaselineEntry | undefined;
+	const pendingPingDiffs = new Map<string, Promise<void>>();
 
 	const isAltScreen = (tui: TUI | undefined): boolean => Boolean(tui && (tui as unknown as TuiInternals).mode === "fullscreen");
 	const reapplyMouse = () => { if (mainScreenMouseEnabled && s.overlayTui && !isAltScreen(s.overlayTui)) try { s.overlayTui.terminal?.write?.(ENABLE_SGR_MOUSE); } catch {} };
@@ -342,41 +349,160 @@ export function createOverlayHost(s: HostState) {
 			}
 			suppressNextDropWarn = false; lastObservedTokens = cur; if (sid) lastObservedSid = sid;
 		},
-		primePendingTurnGitBaseline: (cwd: string | undefined) => { if (cwd && !pendingGit) pendingGit = { cwd, promise: captureTurnTreeSnapshot(cwd) }; },
+		primePendingTurnGitBaseline: (cwd: string | undefined) => { if (cwd && !pendingGit) { turnHadModifyingTool = false; pendingGit = { cwd, promise: captureTurnTreeSnapshot(cwd) }; } },
 		bindTurnGitBaseline: (ckptId: string, cwd: string | undefined) => {
 			const targetCwd = cwd ?? pendingGit?.cwd;
 			if (!targetCwd || activeGit?.checkpointId === ckptId) return;
 			const promise = pendingGit?.cwd === targetCwd ? pendingGit.promise : captureTurnTreeSnapshot(targetCwd);
 			pendingGit = undefined;
+			turnHadModifyingTool = false;
 			activeGit = { checkpointId: ckptId, cwd: targetCwd, promise };
 		},
 		hasActiveTurnGitBaseline: () => Boolean(activeGit),
+		markTurnModifyingTool: () => { turnHadModifyingTool = true; },
+		scheduleLiveTurnDiff: (cwd: string | undefined, delayMs = 450) => {
+			if (!cwd || s.isShutDown) return;
+			if (liveDiffDebounceTimer) clearTimeout(liveDiffDebounceTimer);
+			liveDiffDebounceTimer = setTimeout(() => {
+				liveDiffDebounceTimer = undefined;
+				if (s.isShutDown) return;
+				const b = activeGit;
+				if (!b || liveDiffInFlight) return;
+				turnHadModifyingTool = true;
+				liveDiffInFlight = true;
+				void (async () => {
+					try {
+						const pre = await b.promise;
+						if (!pre || s.isShutDown) return;
+						const diffs = await diffTurnTreeSnapshots(cwd, pre);
+						if (diffs.length > 0 && !s.isShutDown) { s.checkpoints.applyTurnDiffs(b.checkpointId, diffs, cwd); s.flushStreamRender(); }
+					} catch {} finally { liveDiffInFlight = false; }
+				})();
+			}, delayMs);
+			liveDiffDebounceTimer.unref?.();
+		},
 		syncLiveTurnDiff: async (cwd: string | undefined) => {
 			const b = activeGit;
 			if (!b || !cwd || liveDiffInFlight || s.isShutDown) return;
+			turnHadModifyingTool = true;
 			liveDiffInFlight = true;
 			try {
 				const pre = await b.promise;
 				if (!pre || s.isShutDown) return;
 				const diffs = await diffTurnTreeSnapshots(cwd, pre);
-				if (diffs.length > 0 && !s.isShutDown) { s.checkpoints.applyTurnDiffs(b.checkpointId, diffs, cwd); s.view?.onCheckpointsChanged(); s.flushStreamRender(); }
+				if (diffs.length > 0 && !s.isShutDown) { s.checkpoints.applyTurnDiffs(b.checkpointId, diffs, cwd); s.flushStreamRender(); }
 			} catch {} finally { liveDiffInFlight = false; }
 		},
+		primeSessionGitBaseline: (cwd: string | undefined) => {
+			if (!cwd) return;
+			void Promise.all([captureTurnTreeSnapshot(cwd), captureHeadSha(cwd)]).then(([snap, headSha]) => {
+				if (snap && !s.isShutDown) lastKnownGit = { cwd, snap, headSha };
+			}).catch(() => {});
+		},
+		recordSubagentGitBaseline: (toolCallId: string, name: string | undefined, cwd: string | undefined) => {
+			if (!cwd) return;
+			const entry: BaselineEntry = { cwd, promise: captureTurnTreeSnapshot(cwd), headShaPromise: captureHeadSha(cwd), capturedAt: Date.now() };
+			subagentBaselines.set(`call:${toolCallId}`, entry);
+			if (name?.trim()) subagentBaselines.set(`name:${name.trim()}`, entry);
+		},
+		bindSubagentBaselineToSession: (toolCallId: string, details: Record<string, unknown> | undefined) => {
+			const entry = subagentBaselines.get(`call:${toolCallId}`);
+			subagentBaselines.delete(`call:${toolCallId}`);
+			if (!entry || !details) return;
+			const wt = details.worktree && typeof details.worktree === "object" ? (details.worktree as Record<string, unknown>) : undefined;
+			const worktreePath = (typeof details.worktreePath === "string" && details.worktreePath.trim()) || (typeof wt?.path === "string" && wt.path.trim()) || undefined;
+			if (worktreePath) entry.worktreePath = worktreePath;
+			const sessionFile = typeof details.sessionFile === "string" && details.sessionFile.trim() ? details.sessionFile.trim() : undefined;
+			const name = typeof details.name === "string" && details.name.trim() ? details.name.trim() : undefined;
+			if (sessionFile) subagentBaselines.set(`session:${sessionFile}`, entry);
+			if (name) subagentBaselines.set(`name:${name}`, entry);
+		},
+		recordCodemodeGitBaseline: (cwd: string | undefined) => {
+			if (!cwd) return;
+			const now = Date.now();
+			if (!turnHadModifyingTool) {
+				if (lastCodemodeBaseline?.cwd === cwd && now - lastCodemodeBaseline.capturedAt < 2000) return;
+				if (activeGit?.cwd === cwd) {
+					const headShaPromise = lastCodemodeBaseline?.cwd === cwd
+						? lastCodemodeBaseline.headShaPromise
+						: lastKnownGit?.cwd === cwd
+							? Promise.resolve(lastKnownGit.headSha)
+							: captureHeadSha(cwd);
+					lastCodemodeBaseline = { cwd, promise: activeGit.promise, headShaPromise, capturedAt: now };
+					return;
+				}
+			}
+			lastCodemodeBaseline = { cwd, promise: captureTurnTreeSnapshot(cwd), headShaPromise: captureHeadSha(cwd), capturedAt: now };
+		},
+		captureAgentPingCheckpointDiff: async (ckptId: string, ping: AgentPingRecord, ctx: ExtensionContext | undefined) => {
+			const parentCwd = ctx?.cwd ?? lastKnownGit?.cwd;
+			if (!parentCwd || s.isShutDown) return;
+			const sessionKey = ping.sessionPath ? `session:${ping.sessionPath}` : undefined;
+			const nameKey = ping.name ? `name:${ping.name}` : undefined;
+			const entry = (sessionKey ? subagentBaselines.get(sessionKey) : undefined)
+				?? (nameKey ? subagentBaselines.get(nameKey) : undefined)
+				?? lastCodemodeBaseline;
+			const worktreePath = ping.worktreePath ?? entry?.worktreePath;
+			const task = (async () => {
+				try {
+					const baselineSnap = entry ? await entry.promise : lastKnownGit?.snap ?? null;
+					const parentHeadSha = entry ? await entry.headShaPromise : lastKnownGit?.headSha ?? null;
+					if (s.isShutDown) return;
+					const captured = await captureAgentDiffSnapshot({
+						parentCwd, worktreePath,
+						baseline: worktreePath ? null : baselineSnap,
+						parentHeadSha,
+					});
+					if (s.isShutDown) return;
+					let diffs = captured.diffs;
+					if (diffs.length === 0 && ping.sessionPath) {
+						diffs = extractDiffsFromChildSessionFile(ping.sessionPath, worktreePath ?? parentCwd);
+					}
+					if (diffs.length > 0) {
+						s.checkpoints.applyTurnDiffs(ckptId, diffs, captured.cwd || parentCwd);
+						const ckpt = s.checkpoints.getById(ckptId);
+						if (ckpt && ckpt.diffs.length > 0) {
+							try { s.pi.appendEntry(CHECKPOINT_DIFF_ENTRY_TYPE, { checkpointId: ckpt.id, diffs: sanitizePersistedDiffs(ckpt.diffs), capturedAt: Date.now() }); } catch {}
+						}
+						s.flushStreamRender();
+					}
+					if (!worktreePath && captured.endSnapshot) {
+						const headSha = await captureHeadSha(parentCwd).catch(() => null);
+						lastKnownGit = { cwd: parentCwd, snap: captured.endSnapshot, headSha };
+						activeGit = { checkpointId: ckptId, cwd: parentCwd, promise: Promise.resolve(captured.endSnapshot) };
+					}
+				} catch {} finally {
+					pendingPingDiffs.delete(ckptId);
+				}
+			})();
+			pendingPingDiffs.set(ckptId, task);
+			await task;
+		},
 		finalizeTurnGitDiff: async (ctx: ExtensionContext) => {
+			if (liveDiffDebounceTimer) { clearTimeout(liveDiffDebounceTimer); liveDiffDebounceTimer = undefined; }
 			const b = activeGit, p = pendingGit;
 			activeGit = pendingGit = undefined;
+			turnHadModifyingTool = false;
 			const ckpt = (b ? s.checkpoints.getById(b.checkpointId) : undefined) ?? s.checkpoints.getLatest();
 			if (!ckpt || s.isShutDown) return;
+			const inflightPing = pendingPingDiffs.get(ckpt.id);
+			if (inflightPing) { try { await inflightPing; } catch {} }
+			if (s.isShutDown) return;
 			const cwd = b?.cwd ?? p?.cwd ?? ctx.cwd;
 			try {
 				const pre = b?.promise || p?.promise ? await (b?.promise ?? p?.promise) : null;
-				if (pre && cwd && !s.isShutDown) { const diffs = await diffTurnTreeSnapshots(cwd, pre); if (diffs.length > 0) s.checkpoints.applyTurnDiffs(ckpt.id, diffs, cwd); }
+				const post = cwd && !s.isShutDown ? await captureTurnTreeSnapshot(cwd) : null;
+				if (post && cwd && !s.isShutDown) {
+					const headSha = await captureHeadSha(cwd).catch(() => null);
+					lastKnownGit = { cwd, snap: post, headSha };
+				}
+				if (pre && post && cwd && !s.isShutDown) { const diffs = await diffTurnTreeSnapshots(cwd, pre, post); if (diffs.length > 0) s.checkpoints.applyTurnDiffs(ckpt.id, diffs, cwd); }
 				if (ckpt.diffs.length > 0 && !s.isShutDown) {
 					try { s.pi.appendEntry(CHECKPOINT_DIFF_ENTRY_TYPE, { checkpointId: ckpt.id, diffs: sanitizePersistedDiffs(ckpt.diffs), capturedAt: Date.now() }); } catch {}
-					s.view?.onCheckpointsChanged(); s.flushStreamRender();
+					s.flushStreamRender();
 				}
 			} catch {}
 		},
-		dispose: () => { clearBashTimer(); activeUserBash = undefined; disableMainScreenMouse(); editorContainer = undefined; },
+		dispose: () => { if (liveDiffDebounceTimer) { clearTimeout(liveDiffDebounceTimer); liveDiffDebounceTimer = undefined; } clearBashTimer(); activeUserBash = undefined; disableMainScreenMouse(); editorContainer = undefined; },
 	};
 }

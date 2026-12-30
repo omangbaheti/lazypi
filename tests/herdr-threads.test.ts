@@ -25,6 +25,7 @@ import {
 	createFreshThreadSession,
 	createParallelForkSession,
 	detectSubagentContext,
+	discoverSubagentLinksFromArtifacts,
 	extractSubagentLinksFromEntries,
 	findAttentionThread,
 	findNextThread,
@@ -719,4 +720,81 @@ test("Subagent Stream Mode, Tab-Leader Shared [1], and UX audit fixes work clean
 		uxV.applyThreadUiSync({ lastVisitedPath: "/s/t-1.jsonl", targetSessionPath: "/s/t-0.jsonl", activeFocus: "session", sourceAction: "focus-threads", handedOffAt: Date.now() + 10 }, "/s/t-0.jsonl");
 		assert.equal(uxV.getActiveFocus(), "session");
 	} finally { uxV.dispose(); }
+});
+
+test("subagents appear immediately under parent thread via Maestro launch scripts and liveSubagentLinks before completion", async () => {
+	await withTempDir("lazypi-subagent-immediate-", async (dir) => {
+		const sessionDir = join(dir, "sessions");
+		mkdirSync(sessionDir, { recursive: true });
+		const parentId = "parent-uuid-1234";
+		const parentFile = join(sessionDir, `2026-12-30T01-00-00-000Z_${parentId}.jsonl`);
+		const childId = "child-uuid-5678";
+		const childFile = join(sessionDir, `2026-12-30T01-00-05-000Z_${childId}.jsonl`);
+		writeFileSync(parentFile, JSON.stringify({ type: "session", version: 3, id: parentId, timestamp: "2026-12-30T01:00:00.000Z", cwd: dir }) + "\n");
+		writeFileSync(childFile, JSON.stringify({ type: "session", version: 3, id: childId, timestamp: "2026-12-30T01:00:05.000Z", cwd: dir }) + "\n");
+
+		const scriptsDir = join(sessionDir, "artifacts", parentId, "subagent-scripts");
+		const actDir = join(sessionDir, "artifacts", parentId, "subagent-activity");
+		mkdirSync(scriptsDir, { recursive: true });
+		mkdirSync(actDir, { recursive: true });
+
+		const scriptPath = join(scriptsDir, `worker-alpha-${childId}.sh`);
+		writeFileSync(
+			scriptPath,
+			[
+				"#!/bin/bash",
+				"# Subagent launch script for worker-alpha",
+				`# Generated: ${new Date().toISOString()}`,
+				`# Session: ${childFile}`,
+				`cd '${dir}' && PI_SUBAGENT_NAME='worker-alpha' PI_SUBAGENT_ID='${childId}' PI_SUBAGENT_SESSION='${childFile}' pi --model 'opencode-go/deepseek-v4.1-flash'`,
+			].join("\n") + "\n",
+		);
+		writeFileSync(join(actDir, `${childId}.json`), JSON.stringify({ runningChildId: childId, phase: "running", agentActive: true, updatedAt: Date.now() }));
+
+		const discovered = discoverSubagentLinksFromArtifacts([sessionDir], new Map([[parentId, normalizeThreadPath(parentFile)]]));
+		assert.equal(discovered.length, 1);
+		assert.equal(discovered[0]!.name, "worker-alpha");
+		assert.equal(discovered[0]!.status, "working");
+		assert.equal(discovered[0]!.live, true);
+		assert.equal(discovered[0]!.model, "opencode-go/deepseek-v4.1-flash");
+
+		const treeRunning = await listWorkspaceThreadTree({
+			cwd: dir,
+			sessionDir,
+			includeAllProjects: false,
+			currentSessionFile: parentFile,
+			currentSessionId: parentId,
+			liveSubagentLinks: [
+				{ parentSessionPath: parentFile, sessionPath: "pending-subagent:call-1", name: "worker-alpha", status: "working", live: true, createdMs: Date.now(), modifiedMs: Date.now() },
+				{ parentSessionPath: parentFile, sessionPath: "pending-subagent:call-2", name: "worker-beta", status: "working", live: true, createdMs: Date.now(), modifiedMs: Date.now() },
+			],
+		});
+		const parentNode = treeRunning.find((n) => n.sessionPath === normalizeThreadPath(parentFile));
+		const alphaNodes = treeRunning.filter((n) => n.name === "worker-alpha");
+		const betaNode = treeRunning.find((n) => n.name === "worker-beta");
+		assert.ok(parentNode);
+		assert.equal(alphaNodes.length, 1);
+		assert.equal(alphaNodes[0]!.depth, 1);
+		assert.equal(alphaNodes[0]!.parentSessionPath, normalizeThreadPath(parentFile));
+		assert.equal(alphaNodes[0]!.kind, "subagent");
+		assert.equal(alphaNodes[0]!.status, "working");
+		assert.ok(betaNode);
+		assert.equal(betaNode!.depth, 1);
+		assert.equal(betaNode!.parentSessionPath, normalizeThreadPath(parentFile));
+		assert.equal(betaNode!.status, "working");
+		assert.equal(betaNode!.isSynthetic, true);
+
+		writeFileSync(join(actDir, `${childId}.json`), JSON.stringify({ runningChildId: childId, phase: "done", agentActive: false, updatedAt: Date.now() + 5000 }));
+		const treeDone = await listWorkspaceThreadTree({
+			cwd: dir,
+			sessionDir,
+			includeAllProjects: false,
+			currentSessionFile: parentFile,
+			currentSessionId: parentId,
+		});
+		const alphaDone = treeDone.find((n) => n.sessionPath === normalizeThreadPath(childFile));
+		assert.ok(alphaDone);
+		assert.equal(alphaDone!.depth, 1);
+		assert.equal(alphaDone!.status, "done");
+	});
 });

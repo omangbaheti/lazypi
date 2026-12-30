@@ -10,12 +10,15 @@ import {
 	applyDiffRowBg,
 	applyToolOutputBg,
 	highlightRawToolArgs,
+	highlightRawToolArgsCapped,
 	highlightRawToolOutput,
+	highlightRawToolOutputCapped,
 	resolveDiffHighlightBg,
 	resolveToolOutputBg,
 } from "./raw-highlight.ts";
 import { formatPromptForDisplay } from "./skill-tags.ts";
 import { getGlyphs } from "./terminal.ts";
+import { hashDualFnv1a } from "./text-utils.ts";
 import type { Checkpoint, DiffHunkLine, FileDiffRecord, ToolCallRecord } from "./types.ts";
 
 export interface TranscriptLine {
@@ -242,7 +245,11 @@ function getToolDisplayMeta(tool: ToolCallRecord, highlightSubagent = true) {
 
 function wrapHighlightedLines(highlighted: readonly string[], wrapWidth: number): string[] {
 	const out: string[] = [];
-	for (const hl of highlighted) for (const wl of wrapPlain(hl, wrapWidth)) out.push(wl);
+	for (const hl of highlighted) {
+		if (!hl) out.push("");
+		else if (!hl.includes("\n") && !hl.includes("\r") && visibleWidth(hl) <= wrapWidth) out.push(hl);
+		else for (const wl of wrapPlain(hl, wrapWidth)) out.push(wl);
+	}
 	return out;
 }
 
@@ -254,11 +261,12 @@ function appendCappedLines(
 	maxLines: number | undefined,
 	truncSuffix: string,
 	meta: Omit<TranscriptLine, "line">,
+	omittedRawLines = 0,
 ): void {
 	const shown = maxLines !== undefined ? Math.min(maxLines, wrapped.length) : wrapped.length;
 	for (let j = 0; j < shown; j++) lines.push({ line: `${prefix}${formatLine(wrapped[j]!)}`, ...meta });
-	if (wrapped.length > shown) {
-		const rem = wrapped.length - shown;
+	const rem = (wrapped.length - shown) + omittedRawLines;
+	if (rem > 0) {
 		lines.push({ line: `${prefix}${paint(`… +${rem} more ${rem === 1 ? "line" : "lines"}${truncSuffix}`, PALETTE.inkMuted, PALETTE.italic)}`, ...meta });
 	}
 }
@@ -355,12 +363,81 @@ interface CachedSection {
 	fp: string;
 	lines: TranscriptLine[];
 	bytes: number;
+	assistantText?: string;
+	thinkingText?: string;
+}
+
+function estimateTranscriptBytes(lines: readonly TranscriptLine[]): number {
+	let bytes = 64;
+	for (let i = 0; i < lines.length; i++) bytes += lines[i]!.line.length * 2 + 24;
+	return bytes;
+}
+
+function getToolsExpandedSig(tools: readonly ToolCallRecord[]): string {
+	if (tools.length === 0) return "";
+	let sig = "";
+	for (let i = 0; i < tools.length; i++) sig += tools[i]!.expanded ? "1" : "0";
+	return sig;
+}
+
+function fingerprintToolBlock(tool: ToolCallRecord, toolIdx: number, glyphSig: string): string {
+	if (tool.version !== undefined) return `v:${tool.version}:${tool.expanded ? 1 : 0}:${toolIdx}:${glyphSig}`;
+	const argsSig = tool.args ? hashDualFnv1a(serializeToolArgs(tool.args)) : "";
+	return `h:${tool.status}:${tool.expanded ? 1 : 0}:${tool.durationMs ?? ""}:${toolIdx}:${hashDualFnv1a(tool.target)}:${hashDualFnv1a(tool.summary)}:${tool.output.length}:${hashDualFnv1a(tool.output)}:${argsSig}:${glyphSig}`;
+}
+
+const toolsLinesCache = new LruCache<string, CachedSection>(32, 2 * 1024 * 1024, (e) => e.bytes);
+const thinkingLinesCache = new LruCache<string, CachedSection>(32, 2 * 1024 * 1024, (e) => e.bytes);
+
+interface AssembledCkptRef {
+	ckpt: Checkpoint;
+	assistantText: string;
+	thinkingText: string;
+	summary: string | undefined;
+	title: string;
+	pinned: boolean;
+	diffsLen: number;
+	toolsLen: number;
+}
+
+interface AssembledTranscriptCache {
+	key: string;
+	refs: AssembledCkptRef[];
+	lines: TranscriptLine[];
+	anchors: TranscriptAnchor[];
+}
+
+function captureCkptRefs(allCheckpoints: readonly Checkpoint[], count: number): AssembledCkptRef[] {
+	const refs: AssembledCkptRef[] = new Array(count);
+	for (let i = 0; i < count; i++) {
+		const c = allCheckpoints[i]!;
+		refs[i] = { ckpt: c, assistantText: c.assistantText, thinkingText: c.thinkingText, summary: c.summary, title: c.title, pinned: c.pinned, diffsLen: c.diffs.length, toolsLen: c.tools.length };
+	}
+	return refs;
+}
+
+function ckptRefsMatch(refs: readonly AssembledCkptRef[], allCheckpoints: readonly Checkpoint[], count: number): boolean {
+	if (refs.length !== count) return false;
+	for (let i = 0; i < count; i++) {
+		const r = refs[i]!;
+		const c = allCheckpoints[i]!;
+		if (r.ckpt !== c || r.assistantText !== c.assistantText || r.thinkingText !== c.thinkingText || r.summary !== c.summary || r.title !== c.title || r.pinned !== c.pinned || r.diffsLen !== c.diffs.length || r.toolsLen !== c.tools.length) return false;
+	}
+	return true;
 }
 
 export class TranscriptSectionCache {
-	private sectionCache = new LruCache<string, CachedSection>(64, 6 * 1024 * 1024, (e) => e.bytes);
+	private sectionCache = new LruCache<string, CachedSection>(128, 16 * 1024 * 1024, (e) => e.bytes);
+	private toolBlockCache = new LruCache<string, CachedSection>(128, 6 * 1024 * 1024, (e) => e.bytes);
+	private assembledCache: AssembledTranscriptCache | undefined;
+	private prefixCache: AssembledTranscriptCache | undefined;
 
-	clear(): void { this.sectionCache.clear(); }
+	clear(): void {
+		this.sectionCache.clear();
+		this.toolBlockCache.clear();
+		this.assembledCache = undefined;
+		this.prefixCache = undefined;
+	}
 
 	buildRawTranscriptLines(
 		allCheckpoints: readonly Checkpoint[],
@@ -384,6 +461,29 @@ export class TranscriptSectionCache {
 		return this.buildTranscript(allCheckpoints, selectedCheckpointId, width, markdown, out, false, theme);
 	}
 
+	private buildVersionRangeKey(
+		allCheckpoints: readonly Checkpoint[],
+		count: number,
+		selectedCheckpointId: string | undefined,
+		width: number,
+		raw: boolean,
+		toolOutputBg: string,
+		glyphSig: string,
+		ageBucket: number,
+	): string | undefined {
+		if (count <= 0) return undefined;
+		let selInRange = "";
+		const parts: string[] = [raw ? "r" : "c", String(width), String(ageBucket), toolOutputBg, glyphSig, String(count)];
+		for (let i = 0; i < count; i++) {
+			const c = allCheckpoints[i]!;
+			if (c.version === undefined) return undefined;
+			if (c.id === selectedCheckpointId) selInRange = c.id;
+			parts.push(`${c.id}:${c.version}:${c.streaming ? 1 : 0}:${c.livePhase ?? ""}:${getToolsExpandedSig(c.tools)}`);
+		}
+		parts.push(selInRange);
+		return parts.join("|");
+	}
+
 	private buildTranscript(
 		allCheckpoints: readonly Checkpoint[],
 		selectedCheckpointId: string | undefined,
@@ -394,16 +494,63 @@ export class TranscriptSectionCache {
 		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
 	): TranscriptAnchor[] {
 		const now = Date.now();
-		const anchors: TranscriptAnchor[] = [];
+		const ageBucket = Math.floor(now / 15_000);
 		const toolOutputBg = resolveToolOutputBg(theme);
+		const g = getGlyphs();
+		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}${g.check}${g.cross}${g.caretRight}${g.caretDown}${g.star}`;
+		const baseOffset = out.length;
+		const fullKey = this.buildVersionRangeKey(allCheckpoints, allCheckpoints.length, selectedCheckpointId, width, raw, toolOutputBg, glyphSig, ageBucket);
+		if (fullKey && this.assembledCache?.key === fullKey && ckptRefsMatch(this.assembledCache.refs, allCheckpoints, allCheckpoints.length)) {
+			for (let i = 0; i < this.assembledCache.lines.length; i++) out.push(this.assembledCache.lines[i]!);
+			return baseOffset === 0
+				? this.assembledCache.anchors.slice()
+				: this.assembledCache.anchors.map((a) => ({ checkpointId: a.checkpointId, startLine: a.startLine + baseOffset, endLine: a.endLine + baseOffset }));
+		}
+
+		const anchors: TranscriptAnchor[] = [];
 		const sepLine = `  ${paint("─".repeat(Math.max(4, width - 4)), PALETTE.border)}`;
-		for (let i = 0; i < allCheckpoints.length; i++) {
+		let startIdx = 0;
+		if (allCheckpoints.length > 1) {
+			const prefixCount = allCheckpoints.length - 1;
+			const prefixKey = this.buildVersionRangeKey(allCheckpoints, prefixCount, selectedCheckpointId, width, raw, toolOutputBg, glyphSig, ageBucket);
+			if (prefixKey && this.prefixCache?.key === prefixKey && ckptRefsMatch(this.prefixCache.refs, allCheckpoints, prefixCount)) {
+				for (let i = 0; i < this.prefixCache.lines.length; i++) out.push(this.prefixCache.lines[i]!);
+				for (let i = 0; i < this.prefixCache.anchors.length; i++) {
+					const a = this.prefixCache.anchors[i]!;
+					anchors.push({ checkpointId: a.checkpointId, startLine: a.startLine + baseOffset, endLine: a.endLine + baseOffset });
+				}
+				startIdx = prefixCount;
+			}
+		}
+
+		for (let i = startIdx; i < allCheckpoints.length; i++) {
 			const ckpt = allCheckpoints[i]!;
 			if (i > 0) out.push({ line: "" }, { line: sepLine, checkpointId: ckpt.id });
 			const startLine = out.length;
 			this.appendHeaderLines(ckpt, ckpt.id === selectedCheckpointId, width, now, out);
 			for (const line of this.getOrBuildSection(ckpt, width, markdown, toolOutputBg, raw)) out.push(line);
 			anchors.push({ checkpointId: ckpt.id, startLine, endLine: Math.max(startLine, out.length - 1) });
+			if (i === allCheckpoints.length - 2 && allCheckpoints.length > 1) {
+				const prefixCount = allCheckpoints.length - 1;
+				const prefixKey = this.buildVersionRangeKey(allCheckpoints, prefixCount, selectedCheckpointId, width, raw, toolOutputBg, glyphSig, ageBucket);
+				if (prefixKey) {
+					this.prefixCache = {
+						key: prefixKey,
+						refs: captureCkptRefs(allCheckpoints, prefixCount),
+						lines: baseOffset === 0 ? out.slice() : out.slice(baseOffset),
+						anchors: baseOffset === 0 ? anchors.slice() : anchors.map((a) => ({ checkpointId: a.checkpointId, startLine: a.startLine - baseOffset, endLine: a.endLine - baseOffset })),
+					};
+				}
+			}
+		}
+
+		if (fullKey) {
+			this.assembledCache = {
+				key: fullKey,
+				refs: captureCkptRefs(allCheckpoints, allCheckpoints.length),
+				lines: baseOffset === 0 ? out.slice() : out.slice(baseOffset),
+				anchors: baseOffset === 0 ? anchors.slice() : anchors.map((a) => ({ checkpointId: a.checkpointId, startLine: a.startLine - baseOffset, endLine: a.endLine - baseOffset })),
+			};
 		}
 		return anchors;
 	}
@@ -449,19 +596,19 @@ export class TranscriptSectionCache {
 		const g = getGlyphs();
 		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}${g.check}${g.cross}${g.caretRight}${g.caretDown}${toolOutputBg}`;
 		const activeTool = getActiveRunningTool(ckpt);
-		const fp = fingerprintCheckpoint(ckpt, width, glyphSig, raw, activeTool);
+		const fp = ckpt.version !== undefined
+			? `v:${ckpt.version}:${width}:${raw ? 1 : 0}:${ckpt.streaming ? 1 : 0}:${ckpt.livePhase ?? ""}:${activeTool?.id ?? ""}:${activeTool?.version ?? 0}:${getToolsExpandedSig(ckpt.tools)}:${glyphSig}`
+			: fingerprintCheckpoint(ckpt, width, glyphSig, raw, activeTool);
 		const cacheKey = `${raw ? "r" : "c"}:${ckpt.id}`;
 		const cached = this.sectionCache.get(cacheKey);
-		if (cached && cached.fp === fp) return cached.lines;
+		if (cached && cached.fp === fp && cached.assistantText === ckpt.assistantText && cached.thinkingText === ckpt.thinkingText) return cached.lines;
 
-		const lines = raw ? this.buildRawBodyLines(ckpt, width, markdown, toolOutputBg, activeTool) : this.buildCompactBodyLines(ckpt, width, markdown, toolOutputBg, activeTool);
-		let bytes = 64;
-		for (let i = 0; i < lines.length; i++) bytes += lines[i]!.line.length * 2 + 24;
-		this.sectionCache.set(cacheKey, { fp, lines, bytes });
+		const lines = raw ? this.buildRawBodyLines(ckpt, width, markdown, toolOutputBg, activeTool, glyphSig) : this.buildCompactBodyLines(ckpt, width, markdown, toolOutputBg, activeTool, glyphSig);
+		this.sectionCache.set(cacheKey, { fp, lines, bytes: estimateTranscriptBytes(lines), assistantText: ckpt.assistantText, thinkingText: ckpt.thinkingText });
 		return lines;
 	}
 
-	private buildCompactBodyLines(ckpt: Checkpoint, width: number, markdown: TranscriptMarkdownRenderer, toolOutputBg: string, activeTool: ToolCallRecord | undefined): TranscriptLine[] {
+	private buildCompactBodyLines(ckpt: Checkpoint, width: number, markdown: TranscriptMarkdownRenderer, toolOutputBg: string, activeTool: ToolCallRecord | undefined, glyphSig: string): TranscriptLine[] {
 		const g = getGlyphs();
 		const lines: TranscriptLine[] = [];
 		const push = (line: string) => lines.push({ line, checkpointId: ckpt.id });
@@ -502,35 +649,56 @@ export class TranscriptSectionCache {
 
 		const pushCompactTool = (tool: ToolCallRecord, toolIdx: number) => {
 			if (prevBlockKind !== "none" && !(prevBlockKind === "tool-collapsed" && !tool.expanded)) push("");
-			const statusGlyph = tool.status === "error" ? g.cross : tool.status === "cancelled" ? "○" : tool.status === "running" ? g.diamond : "";
-			const statusPart = statusGlyph ? `${paint(statusGlyph, getToolStatusColor(tool.status), PALETTE.bold)} ` : "";
-			const caret = tool.expanded ? paint(g.caretDown, PALETTE.accent, PALETTE.bold) : paint(g.caretRight, PALETTE.inkMuted);
-			const { displayName, nameColor, cleanTarget } = getToolDisplayMeta(tool, true);
-			lines.push({
-				line: fillRow(`  ${caret} ${statusPart}${paint(displayName, nameColor, PALETTE.bold)}${cleanTarget ? ` ${paint(cleanTarget, PALETTE.ink)}` : ""}`, `${formatCompactToolRightMeta(tool, maxRightSummaryChars)}  `, width),
-				checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true,
-			});
 			if (!tool.expanded) {
+				const statusGlyph = tool.status === "error" ? g.cross : tool.status === "cancelled" ? "○" : tool.status === "running" ? g.diamond : "";
+				const statusPart = statusGlyph ? `${paint(statusGlyph, getToolStatusColor(tool.status), PALETTE.bold)} ` : "";
+				const caret = paint(g.caretRight, PALETTE.inkMuted);
+				const { displayName, nameColor, cleanTarget } = getToolDisplayMeta(tool, true);
+				lines.push({
+					line: fillRow(`  ${caret} ${statusPart}${paint(displayName, nameColor, PALETTE.bold)}${cleanTarget ? ` ${paint(cleanTarget, PALETTE.ink)}` : ""}`, `${formatCompactToolRightMeta(tool, maxRightSummaryChars)}  `, width),
+					checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true,
+				});
 				prevBlockKind = "tool-collapsed";
 				return;
 			}
+			const toolKey = `c:${ckpt.id}:${tool.id}:${width}:1:${toolOutputBg}`;
+			const toolFp = fingerprintToolBlock(tool, toolIdx, glyphSig);
+			const cachedTool = this.toolBlockCache.get(toolKey);
+			if (cachedTool && cachedTool.fp === toolFp) {
+				for (let i = 0; i < cachedTool.lines.length; i++) lines.push(cachedTool.lines[i]!);
+				prevBlockKind = "tool-expanded";
+				return;
+			}
+			const toolLines: TranscriptLine[] = [];
+			const statusGlyph = tool.status === "error" ? g.cross : tool.status === "cancelled" ? "○" : tool.status === "running" ? g.diamond : "";
+			const statusPart = statusGlyph ? `${paint(statusGlyph, getToolStatusColor(tool.status), PALETTE.bold)} ` : "";
+			const caret = paint(g.caretDown, PALETTE.accent, PALETTE.bold);
+			const { displayName, nameColor, cleanTarget } = getToolDisplayMeta(tool, true);
+			toolLines.push({
+				line: fillRow(`  ${caret} ${statusPart}${paint(displayName, nameColor, PALETTE.bold)}${cleanTarget ? ` ${paint(cleanTarget, PALETTE.ink)}` : ""}`, `${formatCompactToolRightMeta(tool, maxRightSummaryChars)}  `, width),
+				checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true,
+			});
 			const rc = getToolRailColor(tool.status);
 			const rail = paint("│", rc);
 			const tee = paint("├─", rc);
 			const meta = { checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: false };
 			const argsJson = serializeToolArgs(tool.args);
 			if (argsJson) {
-				lines.push({ line: `    ${tee} ${paint("args", PALETTE.info, PALETTE.dim)}`, ...meta });
-				appendCappedLines(lines, wrapHighlightedLines(highlightRawToolArgs(argsJson), toolWrapW), `    ${rail}  `, (s) => s, 120, " (r for Raw tab)", meta);
-				lines.push({ line: `    ${rail}`, ...meta });
+				toolLines.push({ line: `    ${tee} ${paint("args", PALETTE.info, PALETTE.dim)}`, ...meta });
+				const argsRes = highlightRawToolArgsCapped(argsJson, 120);
+				appendCappedLines(toolLines, wrapHighlightedLines(argsRes.lines, toolWrapW), `    ${rail}  `, (s) => s, 120, " (r for Raw tab)", meta, argsRes.omittedRawLines);
+				toolLines.push({ line: `    ${rail}`, ...meta });
 			}
-			lines.push({ line: `    ${tee} ${paint("output", PALETTE.info, PALETTE.dim)}`, ...meta });
+			toolLines.push({ line: `    ${tee} ${paint("output", PALETTE.info, PALETTE.dim)}`, ...meta });
 			if (tool.output) {
-				appendCappedLines(lines, wrapHighlightedLines(highlightRawToolOutput(tool, tool.output), toolOutWrapW), `    ${rail}  `, (s) => applyToolOutputBg(s, toolOutBoxW, toolOutputBg), 160, " (r for Raw tab)", meta);
+				const outRes = highlightRawToolOutputCapped(tool, tool.output, 160);
+				appendCappedLines(toolLines, wrapHighlightedLines(outRes.lines, toolOutWrapW), `    ${rail}  `, (s) => applyToolOutputBg(s, toolOutBoxW, toolOutputBg), 160, " (r for Raw tab)", meta, outRes.omittedRawLines);
 			} else {
-				lines.push({ line: `    ${rail}  ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`, ...meta });
+				toolLines.push({ line: `    ${rail}  ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`, ...meta });
 			}
-			lines.push({ line: `    ${paint("└─", rc)} ${paint("Space / Enter to collapse", PALETTE.inkMuted, PALETTE.italic)}`, checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true });
+			toolLines.push({ line: `    ${paint("└─", rc)} ${paint("Space / Enter to collapse", PALETTE.inkMuted, PALETTE.italic)}`, checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true });
+			this.toolBlockCache.set(toolKey, { fp: toolFp, lines: toolLines, bytes: estimateTranscriptBytes(toolLines) });
+			for (let i = 0; i < toolLines.length; i++) lines.push(toolLines[i]!);
 			prevBlockKind = "tool-expanded";
 		};
 
@@ -558,7 +726,7 @@ export class TranscriptSectionCache {
 		return lines;
 	}
 
-	private buildRawBodyLines(ckpt: Checkpoint, width: number, markdown: TranscriptMarkdownRenderer, toolOutputBg: string, activeTool: ToolCallRecord | undefined): TranscriptLine[] {
+	private buildRawBodyLines(ckpt: Checkpoint, width: number, markdown: TranscriptMarkdownRenderer, toolOutputBg: string, activeTool: ToolCallRecord | undefined, glyphSig: string): TranscriptLine[] {
 		const g = getGlyphs();
 		const lines: TranscriptLine[] = [];
 		const push = (line: string) => lines.push({ line, checkpointId: ckpt.id });
@@ -599,23 +767,34 @@ export class TranscriptSectionCache {
 				for (const tl of wrapPlain(text, innerWrapW)) push(`  ${paint("│", PALETTE.border)} ${paint(tl, PALETTE.inkMuted, PALETTE.italic)}`);
 				push("");
 			},
-			onTool: (tool) => {
+			onTool: (tool, toolIdx) => {
+				const toolKey = `r:${ckpt.id}:${tool.id}:${width}:${tool.expanded ? 1 : 0}:${toolOutputBg}`;
+				const toolFp = fingerprintToolBlock(tool, toolIdx, glyphSig);
+				const cachedTool = this.toolBlockCache.get(toolKey);
+				if (cachedTool && cachedTool.fp === toolFp) {
+					for (let i = 0; i < cachedTool.lines.length; i++) lines.push(cachedTool.lines[i]!);
+					return;
+				}
+				const toolLines: TranscriptLine[] = [];
+				const pushTool = (line: string) => toolLines.push({ line, checkpointId: ckpt.id });
 				const statusColor = getToolStatusColor(tool.status);
 				const { displayName, nameColor } = getToolDisplayMeta(tool, false);
 				const glyph = tool.status === "error" ? g.cross : tool.status === "cancelled" ? "○" : tool.status === "running" ? g.diamond : g.check;
 				const durCompact = formatDurationCompact(tool.durationMs);
 				const rail = paint("│", getToolRailColor(tool.status));
-				push(fillRow(`  ${paint(glyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.accent)}`, `${paint(`${tool.status}${durCompact ? ` · ${durCompact}` : ""}`, statusColor)}  `, width));
+				pushTool(fillRow(`  ${paint(glyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.accent)}`, `${paint(`${tool.status}${durCompact ? ` · ${durCompact}` : ""}`, statusColor)}  `, width));
 				const argsJson = serializeToolArgs(tool.args);
 				if (argsJson) {
-					push(`  ${rail} ${paint("args:", PALETTE.info, PALETTE.dim)}`);
-					appendCappedLines(lines, wrapHighlightedLines(highlightRawToolArgs(argsJson), innerWrapW), `  ${rail} `, (s) => s, undefined, "", meta);
+					pushTool(`  ${rail} ${paint("args:", PALETTE.info, PALETTE.dim)}`);
+					appendCappedLines(toolLines, wrapHighlightedLines(highlightRawToolArgs(argsJson), innerWrapW), `  ${rail} `, (s) => s, undefined, "", meta);
 				}
-				push(`  ${rail} ${paint("output:", PALETTE.info, PALETTE.dim)}`);
+				pushTool(`  ${rail} ${paint("output:", PALETTE.info, PALETTE.dim)}`);
 				if (tool.output) {
-					appendCappedLines(lines, wrapHighlightedLines(highlightRawToolOutput(tool, tool.output), rawOutWrapW), `  ${rail} `, (s) => applyToolOutputBg(s, rawOutBoxW, toolOutputBg), undefined, "", meta);
-				} else push(`  ${rail} ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`);
-				push("");
+					appendCappedLines(toolLines, wrapHighlightedLines(highlightRawToolOutput(tool, tool.output), rawOutWrapW), `  ${rail} `, (s) => applyToolOutputBg(s, rawOutBoxW, toolOutputBg), undefined, "", meta);
+				} else pushTool(`  ${rail} ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`);
+				pushTool("");
+				this.toolBlockCache.set(toolKey, { fp: toolFp, lines: toolLines, bytes: estimateTranscriptBytes(toolLines) });
+				for (let i = 0; i < toolLines.length; i++) lines.push(toolLines[i]!);
 			},
 			onAssistant: (text, isTrailing) => {
 				if (!text) return;
@@ -655,31 +834,56 @@ export function formatRawCheckpointText(ckpt: Checkpoint): string {
 
 export function buildToolsLines(ckpt: Checkpoint, width: number, out: TranscriptLine[], theme?: { getBgAnsi?: (color: "toolPendingBg") => string }): void {
 	const toolOutputBg = resolveToolOutputBg(theme);
+	const g = getGlyphs();
+	const glyphSig = `${g.caretDown}${g.caretRight}`;
+	const cacheKey = `${ckpt.id}:${width}:${toolOutputBg}:${glyphSig}`;
+	const fp = ckpt.version !== undefined
+		? `v:${ckpt.version}:${getToolsExpandedSig(ckpt.tools)}`
+		: `h:${ckpt.tools.map((t, i) => fingerprintToolBlock(t, i, glyphSig)).join("|")}`;
+	const cached = toolsLinesCache.get(cacheKey);
+	if (cached && cached.fp === fp) {
+		for (let i = 0; i < cached.lines.length; i++) out.push(cached.lines[i]!);
+		return;
+	}
+	const built: TranscriptLine[] = [];
 	const toolsOutBoxW = Math.max(8, width - 6);
 	const toolsOutWrapW = Math.max(6, toolsOutBoxW - 2);
 	if (ckpt.tools.length === 0) {
-		out.push({ line: "" }, { line: paint(`  No tool calls in ${ckpt.id}.`, PALETTE.inkMuted) });
-		return;
+		built.push({ line: "" }, { line: paint(`  No tool calls in ${ckpt.id}.`, PALETTE.inkMuted) });
+	} else {
+		for (let idx = 0; idx < ckpt.tools.length; idx++) {
+			const tool = ckpt.tools[idx]!;
+			const { displayName, nameColor } = getToolDisplayMeta(tool, false);
+			built.push({
+				line: fillRow(`  ${paint(tool.expanded ? g.caretDown : g.caretRight, PALETTE.inkMuted)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`, `${paint(tool.summary, getToolStatusColor(tool.status))}  `, width),
+				toolIndex: idx,
+			});
+			if (tool.output) {
+				const maxLines = tool.expanded ? 40 : 4;
+				const outRes = highlightRawToolOutputCapped(tool, tool.output, maxLines);
+				appendCappedLines(built, wrapHighlightedLines(outRes.lines, toolsOutWrapW), "    ", (s) => applyToolOutputBg(s, toolsOutBoxW, toolOutputBg), maxLines, tool.expanded ? "" : " (Space expand)", {}, outRes.omittedRawLines);
+			} else built.push({ line: `    ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}` });
+			built.push({ line: "" });
+		}
 	}
-	for (let idx = 0; idx < ckpt.tools.length; idx++) {
-		const tool = ckpt.tools[idx]!;
-		const { displayName, nameColor } = getToolDisplayMeta(tool, false);
-		out.push({
-			line: fillRow(`  ${paint(tool.expanded ? getGlyphs().caretDown : getGlyphs().caretRight, PALETTE.inkMuted)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`, `${paint(tool.summary, getToolStatusColor(tool.status))}  `, width),
-			toolIndex: idx,
-		});
-		if (tool.output) {
-			appendCappedLines(out, wrapHighlightedLines(highlightRawToolOutput(tool, tool.output), toolsOutWrapW), "    ", (s) => applyToolOutputBg(s, toolsOutBoxW, toolOutputBg), tool.expanded ? 40 : 4, tool.expanded ? "" : " (Space expand)", {});
-		} else out.push({ line: `    ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}` });
-		out.push({ line: "" });
-	}
+	toolsLinesCache.set(cacheKey, { fp, lines: built, bytes: estimateTranscriptBytes(built) });
+	for (let i = 0; i < built.length; i++) out.push(built[i]!);
 }
 
 export function buildThinkingLines(ckpt: Checkpoint, width: number, out: TranscriptLine[]): void {
-	out.push({ line: "" });
-	if (!ckpt.thinkingText) {
-		out.push({ line: paint(`  No thinking trace in ${ckpt.id}.`, PALETTE.inkMuted) });
+	const cacheKey = `${ckpt.id}:${width}`;
+	const fp = ckpt.version !== undefined ? `v:${ckpt.version}` : `h:${ckpt.thinkingText.length}:${hashDualFnv1a(ckpt.thinkingText)}`;
+	const cached = thinkingLinesCache.get(cacheKey);
+	if (cached && cached.fp === fp && cached.thinkingText === ckpt.thinkingText) {
+		for (let i = 0; i < cached.lines.length; i++) out.push(cached.lines[i]!);
 		return;
 	}
-	for (const l of wrapPlain(ckpt.thinkingText, Math.max(10, width - 4))) out.push({ line: `  ${paint(l, PALETTE.inkMuted)}` });
+	const built: TranscriptLine[] = [{ line: "" }];
+	if (!ckpt.thinkingText) {
+		built.push({ line: paint(`  No thinking trace in ${ckpt.id}.`, PALETTE.inkMuted) });
+	} else {
+		for (const l of wrapPlain(ckpt.thinkingText, Math.max(10, width - 4))) built.push({ line: `  ${paint(l, PALETTE.inkMuted)}` });
+	}
+	thinkingLinesCache.set(cacheKey, { fp, lines: built, bytes: estimateTranscriptBytes(built), thinkingText: ckpt.thinkingText });
+	for (let i = 0; i < built.length; i++) out.push(built[i]!);
 }

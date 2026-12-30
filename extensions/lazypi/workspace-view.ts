@@ -16,14 +16,12 @@ import { PresetsModalController, type PresetsModalDeps } from "./presets-modal.t
 import { SubagentPresetStore } from "./presets-store.ts";
 import { PromptInput, type PromptSubmitEvent, STREAM_WAVE_POSITIONS } from "./prompt-input.ts";
 import type { ProviderQuotaSnapshot } from "./quota-tracker.ts";
-import type { RemoteHerdrModalCallbacks, RemoteHostSnapshot } from "./remote-herdr.ts";
 import { TaskboardHub } from "./taskboard-hub.ts";
 import { getGlyphs } from "./terminal.ts";
 import { formatDisplayDir, fuzzyFindDirectories, getVisibleThreadNodes, normalizeCollapseKey, normalizeThreadFilter, normalizeThreadPath, type ThreadUiSyncState } from "./threads.ts";
 import { type TranscriptAnchor, type TranscriptLine, TranscriptSectionCache, formatRawCheckpointText } from "./transcript-renderer.ts";
 import type { Checkpoint, CheckpointFilter, DiffScope, ExtensionsTab, FileDiffRecord, ForkTreeNode, GitSummary, HitRegion, InputFocus, OutputTab, PaneId, PresetModelOption, PromptCacheSummary, SkillConfigScope, SkillSortMode, ThreadFilter, ThreadNode } from "./types.ts";
 import { clampIndex, createTextFieldState, HitRegistry } from "./ui-kit.ts";
-import type { WorkflowsModalOptions } from "./workflows-view.ts";
 import { handleWorkspaceInput } from "./workspace-keys.ts";
 import { handleWorkspaceMouse } from "./workspace-mouse.ts";
 import { renderWorkspace } from "./workspace-render.ts";
@@ -83,16 +81,7 @@ export interface WorkspaceCallbacks {
 	onOpenEmacsStatus?: (args?: string) => void | Promise<void>;
 	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
 	onRefreshQuota?: () => void | Promise<void>;
-	getRemoteSnapshots?: () => RemoteHostSnapshot[];
-	onRefreshRemote?: RemoteHerdrModalCallbacks["onRefresh"];
-	onAttachRemote?: RemoteHerdrModalCallbacks["onAttach"];
-	onSpawnRemote?: RemoteHerdrModalCallbacks["onSpawn"];
-	onSteerRemote?: RemoteHerdrModalCallbacks["onSteer"];
-	onToggleRemoteHost?: RemoteHerdrModalCallbacks["onToggleHost"];
 	orgAgendaFiles?: string[];
-	workflowsOptions?: WorkflowsModalOptions;
-	onWorkflowsOpened?: () => void;
-	onWorkflowsCommand?: (args: string) => void | Promise<void>;
 	getSessionMeta(): {
 		cwd?: string; cwdLabel: string; modelProvider?: string; modelLabel: string; thinkingLevel: string;
 		contextLabel: string; contextPercent?: number; contextTokens?: number; contextWindow?: number;
@@ -272,6 +261,7 @@ function createInitialState(options: WorkspaceInitOptions) {
 		cachedContextSnapshot: undefined as ContextTreemapSnapshot | undefined,
 		cachedContextSnapshotKey: "",
 		contextSnapshotDirty: true,
+		lastContextSnapshotAt: 0,
 		toastMessage: "",
 		toastLevel: "info" as "info" | "warning" | "error",
 		toastUntil: 0,
@@ -286,6 +276,48 @@ function createInitialState(options: WorkspaceInitOptions) {
 		lastRenderedScreen: [] as string[],
 		panelSelection: undefined as PanelSelectionState | undefined,
 		layoutMeta: { width: 120, height: 36, narrow: false, leftWidth: 38, threadsWidth: 0, midStartX: 0, midWidth: 38, mainStartY: 0, mainHeight: 31, ckptStartY: 3, ckptEndY: 18, extStartY: 18, extEndY: 31, rightStartX: 39 },
+		bodyCache: undefined as ({
+			key: string;
+			lines: string[];
+			hitRegions: HitRegion[];
+			panelRects: PanelContentRect[];
+			layoutMeta: {
+				width: number; height: number; narrow: boolean; leftWidth: number; threadsWidth: number;
+				midStartX: number; midWidth: number; mainStartY: number; mainHeight: number;
+				ckptStartY: number; ckptEndY: number; extStartY: number; extEndY: number; rightStartX: number;
+			};
+			lastOutputTotalLines: number;
+			lastOutputMaxScroll: number;
+			lastOutputViewportHeight: number;
+			transcriptAnchors: TranscriptAnchor[];
+			lastTranscriptLines: TranscriptLine[];
+			diffListBounds: { startX: number; endX: number; startY: number; endY: number } | undefined;
+			lastContextItems: ContextTreemapItem[];
+			lastPreviewCheckpoints: readonly Checkpoint[] | undefined;
+			lastThreadsViewportHeight: number;
+			extCursor: number;
+			extScroll: number;
+			selectedSkillGroup: string | undefined;
+			extInspectorScroll: number;
+			lastExtInspectorMaxScroll: number;
+			lastExtInspectorViewportHeight: number;
+			lastExtInspectorSkillKey: string;
+			mcpToolCursor: number;
+			diffFileIdx: number;
+			diffListScroll: number;
+			outputScroll: number;
+			transcriptCursor: number;
+			contextSelectedIdx: number;
+			ckptScroll: number;
+			forkCursor: number;
+			forkScroll: number;
+			threadCursor: number;
+			threadScroll: number;
+			selectedAssistantText: string | undefined;
+			selectedThinkingText: string | undefined;
+			latestAssistantText: string | undefined;
+			latestThinkingText: string | undefined;
+		} | undefined),
 	};
 }
 
@@ -333,7 +365,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				? (args) => (args ? cb.onJumpToEmacs?.(args) : (cb.onOpenEmacsStatus ?? cb.onJumpToEmacs)?.(args))
 				: undefined,
 			onPresets: (args) => this.openPresetsModal(args),
-			onCreatePreset: (prefill, onCreated) => this.openCreatePresetModal(prefill, onCreated),
 			isNavMode: () => this.s.activeFocus !== "prompt" && !this.isPresetsModalOpen() && !this.s.forkModalOpen && !this.s.threadPickerOpen && !this.s.quickJumpOpen && !this.s.helpOpen,
 			getTheme: () => this.theme,
 			isDiffFocused: () => this.s.outputTab === "diff" && (this.s.activeFocus === "output" || this.s.zenMode),
@@ -363,13 +394,8 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			btwPromoteToForkFn: cb.onBtwPromote,
 			btwOnClear: cb.onBtwClear,
 			orgKanbanOptions: { cwd: initialCwd, files: cb.orgAgendaFiles },
-			workflowsOptions: cb.workflowsOptions,
-			onWorkflowsOpened: cb.onWorkflowsOpened,
-			onWorkflowsCommand: cb.onWorkflowsCommand,
 			quotaOptions: { onRefresh: cb.onRefreshQuota ? () => { void cb.onRefreshQuota?.(); } : undefined },
 			getQuotaSnapshots: cb.getQuotaSnapshots,
-			getRemoteSnapshots: cb.getRemoteSnapshots,
-			remoteCallbacks: { onRefresh: cb.onRefreshRemote, onAttach: cb.onAttachRemote, onSpawn: cb.onSpawnRemote, onSteer: cb.onSteerRemote, onToggleHost: cb.onToggleRemoteHost },
 			presetApplyManager: cb.presetApplyManager,
 			onPresetPrefixMutated: (reason) => cb.onPrefixMutated?.(reason),
 			getPresetAdapter: cb.getPresetSessionAdapter,
@@ -398,7 +424,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}));
 	}
 
-	invalidate(): void { this.transcriptCache.clear(); this.s.contextSnapshotDirty = true; }
+	invalidate(): void { this.transcriptCache.clear(); this.s.contextSnapshotDirty = true; this.s.bodyCache = undefined; }
 	dispose(): void {
 		if (this.s.toastTimer) { clearTimeout(this.s.toastTimer); this.s.toastTimer = undefined; }
 		if (this.s.streamAnimTimer) { clearInterval(this.s.streamAnimTimer); this.s.streamAnimTimer = undefined; }
@@ -406,11 +432,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.taskboardHub.dispose();
 		this.transcriptCache.clear();
 		this.s.skillContentCache.clear();
+		this.s.bodyCache = undefined;
 	}
 
 	syncStreamAnimation(active: boolean): void {
 		if (active && !this.s.streamAnimTimer) {
-			this.s.streamAnimTimer = setInterval(() => { this.s.streamSpinnerFrame = (this.s.streamSpinnerFrame + 1) % STREAM_WAVE_POSITIONS.length; this.tui.requestRender(); }, 100);
+			this.s.streamAnimTimer = setInterval(() => { this.s.streamSpinnerFrame = (this.s.streamSpinnerFrame + 1) % STREAM_WAVE_POSITIONS.length; this.tui.requestRender(); }, 150);
 			this.s.streamAnimTimer.unref?.();
 		} else if (!active && this.s.streamAnimTimer) { clearInterval(this.s.streamAnimTimer); this.s.streamAnimTimer = undefined; this.s.streamSpinnerFrame = 0; }
 	}
@@ -618,14 +645,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.presetsModal.open(initialArg);
 		this.tui.requestRender();
 	}
-	openCreatePresetModal(prefillName?: string, onCreated?: (presetName: string) => void): void {
-		this.s.forkModalOpen = false; this.s.quickJumpOpen = false; this.s.helpOpen = false;
-		this.presetsModal.openForCreate(prefillName, {
-			onSaved: (preset) => { this.taskboardHub.workflowsModal.setPresets(this.presetStore.getAll()); onCreated?.(preset.name); this.tui.requestRender(); },
-			onCancel: () => this.tui.requestRender(),
-		});
-		this.tui.requestRender();
-	}
+
 
 	getActiveDiffFilesForReview(): FileDiffRecord[] {
 		const meta = this.callbacks.getSessionMeta();
@@ -637,9 +657,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	openQuickJump(): void { this.taskboardHub.closeAllModals(); this.s.quickJumpOpen = true; this.s.quickJump = createTextFieldState(""); this.s.quickJumpIdx = 0; this.tui.requestRender(); }
 	openOrgKanban(): void { this.openTaskboardModal(() => this.taskboardHub.openOrgKanban()); }
 	openBtwOverlay(question?: string): void { this.openTaskboardModal(() => this.taskboardHub.openBtw(question)); }
-	openWorkflowsModal(args?: string): void { this.openTaskboardModal(() => this.taskboardHub.openWorkflows(args)); }
 	openQuotaModal(): void { this.openTaskboardModal(() => this.taskboardHub.openQuota()); }
-	openRemoteModal(): void { this.openTaskboardModal(() => this.taskboardHub.openRemote()); }
 
 	openDiffReviewMode(selectedFile?: number | string): boolean {
 		const files = this.getActiveDiffFilesForReview();
@@ -898,8 +916,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		const quotaSnaps = this.callbacks.getQuotaSnapshots?.();
 		const quotaSig = quotaSnaps?.length ? quotaSnaps.map((q) => `${q.providerId}:${q.state}:${q.fetchedAt}`).join(",") : "";
 		const cacheKey = activeFork ? `fork:${activeFork.node.path}:${targetCkpt?.id ?? "none"}|q:${quotaSig}` : `ckpt:${targetCkpt?.id ?? "live"}|q:${quotaSig}`;
-		if (!this.s.cachedContextSnapshot || this.s.contextSnapshotDirty || this.s.cachedContextSnapshotKey !== cacheKey) {
-			this.s.cachedContextSnapshot = this.callbacks.getContextSnapshot?.(targetCkpt, activeFork?.checkpoints) ?? buildContextTreemapSnapshot({
+		const now = Date.now();
+		const existing = this.s.cachedContextSnapshot;
+		const sameKey = existing !== undefined && this.s.cachedContextSnapshotKey === cacheKey;
+		const throttledStreaming = Boolean(targetCkpt?.streaming) && sameKey && now - this.s.lastContextSnapshotAt < 500;
+		if (throttledStreaming && existing) return existing;
+		if (!sameKey || this.s.contextSnapshotDirty || !existing) {
+			const next = this.callbacks.getContextSnapshot?.(targetCkpt, activeFork?.checkpoints) ?? buildContextTreemapSnapshot({
 				targetCheckpoint: targetCkpt,
 				checkpoints: activeFork?.checkpoints ?? this.checkpoints.getAll(),
 				managedSkills: this.extensions.getSkills(),
@@ -907,10 +930,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				quotaSnapshots: quotaSnaps,
 				cwd: this.callbacks.getSessionMeta().cwd,
 			});
+			this.s.cachedContextSnapshot = next;
 			this.s.cachedContextSnapshotKey = cacheKey;
 			this.s.contextSnapshotDirty = false;
+			this.s.lastContextSnapshotAt = now;
+			return next;
 		}
-		return this.s.cachedContextSnapshot;
+		return existing;
 	}
 
 	syncContextItemsForInput(): void {

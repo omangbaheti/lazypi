@@ -1,12 +1,16 @@
-import assert from "node:assert/strict"; import test from "node:test";
+import assert from "node:assert/strict"; import { writeFileSync } from "node:fs"; import { join } from "node:path"; import test from "node:test";
 import {
 	CHECKPOINT_DIFF_ENTRY_TYPE,
 	CHECKPOINT_ENTRY_TYPE,
 	CheckpointStore,
 	PIN_ENTRY_TYPE,
+	extractDiffsFromChildSessionFile,
+	isAgentPingMessage,
+	parseAgentPingMeta,
 	resolveCheckpointForkEntryId,
 	sanitizePersistedDiffs,
 } from "../extensions/lazypi/checkpoints.ts";
+import { withTempDir } from "./test-helpers.ts";
 import { getCheckpointDiffFiles } from "../extensions/lazypi/diff-view.ts";
 
 test("reconstructs full checkpoints, diffs, tool calls, explicit titles, and pins from session replay", () => {
@@ -119,4 +123,76 @@ test("applyTurnDiffs replaces 0-line codemode stubs and persists/hydrates across
 		{ type: "custom", id: "d1", customType: CHECKPOINT_DIFF_ENTRY_TYPE, data: { checkpointId: "c01", diffs: persisted, capturedAt: Date.now() } },
 	] as any);
 	const files = getCheckpointDiffFiles(reloaded.getById("c01")!, "/repo", { branch: "dev", dirty: false, added: 0, removed: 0, modifiedFiles: 0, diffs: [] } as any); assert.equal(files.length, 1); assert.equal(files[0]!.path, "src/feature.ts"); assert.ok(files[0]!.lines.some((l) => l.text.includes("+export const v = 2;")));
+});
+
+test("subagent and sibling completion pings create checkpoints with persisted snapshot diffs across reloads", () => {
+	const subMsg = {
+		role: "custom",
+		customType: "subagent_result",
+		display: true,
+		content: 'Sub-agent "worker-1" completed (12s).\n<subagent_report from="worker-1" kind="result">All done.</subagent_report>',
+		details: { name: "worker-1", exitCode: 0, sessionFile: "/tmp/worker-1.jsonl", worktree: { path: "/tmp/wt-1", branch: "feat/w1" } },
+	};
+	const sibMsg = {
+		role: "custom",
+		customType: "entwurf-complete",
+		display: true,
+		content: "Sibling review finished.",
+		details: { name: "peer-reviewer" },
+	};
+	const helpMsg = {
+		role: "custom",
+		customType: "subagent_ping",
+		display: true,
+		content: 'Sub-agent "worker-2" needs help',
+		details: { name: "worker-2" },
+	};
+	assert.equal(isAgentPingMessage(subMsg), true);
+	assert.equal(isAgentPingMessage(sibMsg), true);
+	assert.equal(isAgentPingMessage(helpMsg), true);
+	assert.equal(isAgentPingMessage({ customType: "lazypi-subagent-presets", display: false, content: "hidden" }), false);
+
+	const subMeta = parseAgentPingMeta(subMsg)!;
+	assert.equal(subMeta.ping.kind, "subagent");
+	assert.equal(subMeta.ping.status, "done");
+	assert.equal(subMeta.ping.worktreePath, "/tmp/wt-1");
+	assert.equal(subMeta.ping.worktreeBranch, "feat/w1");
+	assert.equal(parseAgentPingMeta(sibMsg)!.ping.kind, "sibling");
+	assert.equal(parseAgentPingMeta(helpMsg)!.ping.status, "ping");
+
+	const store = new CheckpointStore();
+	store.onUserPrompt("Launch worker-1");
+	const pingCkpt = store.onAgentPing(subMeta);
+	assert.equal(pingCkpt.id, "c02");
+	assert.equal(pingCkpt.agentPing?.name, "worker-1");
+	store.applyTurnDiffs(pingCkpt.id, [{
+		path: "src/worker.ts", status: "A", source: "checkpoint", added: 2, removed: 0,
+		lines: [{ kind: "hunk", text: "@@ -0,0 +1,2 @@" }, { kind: "add", lineNo: 1, text: "+export const w = 1;" }],
+	} as any]);
+
+	const reloaded = new CheckpointStore();
+	reloaded.loadFromSessionEntries([
+		{ type: "message", id: "u1", timestamp: 1000, message: { role: "user", content: "Launch worker-1" } },
+		{ type: "custom_message", id: "m2", timestamp: 2000, customType: "subagent_result", display: true, content: subMsg.content, details: subMsg.details },
+		{ type: "custom", id: "d2", timestamp: 2001, customType: CHECKPOINT_DIFF_ENTRY_TYPE, data: { checkpointId: "c02", diffs: sanitizePersistedDiffs(pingCkpt.diffs), capturedAt: 2001 } },
+	] as any);
+	assert.equal(reloaded.getAll().length, 2);
+	const c2 = reloaded.getById("c02")!;
+	assert.equal(c2.agentPing?.name, "worker-1");
+	assert.equal(c2.agentPing?.status, "done");
+	assert.equal(c2.diffs.length, 1);
+	assert.equal(c2.diffs[0]!.path, "src/worker.ts");
+
+	withTempDir("lazypi-child-session-diff-", (dir) => {
+		const childJsonl = join(dir, "child.jsonl");
+		const lines = [
+			JSON.stringify({ type: "session", version: 3, id: "child-1", timestamp: "2026-12-30T01:00:00Z", cwd: dir }),
+			JSON.stringify({ type: "message", id: "u1", timestamp: 1000, message: { role: "user", content: "edit file" } }),
+			JSON.stringify({ type: "custom", id: "cd1", timestamp: 1100, customType: CHECKPOINT_DIFF_ENTRY_TYPE, data: { checkpointId: "c01", diffs: [{ path: "src/from-child.ts", status: "M", source: "checkpoint", added: 1, removed: 0, lines: [{ kind: "hunk", text: "@@ -1,0 +1,1 @@" }, { kind: "add", lineNo: 1, text: "+child change" }] }], capturedAt: 1100 } }),
+		];
+		writeFileSync(childJsonl, lines.join("\n") + "\n");
+		const childDiffs = extractDiffsFromChildSessionFile(childJsonl, dir);
+		assert.equal(childDiffs.length, 1);
+		assert.equal(childDiffs[0]!.path, "src/from-child.ts");
+	});
 });

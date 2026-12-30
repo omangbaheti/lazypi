@@ -18,6 +18,65 @@ import { parseContextPercentFromMeta, renderContextFillBar, type SessionMeta, ty
 type TabCandidate<T> = { sep: string; items: readonly [string, T][] };
 const fitEllip = (text: string, width: number): string => padRight(truncateToWidth(text, width, "…"), width);
 
+const objectRefIds = new WeakMap<object, number>();
+let nextObjectRefId = 1;
+
+function getArrayRefSig(arr: readonly unknown[] | undefined): string {
+	if (!arr) return "0:0";
+	let id = objectRefIds.get(arr);
+	if (id === undefined) {
+		id = nextObjectRefId++;
+		objectRefIds.set(arr, id);
+	}
+	return `${id}:${arr.length}`;
+}
+
+function getCheckpointToolsExpandedSig(ckpt: Checkpoint | undefined): string {
+	if (!ckpt || ckpt.tools.length === 0) return "";
+	let sig = "";
+	for (let i = 0; i < ckpt.tools.length; i++) sig += ckpt.tools[i]!.expanded ? "1" : "0";
+	return sig;
+}
+
+function buildWorkspaceBodyCacheKey(
+	v: WorkspaceHost,
+	safeWidth: number,
+	mainHeight: number,
+	narrow: boolean,
+	meta: SessionMeta,
+	counts: ReturnType<ExtensionsManager["getCounts"]>,
+	selectedCkpt: Checkpoint | undefined,
+	latestCkpt: Checkpoint | undefined,
+	dockedAboveOverlay: boolean,
+): string {
+	const s = v.s;
+	const threads = v.callbacks.getThreadTree?.();
+	const forks = v.callbacks.getForkTree?.();
+	return [
+		safeWidth, mainHeight, s.zenMode ? 1 : 0, narrow ? 1 : 0,
+		s.activeFocus, s.lastWorkspacePane, s.outputTab, s.selectedCheckpointId ?? "",
+		s.outputScroll, s.transcriptCursor, s.followLive ? 1 : 0, s.pendingJumpToCheckpointId ?? "",
+		s.ckptFilter, s.ckptScroll, s.forkCursor, s.forkScroll,
+		s.threadFilter, s.threadCursor, s.threadScroll, s.selectedThreadPath ?? "", s.collapsedThreadPaths.size,
+		s.extensionsTab, s.extensionsCollapsed ? 1 : 0, s.extCursor, s.extScroll, s.extInspectorFocused ? 1 : 0,
+		s.extInspectorScroll, s.mcpToolCursor, s.collapsedSkillGroups.size,
+		v.getSkillScope(), v.getSkillSort(), v.getMcpScope(),
+		s.extFilterMode ? 1 : 0, s.extFilter.value, s.cursorBlinkVisible ? 1 : 0,
+		s.diffScope, s.diffSubFocus, s.diffFileIdx, s.diffListScroll,
+		s.contextDrillPath.join("/"), s.contextSelectedIdx, s.contextShowWindowFree ? 1 : 0,
+		s.outputTab === "context" ? (s.contextSnapshotDirty ? 1 : 0) : 0,
+		s.outputTab === "context" ? s.cachedContextSnapshotKey : "",
+		s.sidebarWidthRatio, s.threadsWidthRatio, s.diffFilesWidthRatio,
+		s.subagentMode ? 1 : 0, s.subagentLabel ?? "", v.isThreadsDelegated() ? 1 : 0, v.hasThreadTree() ? 1 : 0,
+		meta.streaming ? 1 : 0, meta.awaitingUserAnswer ? 1 : 0, meta.bashRunning ? 1 : 0,
+		meta.cwdLabel, meta.git.branch, meta.git.dirty ? 1 : 0, meta.git.modifiedFiles, meta.git.added, meta.git.removed,
+		counts.enabledSkills, counts.totalSkills, counts.enabledPlugins, counts.totalPlugins, counts.enabledMcpServers, counts.totalMcpServers,
+		v.checkpoints.getRevision(), v.checkpoints.getAll().length, selectedCkpt?.version ?? -1, latestCkpt?.version ?? -1,
+		getCheckpointToolsExpandedSig(selectedCkpt), getCheckpointToolsExpandedSig(latestCkpt),
+		getArrayRefSig(threads), getArrayRefSig(forks), dockedAboveOverlay ? 1 : 0,
+	].join("|");
+}
+
 function fitTabBar<T>(opts: {
 	candidates: readonly TabCandidate<T>[];
 	availWidth: number;
@@ -247,10 +306,12 @@ function renderCheckpointsPane(v: WorkspaceHost, width: number, height: number, 
 			if (!ckpt) break;
 			const isSel = ckpt.id === effectiveSelCkpt?.id;
 			const bashMark = ckpt.userBash ? (ckpt.userBash.status === "ok" ? g.check : ckpt.userBash.status === "error" || ckpt.userBash.status === "cancelled" ? g.cross : g.diamond) : undefined;
-			const mark = ckpt.streaming ? g.diamond : ckpt.pinned ? g.star : (bashMark ?? " ");
-			const colorMark = ckpt.streaming ? paint(g.diamond, ckpt.userBash ? PALETTE.info : PALETTE.success)
+			const pingMark = ckpt.agentPing ? (ckpt.agentPing.status === "done" ? g.check : ckpt.agentPing.status === "error" || ckpt.agentPing.status === "cancelled" ? g.cross : g.diamond) : undefined;
+			const mark = ckpt.streaming ? g.diamond : ckpt.pinned ? g.star : (bashMark ?? pingMark ?? " ");
+			const colorMark = ckpt.streaming ? paint(g.diamond, ckpt.userBash || ckpt.agentPing ? PALETTE.info : PALETTE.success)
 				: ckpt.pinned ? paint(g.star, PALETTE.accent)
 				: ckpt.userBash ? paint(ckpt.userBash.status === "ok" ? g.check : g.cross, ckpt.userBash.status === "ok" ? PALETTE.success : ckpt.userBash.status === "error" ? PALETTE.danger : PALETTE.inkMuted)
+				: ckpt.agentPing ? paint(pingMark!, ckpt.agentPing.status === "done" ? PALETTE.success : ckpt.agentPing.status === "error" ? PALETTE.danger : ckpt.agentPing.status === "ping" ? PALETTE.info : PALETTE.inkMuted)
 				: " ";
 			ckptBody.push(isSel && isFocused
 				? paintSelectedRow(fitEllip(` ${mark}${ckpt.id}  ${ckpt.title}`, ckptInnerW))
@@ -694,36 +755,127 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 	const promptHeight = dockedAboveOverlay ? 0 : v.prompt.measureBoxHeight(safeWidth, maxPromptInnerLines, s.zenMode);
 	const mainHeight = Math.max(5, availableHeight - promptHeight - (showStatusStrip ? 1 : 0) - (dockedAboveOverlay ? 0 : 1));
 
-	s.layoutMeta = { width: safeWidth, height: termHeight, narrow: false, leftWidth: 0, threadsWidth: 0, midStartX: 0, midWidth: 0, mainStartY: 0, mainHeight, ckptStartY: 0, ckptEndY: 0, extStartY: 0, extEndY: 0, rightStartX: 0 };
+	const canUseBodyCache = !activeSubmenu
+		&& !v.isPresetsModalOpen()
+		&& !v.taskboardHub.isAnyModalOpen()
+		&& !s.forkModalOpen
+		&& !s.threadPickerOpen
+		&& !s.quickJumpOpen
+		&& !s.helpOpen;
+	const preBodyKey = canUseBodyCache
+		? buildWorkspaceBodyCacheKey(v, safeWidth, mainHeight, narrow, meta, counts, selectedCkpt, latestCkpt, dockedAboveOverlay)
+		: "";
+
 	let workspaceLines: string[];
-	if (s.zenMode) {
-		workspaceLines = renderZenWorkspace(v, safeWidth, mainHeight, meta, selectedCkpt);
-	} else if (narrow) {
-		Object.assign(s.layoutMeta, { narrow: true, leftWidth: safeWidth, threadsWidth: safeWidth, midWidth: safeWidth, ckptStartY: 1, ckptEndY: mainHeight, extStartY: 1, extEndY: mainHeight });
-		workspaceLines = renderNarrowWorkspace(v, safeWidth, mainHeight, meta, selectedCkpt, counts);
+	if (canUseBodyCache && s.bodyCache && s.bodyCache.key === preBodyKey
+		&& s.bodyCache.selectedAssistantText === selectedCkpt?.assistantText
+		&& s.bodyCache.selectedThinkingText === selectedCkpt?.thinkingText
+		&& s.bodyCache.latestAssistantText === latestCkpt?.assistantText
+		&& s.bodyCache.latestThinkingText === latestCkpt?.thinkingText) {
+		const bc = s.bodyCache;
+		workspaceLines = bc.lines;
+		for (let i = 0; i < bc.hitRegions.length; i++) v.hitRegistry.push(bc.hitRegions[i]!);
+		s.panelRects = bc.panelRects.slice();
+		s.layoutMeta = { ...bc.layoutMeta, height: termHeight };
+		s.lastOutputTotalLines = bc.lastOutputTotalLines;
+		s.lastOutputMaxScroll = bc.lastOutputMaxScroll;
+		s.lastOutputViewportHeight = bc.lastOutputViewportHeight;
+		s.transcriptAnchors = bc.transcriptAnchors;
+		s.lastTranscriptLines = bc.lastTranscriptLines;
+		s.diffListBounds = bc.diffListBounds;
+		s.lastContextItems = bc.lastContextItems;
+		s.lastPreviewCheckpoints = bc.lastPreviewCheckpoints;
+		s.lastThreadsViewportHeight = bc.lastThreadsViewportHeight;
+		s.extCursor = bc.extCursor;
+		s.extScroll = bc.extScroll;
+		s.selectedSkillGroup = bc.selectedSkillGroup;
+		s.extInspectorScroll = bc.extInspectorScroll;
+		s.lastExtInspectorMaxScroll = bc.lastExtInspectorMaxScroll;
+		s.lastExtInspectorViewportHeight = bc.lastExtInspectorViewportHeight;
+		s.lastExtInspectorSkillKey = bc.lastExtInspectorSkillKey;
+		s.mcpToolCursor = bc.mcpToolCursor;
+		s.diffFileIdx = bc.diffFileIdx;
+		s.diffListScroll = bc.diffListScroll;
+		s.outputScroll = bc.outputScroll;
+		s.transcriptCursor = bc.transcriptCursor;
+		s.contextSelectedIdx = bc.contextSelectedIdx;
+		s.ckptScroll = bc.ckptScroll;
+		s.forkCursor = bc.forkCursor;
+		s.forkScroll = bc.forkScroll;
+		s.threadCursor = bc.threadCursor;
+		s.threadScroll = bc.threadScroll;
 	} else {
-		const filteredExt = !v.isExtensionsEffectivelyCollapsed() ? v.getFilteredExtensions() : undefined;
-		if (v.isThreadsOwnedHere()) {
-			const threadsExpanded = v.isThreadsFocused();
-			const threadsWidth = threadsExpanded ? Math.max(18, Math.min(Math.max(18, Math.floor(safeWidth * 0.38)), Math.round(safeWidth * s.threadsWidthRatio))) : 6;
-			const midWidth = Math.max(20, Math.min(Math.max(20, safeWidth - threadsWidth - 26), Math.round(safeWidth * s.sidebarWidthRatio * (threadsExpanded ? 0.8 : 0.9))));
-			const midStartX = threadsWidth + 1;
-			const rightStartX = midStartX + midWidth + 1;
-			const rightWidth = Math.max(20, safeWidth - rightStartX);
-			Object.assign(s.layoutMeta, { leftWidth: threadsWidth + 1 + midWidth, threadsWidth, midStartX, midWidth, rightStartX });
-			const threadsLines = threadsExpanded ? renderStatusPane(v, threadsWidth, mainHeight, 0, meta, selectedCkpt, counts) : renderMinimizedThreadsRail(v, threadsWidth, mainHeight, 0);
-			const midLines = renderSidebarColumn(v, midStartX, midWidth, mainHeight, meta, selectedCkpt, counts, filteredExt, false);
-			const rightLines = renderRightRail(v, rightStartX, 0, rightWidth, mainHeight, meta, selectedCkpt, false, filteredExt);
-			workspaceLines = joinColumns(joinColumns(threadsLines, midLines, threadsWidth, midWidth, 1), rightLines, threadsWidth + 1 + midWidth, rightWidth, 1);
+		s.layoutMeta = { width: safeWidth, height: termHeight, narrow: false, leftWidth: 0, threadsWidth: 0, midStartX: 0, midWidth: 0, mainStartY: 0, mainHeight, ckptStartY: 0, ckptEndY: 0, extStartY: 0, extEndY: 0, rightStartX: 0 };
+		if (s.zenMode) {
+			workspaceLines = renderZenWorkspace(v, safeWidth, mainHeight, meta, selectedCkpt);
+		} else if (narrow) {
+			Object.assign(s.layoutMeta, { narrow: true, leftWidth: safeWidth, threadsWidth: safeWidth, midWidth: safeWidth, ckptStartY: 1, ckptEndY: mainHeight, extStartY: 1, extEndY: mainHeight });
+			workspaceLines = renderNarrowWorkspace(v, safeWidth, mainHeight, meta, selectedCkpt, counts);
 		} else {
-			const leftWidth = Math.max(20, Math.min(safeWidth - 26, Math.round(safeWidth * s.sidebarWidthRatio)));
-			const rightWidth = Math.max(20, safeWidth - leftWidth - 1);
-			Object.assign(s.layoutMeta, { leftWidth, midWidth: leftWidth, rightStartX: leftWidth + 1 });
-			workspaceLines = joinColumns(
-				renderSidebarColumn(v, 0, leftWidth, mainHeight, meta, selectedCkpt, counts, filteredExt, true),
-				renderRightRail(v, leftWidth + 1, 0, rightWidth, mainHeight, meta, selectedCkpt, false, filteredExt),
-				leftWidth, rightWidth, 1,
-			);
+			const filteredExt = !v.isExtensionsEffectivelyCollapsed() ? v.getFilteredExtensions() : undefined;
+			if (v.isThreadsOwnedHere()) {
+				const threadsExpanded = v.isThreadsFocused();
+				const threadsWidth = threadsExpanded ? Math.max(18, Math.min(Math.max(18, Math.floor(safeWidth * 0.38)), Math.round(safeWidth * s.threadsWidthRatio))) : 6;
+				const midWidth = Math.max(20, Math.min(Math.max(20, safeWidth - threadsWidth - 26), Math.round(safeWidth * s.sidebarWidthRatio * (threadsExpanded ? 0.8 : 0.9))));
+				const midStartX = threadsWidth + 1;
+				const rightStartX = midStartX + midWidth + 1;
+				const rightWidth = Math.max(20, safeWidth - rightStartX);
+				Object.assign(s.layoutMeta, { leftWidth: threadsWidth + 1 + midWidth, threadsWidth, midStartX, midWidth, rightStartX });
+				const threadsLines = threadsExpanded ? renderStatusPane(v, threadsWidth, mainHeight, 0, meta, selectedCkpt, counts) : renderMinimizedThreadsRail(v, threadsWidth, mainHeight, 0);
+				const midLines = renderSidebarColumn(v, midStartX, midWidth, mainHeight, meta, selectedCkpt, counts, filteredExt, false);
+				const rightLines = renderRightRail(v, rightStartX, 0, rightWidth, mainHeight, meta, selectedCkpt, false, filteredExt);
+				workspaceLines = joinColumns(joinColumns(threadsLines, midLines, threadsWidth, midWidth, 1), rightLines, threadsWidth + 1 + midWidth, rightWidth, 1);
+			} else {
+				const leftWidth = Math.max(20, Math.min(safeWidth - 26, Math.round(safeWidth * s.sidebarWidthRatio)));
+				const rightWidth = Math.max(20, safeWidth - leftWidth - 1);
+				Object.assign(s.layoutMeta, { leftWidth, midWidth: leftWidth, rightStartX: leftWidth + 1 });
+				workspaceLines = joinColumns(
+					renderSidebarColumn(v, 0, leftWidth, mainHeight, meta, selectedCkpt, counts, filteredExt, true),
+					renderRightRail(v, leftWidth + 1, 0, rightWidth, mainHeight, meta, selectedCkpt, false, filteredExt),
+					leftWidth, rightWidth, 1,
+				);
+			}
+		}
+		if (canUseBodyCache) {
+			const postBodyKey = buildWorkspaceBodyCacheKey(v, safeWidth, mainHeight, narrow, meta, counts, selectedCkpt, latestCkpt, dockedAboveOverlay);
+			s.bodyCache = {
+				key: postBodyKey,
+				lines: workspaceLines,
+				hitRegions: v.hitRegistry.all().slice(),
+				panelRects: s.panelRects.slice(),
+				layoutMeta: { ...s.layoutMeta },
+				lastOutputTotalLines: s.lastOutputTotalLines,
+				lastOutputMaxScroll: s.lastOutputMaxScroll,
+				lastOutputViewportHeight: s.lastOutputViewportHeight,
+				transcriptAnchors: s.transcriptAnchors,
+				lastTranscriptLines: s.lastTranscriptLines,
+				diffListBounds: s.diffListBounds,
+				lastContextItems: s.lastContextItems,
+				lastPreviewCheckpoints: s.lastPreviewCheckpoints,
+				lastThreadsViewportHeight: s.lastThreadsViewportHeight,
+				extCursor: s.extCursor,
+				extScroll: s.extScroll,
+				selectedSkillGroup: s.selectedSkillGroup,
+				extInspectorScroll: s.extInspectorScroll,
+				lastExtInspectorMaxScroll: s.lastExtInspectorMaxScroll,
+				lastExtInspectorViewportHeight: s.lastExtInspectorViewportHeight,
+				lastExtInspectorSkillKey: s.lastExtInspectorSkillKey,
+				mcpToolCursor: s.mcpToolCursor,
+				diffFileIdx: s.diffFileIdx,
+				diffListScroll: s.diffListScroll,
+				outputScroll: s.outputScroll,
+				transcriptCursor: s.transcriptCursor,
+				contextSelectedIdx: s.contextSelectedIdx,
+				ckptScroll: s.ckptScroll,
+				forkCursor: s.forkCursor,
+				forkScroll: s.forkScroll,
+				threadCursor: s.threadCursor,
+				threadScroll: s.threadScroll,
+				selectedAssistantText: selectedCkpt?.assistantText,
+				selectedThinkingText: selectedCkpt?.thinkingText,
+				latestAssistantText: latestCkpt?.assistantText,
+				latestThinkingText: latestCkpt?.thinkingText,
+			};
 		}
 	}
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"; import { execFileSync } from "node:child_process"; import { mkdirSync, unlinkSync, writeFileSync } from "node:fs"; import { join } from "node:path"; import test from "node:test"; import { visibleWidth } from "@earendil-works/pi-tui";
 import { buildDiffFromToolCall, parseUnifiedDiff } from "../extensions/lazypi/checkpoints.ts"; import { renderDiffViewport } from "../extensions/lazypi/diff-view.ts"; import { DEFAULT_DIFF_ADD_BG, DEFAULT_DIFF_DEL_BG, highlightDiffLinesForFile } from "../extensions/lazypi/raw-highlight.ts";
-import { captureTurnTreeSnapshot, diffTurnTreeSnapshots, parseMultiFileGitDiff, readGitSummary } from "../extensions/lazypi/git.ts"; import { wrapDiffLine } from "../extensions/lazypi/transcript-renderer.ts"; import { makeGitRepo, withTempDir } from "./test-helpers.ts";
+import { captureAgentDiffSnapshot, captureHeadSha, captureTurnTreeSnapshot, diffTurnTreeSnapshots, parseMultiFileGitDiff, readGitSummary } from "../extensions/lazypi/git.ts"; import { wrapDiffLine } from "../extensions/lazypi/transcript-renderer.ts"; import { makeGitRepo, withTempDir } from "./test-helpers.ts";
 
 function git(cwd: string, args: string[]): string {
 	return execFileSync("git", args, {
@@ -143,4 +143,40 @@ test("highlightDiffLinesForFile and renderDiffViewport apply syntax highlighting
 	assert.ok(delLine?.includes("\x1b[31m\x1b[1m-\x1b[0m"), "Removed line should render bold red '-' marker"); const addLine = res.lines.find((l) => l.includes("newVal")); assert.ok(addLine?.includes(DEFAULT_DIFF_ADD_BG), "Added line should have subtle green diff highlight");
 	assert.ok(addLine?.includes("\x1b[32m\x1b[1m+\x1b[0m"), "Diff viewport should render bold green '+' marker with syntax-highlighted code"); const ctxLine = res.lines.find((l) => l.includes("return"));
 	assert.ok(ctxLine && !/\x1b\[[0-9;]*48[;:]/.test(ctxLine), "Context line should inherit default terminal background");
+});
+
+test("captureAgentDiffSnapshot captures full shared-checkout and git-worktree diffs across commits and uncommitted edits", async () => {
+	await withTempDir("lazypi-agent-diff-snap-", async (outer) => {
+		const repo = makeGitRepo({ "src/base.ts": "export const x = 1;\n" });
+		const worktreeDir = join(outer, "wt-subagent");
+		try {
+			const baseline = await captureTurnTreeSnapshot(repo);
+			const parentHead = await captureHeadSha(repo);
+			assert.ok(baseline && parentHead);
+
+			writeFileSync(join(repo, "src/base.ts"), "export const x = 2;\nexport const y = 3;\n");
+			git(repo, ["add", "src/base.ts"]);
+			git(repo, ["commit", "-m", "subagent mid-run commit"]);
+			writeFileSync(join(repo, "src/uncommitted.ts"), "export const z = 4;\n");
+
+			const sharedSnap = await captureAgentDiffSnapshot({ parentCwd: repo, baseline });
+			const sharedPaths = sharedSnap.diffs.map((d) => d.path).sort();
+			assert.deepEqual(sharedPaths, ["src/base.ts", "src/uncommitted.ts"]);
+			assert.ok(sharedSnap.diffs.find((d) => d.path === "src/base.ts")!.lines.some((l) => l.text.includes("+export const y = 3;")));
+
+			const wtBaseHead = await captureHeadSha(repo);
+			git(repo, ["worktree", "add", "-b", "feat/wt-test", worktreeDir]);
+			writeFileSync(join(worktreeDir, "src/wt-committed.ts"), "export const wtCommit = true;\n");
+			git(worktreeDir, ["add", "src/wt-committed.ts"]);
+			git(worktreeDir, ["commit", "-m", "worktree commit"]);
+			writeFileSync(join(worktreeDir, "src/wt-dirty.ts"), "export const wtDirty = true;\n");
+
+			const wtSnap = await captureAgentDiffSnapshot({ parentCwd: repo, worktreePath: worktreeDir, parentHeadSha: wtBaseHead });
+			const wtPaths = wtSnap.diffs.map((d) => d.path).sort();
+			assert.deepEqual(wtPaths, ["src/wt-committed.ts", "src/wt-dirty.ts"]);
+		} finally {
+			try { git(repo, ["worktree", "remove", "--force", worktreeDir]); } catch {}
+			try { const { rmSync } = await import("node:fs"); rmSync(repo, { recursive: true, force: true }); } catch {}
+		}
+	});
 });

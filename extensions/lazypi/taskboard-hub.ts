@@ -9,14 +9,12 @@ import { type ApplicablePreset, InPlacePresetManager, type PresetSessionAdapter,
 import { STREAM_WAVE_POSITIONS } from "./prompt-input.ts";
 import { type ProviderQuotaSnapshot, formatCompactQuotaIndicator } from "./quota-tracker.ts";
 import { QuotaModalController, type QuotaModalOptions } from "./quota-view.ts";
-import { RemoteHerdrModalController, type RemoteHerdrModalCallbacks, type RemoteHitRegion, type RemoteHostSnapshot } from "./remote-herdr.ts";
 import { getGlyphs } from "./terminal.ts";
 import type { FileDiffRecord, PresetModelOption } from "./types.ts";
 import { hitTestRegions } from "./ui-kit.ts";
 import { ViewOverlayHost, ViewSwitcherModalController, ViewSwitcherRegistry, type ViewSwitcherHitRegion, createDefaultViewEntries, dispatchSlashCommand, parseSlashDispatch } from "./view-switcher.ts";
-import { WorkflowsModalController, type WorkflowsModalOptions } from "./workflows-view.ts";
 
-export type ActiveTaskboardModalKind = "view-switcher" | "org-kanban" | "btw" | "workflows" | "quota" | "remote";
+export type ActiveTaskboardModalKind = "view-switcher" | "org-kanban" | "btw" | "quota";
 
 export interface TaskboardHubDeps {
 	onRequestRender?: () => void;
@@ -26,7 +24,6 @@ export interface TaskboardHubDeps {
 	onHandoff?: (args?: string) => void | Promise<void>;
 	onEmacs?: (args?: string) => void | Promise<void>;
 	onPresets?: (args?: string) => void | Promise<void>;
-	onCreatePreset?: (prefillName?: string, onCreated?: (presetName: string) => void) => void;
 	onDiffReviewToggled?: (active: boolean) => void;
 	isNavMode?: () => boolean;
 	isDiffFocused?: () => boolean;
@@ -41,13 +38,8 @@ export interface TaskboardHubDeps {
 	btwPromoteToForkFn?: BtwPromoteFn;
 	btwOnClear?: () => void;
 	orgKanbanOptions?: OrgKanbanOptions;
-	workflowsOptions?: WorkflowsModalOptions;
-	onWorkflowsOpened?: () => void;
-	onWorkflowsCommand?: (args: string) => void | Promise<void>;
 	quotaOptions?: QuotaModalOptions;
 	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
-	remoteCallbacks?: RemoteHerdrModalCallbacks;
-	getRemoteSnapshots?: () => RemoteHostSnapshot[];
 	presetApplyManager?: InPlacePresetManager;
 	onPresetPrefixMutated?: (reason: string) => void;
 	getPresetAdapter?: () => PresetSessionAdapter | undefined;
@@ -62,7 +54,7 @@ interface ModalAdapter {
 	render: (w: number, h: number, xOffset: number, yOffset: number, spinnerFrame: number) => string[];
 }
 
-const ACTIVE_VIEW_MAP: Record<string, ActiveTaskboardModalKind> = { kanban: "org-kanban", btw: "btw", workflows: "workflows", quota: "quota", remote: "remote" };
+const ACTIVE_VIEW_MAP: Record<string, ActiveTaskboardModalKind> = { kanban: "org-kanban", btw: "btw", quota: "quota" };
 
 export class TaskboardHub {
 	private _viewSwitcherRegistry?: ViewSwitcherRegistry;
@@ -71,9 +63,7 @@ export class TaskboardHub {
 	private _diffReview?: DiffReviewController;
 	private _orgKanban?: OrgKanbanController;
 	private _btwOverlay?: BtwOverlayController;
-	private _workflowsModal?: WorkflowsModalController;
 	private _quotaModal?: QuotaModalController;
-	private _remoteModal?: RemoteHerdrModalController;
 	private _presetApplyManager?: InPlacePresetManager;
 
 	private readonly deps: TaskboardHubDeps;
@@ -81,7 +71,6 @@ export class TaskboardHub {
 	private closingModals = false;
 	private exitingDiffReview = false;
 	private lastViewSwitcherHitRegions: ViewSwitcherHitRegion[] = [];
-	private lastRemoteHitRegions: RemoteHitRegion[] = [];
 	private lastDiffReviewHitRegions: DiffReviewHitRegion[] = [];
 	private lastModalOffset = { x: 0, y: 0 };
 	private readonly modals: Record<ActiveTaskboardModalKind, ModalAdapter>;
@@ -117,27 +106,11 @@ export class TaskboardHub {
 				},
 				render: (w, h, xOffset, yOffset, spinnerFrame) => this.btwOverlay.render(w, h, { xOffset, yOffset, spinnerFrame }),
 			},
-			workflows: {
-				isOpen: () => true,
-				onKey: (data) => { this.workflowsModal.handleKey(data); },
-				onMouse: (ev, isLeft) => isLeft && this.workflowsModal.handleClick(ev.x, ev.y),
-				render: (w, h, xOffset, yOffset) => this.workflowsModal.render(w, h, { xOffset, yOffset }),
-			},
 			quota: {
 				isOpen: () => (this._quotaModal ? !this._quotaModal.isClosed() : false),
 				onKey: (data) => { this.quotaModal.handleKey(data); },
 				onMouse: (ev, isLeft) => isLeft && this.quotaModal.handleClick(ev.x, ev.y),
 				render: (w, h, xOffset, yOffset) => this.quotaModal.render(w, h, { xOffset, yOffset }),
-			},
-			remote: {
-				isOpen: () => this._remoteModal?.open ?? false,
-				onKey: (data) => { this.remoteModal.handleKey(data); },
-				onMouse: (ev, isLeft) => {
-					if (!isLeft) return false;
-					const action = hitTestRegions(this.lastRemoteHitRegions, ev.x - this.lastModalOffset.x, ev.y - this.lastModalOffset.y);
-					return action ? this.remoteModal.handleHitAction(action) : false;
-				},
-				render: (w, h) => { const r = this.remoteModal.render(w, h); this.lastRemoteHitRegions = r.hitRegions; return r.lines; },
 			},
 		};
 	}
@@ -163,32 +136,8 @@ export class TaskboardHub {
 			onStateChange: () => { if (!this._btwOverlay?.isOpen() && this.activeModal === "btw") this.clearActiveModal(); this.deps.onRequestRender?.(); },
 		}));
 	}
-	public get workflowsModal(): WorkflowsModalController {
-		if (!this._workflowsModal) {
-			const cb = this.deps.workflowsOptions?.callbacks ?? {};
-			this._workflowsModal = new WorkflowsModalController({
-				...this.deps.workflowsOptions,
-				callbacks: {
-					...cb,
-					onOpenPresets: () => { cb.onOpenPresets ? cb.onOpenPresets() : void this.deps.onPresets?.(); this.deps.onRequestRender?.(); },
-					onCreatePreset: (prefill, onCreated) => {
-						if (cb.onCreatePreset) cb.onCreatePreset(prefill, onCreated);
-						else if (this.deps.onCreatePreset) this.deps.onCreatePreset(prefill, onCreated);
-						else void this.deps.onPresets?.(prefill || "new");
-						this.deps.onRequestRender?.();
-					},
-					onClose: this.onModalClose("workflows", cb.onClose),
-				},
-			});
-		}
-		return this._workflowsModal;
-	}
 	public get quotaModal(): QuotaModalController { return (this._quotaModal ??= this.createQuotaModal()); }
 	public set quotaModal(value: QuotaModalController) { this._quotaModal = value; }
-	public get remoteModal(): RemoteHerdrModalController {
-		const cb = this.deps.remoteCallbacks ?? {};
-		return (this._remoteModal ??= new RemoteHerdrModalController({ ...cb, onClose: this.onModalClose("remote", cb.onClose) }));
-	}
 	public get presetApplyManager(): InPlacePresetManager { return (this._presetApplyManager ??= new InPlacePresetManager()); }
 	public get viewSwitcherRegistry(): ViewSwitcherRegistry {
 		if (!this._viewSwitcherRegistry) {
@@ -198,10 +147,8 @@ export class TaskboardHub {
 				kanban: () => { this.openOrgKanban(); },
 				btw: (args) => { this.openBtw(args); },
 				handoff: this.deps.onHandoff ? async (args) => { await this.deps.onHandoff?.(args); } : undefined,
-				workflows: (args) => { this.openWorkflows(args); },
 				quota: () => { this.openQuota(); },
 				applyPreset: async (args) => { await this.applyPresetByCommand(args); },
-				remote: () => { this.openRemote(); },
 				emacs: this.deps.onEmacs ? async (args) => { await this.deps.onEmacs?.(args); } : undefined,
 				presets: this.deps.onPresets ? async (args) => { await this.deps.onPresets?.(args); } : undefined,
 				isActive: (id) => id === "review" ? this.isDiffReviewActive() : id === "apply-preset" ? (this._presetApplyManager?.isActive() ?? false) : ACTIVE_VIEW_MAP[id] !== undefined && this.activeModal === ACTIVE_VIEW_MAP[id],
@@ -245,21 +192,6 @@ export class TaskboardHub {
 		this.setActiveModal("btw", "BTW");
 		void this.btwOverlay.open(question, ctx);
 	}
-	public openWorkflows(args?: string): void {
-		this.closeAllModals();
-		this.deps.onWorkflowsOpened?.();
-		const trimmed = (args ?? "").trim();
-		const lower = trimmed.toLowerCase();
-		const wf = this.workflowsModal;
-		if (lower === "templates" || lower === "tpl") wf.setActiveTab("templates");
-		else if (lower === "runs" || lower === "loops") wf.setActiveTab(lower);
-		else if (lower === "new" || lower === "create") wf.openNewWorkflowEditor();
-		else if (lower === "edit" || lower.startsWith("edit ")) { if (!wf.openEditWorkflow(trimmed.slice(4).trim() || undefined)) wf.setActiveTab("templates"); }
-		else if (lower === "inspect" || lower.startsWith("inspect ")) { if (!wf.openTemplateInspector(trimmed.slice(7).trim() || undefined)) wf.setActiveTab("templates"); }
-		else if (trimmed.length > 0 && this.deps.onWorkflowsCommand) void this.deps.onWorkflowsCommand(trimmed);
-		else if (wf.getRunsCount() === 0) wf.setActiveTab("templates");
-		this.setActiveModal("workflows", "Workflows");
-	}
 	public openQuota(): void {
 		this.closeAllModals();
 		if (!this._quotaModal || this._quotaModal.isClosed()) this._quotaModal = this.createQuotaModal();
@@ -267,7 +199,6 @@ export class TaskboardHub {
 		if (snapshots) this._quotaModal.setSnapshots(snapshots);
 		this.setActiveModal("quota", "Quota");
 	}
-	public openRemote(): void { this.closeAllModals(); this.remoteModal.openModal(this.deps.getRemoteSnapshots?.() ?? []); this.setActiveModal("remote", "Remote"); }
 
 	private exitDiffReviewState(): void {
 		this._diffReview?.setActive(false);
@@ -329,7 +260,6 @@ export class TaskboardHub {
 			if (this._viewSwitcherModal?.isOpen) this._viewSwitcherModal.close();
 			if (this._btwOverlay?.isOpen()) this._btwOverlay.hide();
 			if (this._quotaModal && !this._quotaModal.isClosed()) this._quotaModal.handleKey("\x1b");
-			if (this._remoteModal?.open) this._remoteModal.closeModal();
 			if (this._orgKanban) this._orgKanban.closed = true;
 			this.clearActiveModal();
 			this.deps.onRequestRender?.();
