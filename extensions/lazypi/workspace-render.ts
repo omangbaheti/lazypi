@@ -57,7 +57,7 @@ function buildWorkspaceBodyCacheKey(
 		s.activeFocus, s.lastWorkspacePane, s.outputTab, s.selectedCheckpointId ?? "",
 		s.outputScroll, s.transcriptCursor, s.followLive ? 1 : 0, s.pendingJumpToCheckpointId ?? "",
 		s.ckptFilter, s.ckptScroll, s.forkCursor, s.forkScroll,
-		s.threadFilter, s.threadCursor, s.threadScroll, s.selectedThreadPath ?? "", s.collapsedThreadPaths.size,
+		s.threadFilter, s.threadCursor, s.threadScroll, s.selectedThreadPath ?? "", s.collapsedThreadPaths.size, s.forkPreviewRev,
 		s.extensionsTab, s.extensionsCollapsed ? 1 : 0, s.extCursor, s.extScroll, s.extInspectorFocused ? 1 : 0,
 		s.extInspectorScroll, s.mcpToolCursor, s.collapsedSkillGroups.size,
 		v.getSkillScope(), v.getSkillSort(), v.getMcpScope(),
@@ -133,7 +133,7 @@ function renderStatusPane(v: WorkspaceHost, width: number, height: number, start
 function renderMinimizedThreadsRail(v: WorkspaceHost, width: number, height: number, startY: number): string[] {
 	v.hitRegistry.add(0, startY, width, height, { type: "focus_pane", pane: "session" });
 	const g = getGlyphs();
-	const attn = countThreadAttention(v.getAllThreads(), v.callbacks.getSessionMeta().cwd);
+	const { attn } = getCachedThreadStats(v.getAllThreads(), v.callbacks.getSessionMeta().cwd);
 	const contentW = Math.max(1, width - 1);
 	const divider = paint("│", PALETTE.border);
 	const blankCell = " ".repeat(contentW);
@@ -152,13 +152,30 @@ function renderMinimizedThreadsRail(v: WorkspaceHost, width: number, height: num
 	return Array.from({ length: height }, (_, i) => `${cells[i] ?? blankCell}${divider}`);
 }
 
+let cachedThreadStats: {
+	all: readonly unknown[];
+	cwd: string | undefined;
+	projectRoot: string;
+	attn: ReturnType<typeof countThreadAttention>;
+} | undefined;
+
+function getCachedThreadStats(all: ReturnType<WorkspaceHost["getAllThreads"]>, currentCwd: string | undefined) {
+	if (cachedThreadStats && cachedThreadStats.all === all && cachedThreadStats.cwd === currentCwd) return cachedThreadStats;
+	cachedThreadStats = {
+		all,
+		cwd: currentCwd,
+		projectRoot: resolveCurrentProjectRoot(all, currentCwd),
+		attn: countThreadAttention(all, currentCwd),
+	};
+	return cachedThreadStats;
+}
+
 function renderThreadsPane(v: WorkspaceHost, width: number, height: number, startY: number): string[] {
 	const s = v.s;
 	const g = getGlyphs();
 	const all = v.getAllThreads();
 	const currentCwd = v.callbacks.getSessionMeta().cwd;
-	const currentProjectRoot = resolveCurrentProjectRoot(all, currentCwd);
-	const attn = countThreadAttention(all, currentCwd);
+	const { projectRoot: currentProjectRoot, attn } = getCachedThreadStats(all, currentCwd);
 	const visible = v.getVisibleThreads();
 	const isFocused = v.isThreadsFocused();
 	const innerW = Math.max(8, width - 2);
@@ -355,9 +372,11 @@ function renderSidebarColumn(v: WorkspaceHost, startX: number, width: number, he
 	];
 }
 
+const MAX_PREVIEW_CHECKPOINTS = 16;
+
 function renderOutputContentViewport(v: WorkspaceHost, options: {
 	startX: number; startY: number; width: number; height: number; meta: SessionMeta; selectedCkpt: Checkpoint | undefined;
-	forkPreview?: { node: ForkTreeNode; checkpoints: readonly Checkpoint[] };
+	forkPreview?: { node: ForkTreeNode; checkpoints: readonly Checkpoint[]; loading?: boolean; cache?: WorkspaceHost["forkPreviewCache"] };
 	precomputedDiffs?: { allFiles: readonly FileDiffRecord[]; ckptFiles: readonly FileDiffRecord[] };
 }): string[] {
 	const s = v.s;
@@ -388,8 +407,12 @@ function renderOutputContentViewport(v: WorkspaceHost, options: {
 	s.diffListBounds = undefined;
 	s.lastOutputViewportHeight = height;
 	const rawContentLines: TranscriptLine[] = [];
-	const allCheckpoints = forkPreview ? forkPreview.checkpoints : v.checkpoints.getAll();
-	const activeCache = forkPreview ? v.forkPreviewCache : v.transcriptCache;
+	const fullCheckpoints = forkPreview ? forkPreview.checkpoints : v.checkpoints.getAll();
+	const omittedPreviewCount = forkPreview && !forkPreview.loading && (s.outputTab === "transcript" || s.outputTab === "raw") && fullCheckpoints.length > MAX_PREVIEW_CHECKPOINTS
+		? fullCheckpoints.length - MAX_PREVIEW_CHECKPOINTS
+		: 0;
+	const allCheckpoints = omittedPreviewCount > 0 ? fullCheckpoints.slice(-MAX_PREVIEW_CHECKPOINTS) : fullCheckpoints;
+	const activeCache = forkPreview ? (forkPreview.cache ?? v.forkPreviewCache) : v.transcriptCache;
 	const activeSelId = forkPreview ? selectedCkpt?.id : s.selectedCheckpointId;
 	const previewThread = forkPreview ? v.getFocusedPreviewThread() : undefined;
 
@@ -400,9 +423,17 @@ function renderOutputContentViewport(v: WorkspaceHost, options: {
 			{ line: `  ${paint(`${previewGlyph} ${previewThread ? "Thread Preview" : "Fork Preview"}`, PALETTE.accent, PALETTE.bold)}  ${paint("·", PALETTE.border)}  ${paint(forkPreview.node.name, PALETTE.ink, PALETTE.bold)} ${paint(`(${forkPreview.node.messageCount}m)`, PALETTE.inkMuted)}` },
 			{ line: `  ${paint("─".repeat(Math.max(4, width - 4)), PALETTE.border)}` },
 		);
+		if (omittedPreviewCount > 0) {
+			rawContentLines.push({ line: `  ${paint(`… ${omittedPreviewCount} earlier checkpoints (press Enter to open full thread)`, PALETTE.inkMuted, PALETTE.italic)}` });
+		}
 	}
 
-	if (allCheckpoints.length === 0 && forkPreview) {
+	if (forkPreview?.loading) {
+		s.transcriptAnchors = [];
+		const previewSummary = forkPreview.node.firstMessage.replace(/\s+/g, " ").trim();
+		if (previewSummary) rawContentLines.push({ line: "" }, { line: `  ${paint(truncateToWidth(previewSummary, Math.max(10, width - 4), "…"), PALETTE.ink)}` });
+		rawContentLines.push({ line: "" }, { line: paint("  Loading preview…", PALETTE.inkMuted, PALETTE.italic) });
+	} else if (allCheckpoints.length === 0 && forkPreview) {
 		s.transcriptAnchors = [];
 		rawContentLines.push({ line: "" }, { line: paint(previewThread ? "  No messages recorded in this thread yet." : "  No messages recorded in this fork yet.", PALETTE.inkMuted) });
 	} else if (allCheckpoints.length === 0) {

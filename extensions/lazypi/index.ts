@@ -10,6 +10,7 @@ import { configureHerdrForLazyPi, HerdrBridge } from "./herdr-bridge.ts";
 import { type AutoCompactionWarningInfo, type HarnessCompactionDropOptions, type HarnessCompactionDropWarning, type HostState, createOverlayHost, detectHarnessCompactionDrop, formatAutoCompactionWarning, formatCwdLabel, getSm } from "./host-overlay.ts";
 import { THINKING_LEVELS, createHostServices, createLazyOrgKanbanTool, maybeHasHandoffTrigger } from "./host-services.ts";
 import { createThreadsController, detectSubagentContextFast } from "./host-threads.ts";
+import { LiveStreamPublisher } from "./live-stream-preview.ts";
 import { loadLazyPiConfig, saveLazyPiConfig } from "./persistence.ts";
 import { PRESET_CONTEXT_MARKER, SubagentPresetStore, extractReferencedPresets, formatPresetContextBlock, toPresetModelOption } from "./presets-store.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
@@ -120,6 +121,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 	const overlay = createOverlayHost(state);
 	const services = createHostServices(state);
 	const threads = createThreadsController(state);
+	const livePublisher = new LiveStreamPublisher();
+	const publishLivePreview = (ctx?: ExtensionContext) => {
+		const sessionPath = getSm(ctx ?? state.lastCtx)?.getSessionFile?.();
+		const latest = state.checkpoints.getLatest();
+		if (sessionPath && latest?.streaming) livePublisher.schedule(sessionPath, latest);
+	};
 
 	const ensureExtensions = async (): Promise<ExtensionsManager> => {
 		if (!state.extensions) {
@@ -602,6 +609,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_tree", async (_e, ctx) => {
+		livePublisher.clear();
 		state.lastCtx = ctx; overlay.resetObservedContextBaseline(false, ctx.sessionManager?.getSessionId?.());
 		restoreSessionState(ctx); state.view?.onCheckpointsChanged(); await refreshAll(ctx);
 	});
@@ -667,6 +675,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 	pi.on("agent_end", async (_e, ctx) => {
 		state.lastCtx = ctx; state.isStreaming = false; state.askUser.clear(); state.checkpoints.onAgentEnd();
+		livePublisher.clear(getSm(ctx)?.getSessionFile?.());
 		overlay.checkHarnessContextCompactionDrop(ctx); state.flushStreamRender(); state.updateZenStatusBar(ctx);
 		void overlay.finalizeTurnGitDiff(ctx); void refreshGitNow(ctx); void threads.refreshThreads(ctx);
 	});
@@ -675,6 +684,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (msg?.role === "user") {
 			const ckpt = state.checkpoints.onUserPrompt(extractPlainMessageText(msg.content));
 			overlay.bindTurnGitBaseline(ckpt.id, state.lastCtx?.cwd); state.view?.onNewTurnStarted(); state.updateZenStatusBar();
+			publishLivePreview();
 		} else if (msg?.role === "custom" && isAgentPingMessage(msg)) {
 			const pingMeta = parseAgentPingMeta(msg);
 			if (pingMeta) {
@@ -683,11 +693,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 				void overlay.captureAgentPingCheckpointDiff(ckpt.id, pingMeta.ping, state.lastCtx);
 				state.view?.onNewTurnStarted(); state.updateZenStatusBar(); state.flushStreamRender();
 			}
-		} else if (msg?.role === "assistant") { state.checkpoints.onAssistantStart(msg.content); state.flushStreamRender(); }
+		} else if (msg?.role === "assistant") { state.checkpoints.onAssistantStart(msg.content); publishLivePreview(); state.flushStreamRender(); }
 	});
 	pi.on("message_update", async (ev) => {
 		const msg = ev.message as unknown as Record<string, unknown>;
-		if (msg?.role === "assistant") { state.checkpoints.onAssistantUpdate(msg.content, ev.assistantMessageEvent as unknown as Record<string, unknown> | undefined); state.scheduleStreamRender(); }
+		if (msg?.role === "assistant") { state.checkpoints.onAssistantUpdate(msg.content, ev.assistantMessageEvent as unknown as Record<string, unknown> | undefined); publishLivePreview(); state.scheduleStreamRender(); }
 	});
 	pi.on("message_end", async (ev) => {
 		const msg = ev.message as unknown as Record<string, unknown>;
@@ -698,6 +708,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			model: typeof msg.model === "string" ? msg.model : state.lastCtx?.model?.id,
 			thinkingLevel: pi.getThinkingLevel(), timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
 		});
+		publishLivePreview();
 		const ct = state.checkpoints.getLastCacheTurnResult();
 		if (ct?.isMiss && ct.breakEvent) state.view?.showToast(`! Cache miss (${Math.round(ct.hitRate * 100)}% hit) · ${ct.breakEvent.detail}`, 5000);
 		state.flushStreamRender();
@@ -709,7 +720,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("tool_execution_start", async (ev) => {
 		const args = (ev.args && typeof ev.args === "object" ? ev.args : {}) as Record<string, unknown>;
 		if (isAskUserQuestionTool(ev.toolName)) state.askUser.onToolStart(ev.toolCallId, args);
-		state.checkpoints.onToolStart(ev.toolCallId, ev.toolName, args); state.scheduleStreamRender();
+		state.checkpoints.onToolStart(ev.toolCallId, ev.toolName, args); publishLivePreview(); state.scheduleStreamRender();
 		const l = ev.toolName.toLowerCase();
 		if (l === "edit" || l === "write" || l === "bash" || l.includes("edit") || l.includes("write")) {
 			overlay.markTurnModifyingTool();
@@ -722,11 +733,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 			threads.ensureArtifactWatcher(state.lastCtx);
 		}
 	});
-	pi.on("tool_execution_update", async (ev) => { state.checkpoints.onToolUpdate(ev.toolCallId, ev.toolName, ev.partialResult); state.scheduleStreamRender(); });
+	pi.on("tool_execution_update", async (ev) => { state.checkpoints.onToolUpdate(ev.toolCallId, ev.toolName, ev.partialResult); publishLivePreview(); state.scheduleStreamRender(); });
 	pi.on("tool_execution_end", async (ev, ctx) => {
 		state.lastCtx = ctx;
 		if (isAskUserQuestionTool(ev.toolName)) state.askUser.onToolEnd(ev.toolCallId);
-		state.checkpoints.onToolEnd(ev.toolCallId, ev.toolName, ev.result, ev.isError); state.scheduleStreamRender();
+		state.checkpoints.onToolEnd(ev.toolCallId, ev.toolName, ev.result, ev.isError); publishLivePreview(ctx); state.scheduleStreamRender();
 		const l = ev.toolName.toLowerCase();
 		if (l === "edit" || l === "write" || l === "bash" || l.includes("edit") || l.includes("write")) {
 			overlay.markTurnModifyingTool();
@@ -756,7 +767,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
-		state.isShutDown = true; shutdownGen++; gitRefreshSeq++;
+		state.isShutDown = true; shutdownGen++; gitRefreshSeq++; livePublisher.clearSync();
 		for (const t of [mountTimer, gitRefreshTimer, streamRenderTimer]) if (t) clearTimeout(t);
 		if (refreshImmediate) clearImmediate(refreshImmediate);
 		mountTimer = gitRefreshTimer = streamRenderTimer = refreshImmediate = undefined;

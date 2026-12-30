@@ -7,6 +7,7 @@ import { CONTEXT_FILE_ITEM_PREFIX, type ContextTreemapItem, type ContextTreemapS
 import { getAllChangedFiles, getCheckpointDiffFiles } from "./diff-view.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
 import { buildSkillDisplayRows, type FilteredExtensionItem, getFilteredExtensions } from "./extensions-pane.ts";
+import { LruCache } from "./fs-utils.ts";
 import type { FuzzyCommandEngine } from "./fuzzy-commands.ts";
 import { TranscriptMarkdownRenderer } from "./markdown.ts";
 import type { ActiveSubmenuBounds } from "./modals.ts";
@@ -42,6 +43,10 @@ export interface WorkspaceCallbacks {
 	onCreateThread?(name: string, options?: { worktree?: boolean; cwd?: string }): void;
 	getForkTree?(): readonly ForkTreeNode[];
 	getForkPreviewCheckpoints?(sessionPath: string, modifiedMs: number): readonly Checkpoint[];
+	getCachedForkPreviewCheckpoints?(sessionPath: string, modifiedMs: number): readonly Checkpoint[] | undefined;
+	getStaleCachedForkPreviewCheckpoints?(sessionPath: string): readonly Checkpoint[] | undefined;
+	loadForkPreviewCheckpointsAsync?(sessionPath: string, modifiedMs: number): Promise<readonly Checkpoint[]>;
+	onPreviewThreadTargetChanged?(sessionPath: string | undefined, isWorking: boolean): void;
 	onSwitchFork?(sessionPath: string): void;
 	onRenameFork?(sessionPath: string, newName: string, isCurrent: boolean): void;
 	onRefreshForks?(): void;
@@ -272,6 +277,12 @@ function createInitialState(options: WorkspaceInitOptions) {
 		cursorBlinkTimer: undefined as ReturnType<typeof setInterval> | undefined,
 		lastCtrlCAt: 0,
 		lastForkPreviewKey: "",
+		forkPreviewRev: 0,
+		previewDebounceTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+		pendingPreviewKey: "",
+		revalidatingPreviewKey: "",
+		lastHoveredWatchSig: "",
+		isDisposed: false,
 		panelRects: [] as PanelContentRect[],
 		lastRenderedScreen: [] as string[],
 		panelSelection: undefined as PanelSelectionState | undefined,
@@ -335,6 +346,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	readonly markdown: TranscriptMarkdownRenderer;
 	readonly transcriptCache = new TranscriptSectionCache();
 	readonly forkPreviewCache = new TranscriptSectionCache();
+	private readonly forkPreviewCaches = new LruCache<string, TranscriptSectionCache>(32);
+	private visibleThreadsCache: {
+		all: readonly ThreadNode[];
+		filter: ThreadFilter;
+		cwd: string | undefined;
+		collapsedKeys: string[];
+		result: ThreadNode[];
+	} | undefined;
 	readonly prompt: PromptInput;
 	readonly taskboardHub: TaskboardHub;
 	readonly hitRegistry = new HitRegistry<HitRegion["action"]>();
@@ -424,13 +443,26 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}));
 	}
 
-	invalidate(): void { this.transcriptCache.clear(); this.s.contextSnapshotDirty = true; this.s.bodyCache = undefined; }
+	invalidate(): void {
+		this.transcriptCache.clear();
+		this.forkPreviewCache.clear();
+		this.forkPreviewCaches.clear();
+		this.visibleThreadsCache = undefined;
+		this.s.contextSnapshotDirty = true;
+		this.s.bodyCache = undefined;
+	}
 	dispose(): void {
+		this.s.isDisposed = true;
 		if (this.s.toastTimer) { clearTimeout(this.s.toastTimer); this.s.toastTimer = undefined; }
 		if (this.s.streamAnimTimer) { clearInterval(this.s.streamAnimTimer); this.s.streamAnimTimer = undefined; }
 		if (this.s.cursorBlinkTimer) { clearInterval(this.s.cursorBlinkTimer); this.s.cursorBlinkTimer = undefined; }
+		if (this.s.previewDebounceTimer) { clearTimeout(this.s.previewDebounceTimer); this.s.previewDebounceTimer = undefined; }
+		this.callbacks.onPreviewThreadTargetChanged?.(undefined, false);
 		this.taskboardHub.dispose();
 		this.transcriptCache.clear();
+		this.forkPreviewCache.clear();
+		this.forkPreviewCaches.clear();
+		this.visibleThreadsCache = undefined;
 		this.s.skillContentCache.clear();
 		this.s.bodyCache = undefined;
 	}
@@ -777,7 +809,21 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	getAllThreads(): readonly ThreadNode[] { return this.callbacks.getThreadTree?.() ?? []; }
 	hasThreadTree(): boolean { return this.getAllThreads().length > 0; }
-	getVisibleThreads(): ThreadNode[] { return getVisibleThreadNodes(this.getAllThreads(), this.s.threadFilter, this.s.collapsedThreadPaths, this.callbacks.getSessionMeta().cwd); }
+	getVisibleThreads(): ThreadNode[] {
+		const all = this.getAllThreads();
+		const filter = this.s.threadFilter;
+		const cwd = this.callbacks.getSessionMeta().cwd;
+		const collapsed = this.s.collapsedThreadPaths;
+		const prev = this.visibleThreadsCache;
+		if (prev && prev.all === all && prev.filter === filter && prev.cwd === cwd && prev.collapsedKeys.length === collapsed.size) {
+			let same = true;
+			for (let i = 0; i < prev.collapsedKeys.length; i++) if (!collapsed.has(prev.collapsedKeys[i]!)) { same = false; break; }
+			if (same) return prev.result;
+		}
+		const result = getVisibleThreadNodes(all, filter, collapsed, cwd);
+		this.visibleThreadsCache = { all, filter, cwd, collapsedKeys: Array.from(collapsed), result };
+		return result;
+	}
 
 	setThreadFilter(next: ThreadFilter): void {
 		const changed = this.s.threadFilter !== next;
@@ -839,22 +885,101 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		return t && t.kind !== "project" && !t.isCurrent && !t.isSynthetic && t.sessionPath ? t : undefined;
 	}
 
-	getActiveForkPreview(): { node: ForkTreeNode; checkpoints: readonly Checkpoint[] } | undefined {
+	notifyForkPreviewUpdated(): void {
+		if (this.s.isDisposed) return;
+		this.s.forkPreviewRev++;
+		this.tui.requestRender();
+	}
+
+	private syncHoveredPreviewWatch(sessionPath: string | undefined, isWorking: boolean): void {
+		const sig = isWorking && sessionPath ? `1:${sessionPath}` : "0";
+		if (this.s.lastHoveredWatchSig === sig) return;
+		this.s.lastHoveredWatchSig = sig;
+		this.callbacks.onPreviewThreadTargetChanged?.(sessionPath, isWorking);
+	}
+
+	private getForkPreviewCache(cacheKey: string): TranscriptSectionCache {
+		let cache = this.forkPreviewCaches.get(cacheKey);
+		if (!cache) {
+			cache = new TranscriptSectionCache();
+			this.forkPreviewCaches.set(cacheKey, cache);
+		}
+		return cache;
+	}
+
+	private triggerAsyncForkPreviewLoad(key: string, sessionPath: string, modifiedMs: number): void {
+		if (this.s.revalidatingPreviewKey === key) return;
+		this.s.revalidatingPreviewKey = key;
+		void this.callbacks.loadForkPreviewCheckpointsAsync?.(sessionPath, modifiedMs).then(() => {
+			if (this.s.revalidatingPreviewKey === key) this.s.revalidatingPreviewKey = "";
+			if (this.s.isDisposed) return;
+			this.s.forkPreviewRev++;
+			if (this.s.lastForkPreviewKey === key) this.tui.requestRender();
+		});
+	}
+
+	private scheduleAsyncForkPreviewLoad(key: string, sessionPath: string, modifiedMs: number): void {
+		if (this.s.pendingPreviewKey === key && this.s.previewDebounceTimer) return;
+		if (this.s.previewDebounceTimer) { clearTimeout(this.s.previewDebounceTimer); this.s.previewDebounceTimer = undefined; }
+		this.s.pendingPreviewKey = key;
+		this.s.previewDebounceTimer = setTimeout(() => {
+			this.s.previewDebounceTimer = undefined;
+			if (this.s.isDisposed || this.s.lastForkPreviewKey !== key) return;
+			this.triggerAsyncForkPreviewLoad(key, sessionPath, modifiedMs);
+		}, 120);
+		this.s.previewDebounceTimer.unref?.();
+	}
+
+	private resolvePreviewCheckpoints(key: string, sessionPath: string, modifiedMs: number): { checkpoints: readonly Checkpoint[]; loading: boolean } {
+		if (this.callbacks.loadForkPreviewCheckpointsAsync) {
+			const cached = this.callbacks.getCachedForkPreviewCheckpoints?.(sessionPath, modifiedMs);
+			if (cached !== undefined) {
+				if (this.s.previewDebounceTimer && this.s.pendingPreviewKey !== key) {
+					clearTimeout(this.s.previewDebounceTimer);
+					this.s.previewDebounceTimer = undefined;
+					this.s.pendingPreviewKey = "";
+				}
+				return { checkpoints: cached, loading: false };
+			}
+			const stale = this.callbacks.getStaleCachedForkPreviewCheckpoints?.(sessionPath);
+			if (stale !== undefined) {
+				if (this.s.previewDebounceTimer) {
+					clearTimeout(this.s.previewDebounceTimer);
+					this.s.previewDebounceTimer = undefined;
+					this.s.pendingPreviewKey = "";
+				}
+				this.triggerAsyncForkPreviewLoad(key, sessionPath, modifiedMs);
+				return { checkpoints: stale, loading: false };
+			}
+			this.scheduleAsyncForkPreviewLoad(key, sessionPath, modifiedMs);
+			return { checkpoints: [], loading: true };
+		}
+		return { checkpoints: this.callbacks.getForkPreviewCheckpoints?.(sessionPath, modifiedMs) ?? [], loading: false };
+	}
+
+	getActiveForkPreview(): { node: ForkTreeNode; checkpoints: readonly Checkpoint[]; loading?: boolean; cache?: TranscriptSectionCache } | undefined {
 		const t = this.getFocusedPreviewThread();
 		if (t) {
 			const key = `thread:${t.sessionPath}:${t.modifiedMs}`;
-			if (this.s.lastForkPreviewKey !== key) { this.s.lastForkPreviewKey = key; this.forkPreviewCache.clear(); }
+			this.s.lastForkPreviewKey = key;
+			this.syncHoveredPreviewWatch(t.sessionPath, t.status === "working");
+			const resolved = this.resolvePreviewCheckpoints(key, t.sessionPath, t.modifiedMs);
 			return {
 				node: { path: t.sessionPath, id: t.id, name: t.name, explicitName: t.explicitName, parentSessionPath: t.parentSessionPath, createdMs: t.createdMs, modifiedMs: t.modifiedMs, messageCount: t.messageCount, firstMessage: t.summary ?? "", depth: t.depth, prefix: t.prefix, isCurrent: t.isCurrent, isSynthetic: t.isSynthetic },
-				checkpoints: this.callbacks.getForkPreviewCheckpoints?.(t.sessionPath, t.modifiedMs) ?? [],
+				checkpoints: resolved.checkpoints,
+				loading: resolved.loading,
+				cache: this.getForkPreviewCache(`thread:${t.sessionPath}`),
 			};
 		}
+		this.syncHoveredPreviewWatch(undefined, false);
 		if (this.s.ckptFilter !== "forks") return undefined;
 		const node = (this.callbacks.getForkTree?.() ?? [])[this.s.forkCursor];
 		if (!node || node.isCurrent) return undefined;
 		const key = `${node.path}:${node.modifiedMs}`;
-		if (this.s.lastForkPreviewKey !== key) { this.s.lastForkPreviewKey = key; this.forkPreviewCache.clear(); }
-		return { node, checkpoints: node.isSynthetic || !node.path ? [] : (this.callbacks.getForkPreviewCheckpoints?.(node.path, node.modifiedMs) ?? []) };
+		this.s.lastForkPreviewKey = key;
+		if (node.isSynthetic || !node.path) return { node, checkpoints: [], loading: false, cache: this.getForkPreviewCache(`fork:${node.path}`) };
+		const resolved = this.resolvePreviewCheckpoints(key, node.path, node.modifiedMs);
+		return { node, checkpoints: resolved.checkpoints, loading: resolved.loading, cache: this.getForkPreviewCache(`fork:${node.path}`) };
 	}
 
 	syncCheckpointFromTranscriptScroll(): void {
