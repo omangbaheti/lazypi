@@ -77,3 +77,19 @@
   :SOURCE: extensions/lazypi/workspace-view.ts:4670-4725
   :END:
   Both the 3-column and 2-column layout branches compute `filteredExt` identically before rendering side rails and the right rail. Hoist the shared calculation above the layout branch.
+
+* TODO [#C] Re-introduce Workflows (DAG templates, iteration loops, visual graph, Herdr execution) :feature:workflows:
+  :PROPERTIES:
+  :REMOVED_IN: 0df7808
+  :PRIOR_COMMIT: 494141a
+  :MODULES: extensions/lazypi/workflows.ts, extensions/lazypi/workflows-view.ts, extensions/lazypi/workflows-runtime.ts, extensions/lazypi/workflow-graph.ts, tests/workflows.test.ts
+  :END:
+  Removed visual workflow graph, template editor, autonomous iteration loops, Herdr pane workflow execution, `workflow://` thread nodes, and `/workflows` modal/slash command to simplify the workspace. If revived, pass an explicit `omitPrompt` option to `buildPiArgsForPreset` instead of slicing the last argv element.
+
+* TODO [#C] Re-introduce Remote Herdr session management over SSH :feature:remote:
+  :PROPERTIES:
+  :REMOVED_IN: 0df7808
+  :PRIOR_COMMIT: 494141a
+  :MODULES: extensions/lazypi/remote-herdr.ts, tests/remote-herdr.test.ts
+  :END:
+  Removed remote Herdr host polling (`~/.pi/agent/lazypi/remote-hosts.json`), SSH attach/spawn/steer session controls, remote thread nodes, and the `/remote` modal and view-switcher entry while keeping local Herdr pane management intact.
