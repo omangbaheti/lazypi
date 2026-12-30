@@ -1,142 +1,102 @@
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, type Dirent, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import { fuzzyMatch } from "@earendil-works/pi-tui";
+import { readJsonFile, writeJsonAtomic } from "./fs-utils.ts";
 import type { HerdrPaneSnapshot, HerdrSnapshot } from "./herdr-bridge.ts";
 import { resolveAgentDir } from "./persistence.ts";
 import { normalizeLineEndings, normalizeWslPath, stripUtf8Bom } from "./terminal.ts";
+import { cleanSingleLine } from "./text-utils.ts";
 import type { ThreadFilter, ThreadKind, ThreadNode, ThreadStatus } from "./types.ts";
 
 export interface ResolvedThreadRecord {
-	resolvedAt: number;
-	name?: string;
-	kind?: ThreadKind;
-	parentSessionPath?: string;
-	worktreeBranch?: string;
-	worktreePath?: string;
-	summary?: string;
+	resolvedAt: number; name?: string; kind?: ThreadKind; parentSessionPath?: string;
+	worktreeBranch?: string; worktreePath?: string; summary?: string;
 }
-
 export interface ThreadMetadataRecord {
-	name?: string;
-	kind?: ThreadKind;
-	parentSessionPath?: string;
-	sourceCheckpointId?: string;
-	worktreeBranch?: string;
-	worktreePath?: string;
-	model?: string;
+	name?: string; kind?: ThreadKind; parentSessionPath?: string; sourceCheckpointId?: string;
+	worktreeBranch?: string; worktreePath?: string; model?: string;
 }
-
 export interface ThreadUiSyncState {
-	/** Previous thread sessionPath so gl jumps straight back across Herdr panes */
-	lastVisitedPath?: string;
-	/** Target thread sessionPath receiving focus */
-	targetSessionPath?: string;
-	/** Target Herdr pane_id receiving focus (used when delegating [1] to the tab leader) */
-	targetPaneId?: string;
-	/** Focused LazyPi pane at handoff time */
+	lastVisitedPath?: string; targetSessionPath?: string; targetPaneId?: string;
 	activeFocus?: "session" | "checkpoints" | "extensions" | "output" | "prompt";
-	/** Explicit handoff intent so Enter activation never accidentally keeps [1] focused */
-	sourceAction?: "activate" | "focus-threads";
-	/** Global vs Project vs History filter in [1] Threads */
-	threadFilter?: ThreadFilter;
-	/** Collapsed project / parent thread keys */
-	collapsedPaths?: string[];
-	/** Sidebar width ratio so middle rail stays rock-solid across panes */
-	sidebarWidthRatio?: number;
-	/** Threads column width ratio */
-	threadsWidthRatio?: number;
-	/** Zen mode flag */
-	zenMode?: boolean;
-	/** Handoff epoch ms */
-	handedOffAt: number;
+	sourceAction?: "activate" | "focus-threads"; threadFilter?: ThreadFilter; collapsedPaths?: string[];
+	sidebarWidthRatio?: number; threadsWidthRatio?: number; zenMode?: boolean; handedOffAt: number;
 }
-
 export interface PendingThreadPrompt {
-	id: string;
-	targetSessionPath: string;
-	text: string;
-	mode: "prompt" | "steer" | "followUp";
-	createdAt: number;
+	id: string; targetSessionPath: string; text: string; mode: "prompt" | "steer" | "followUp"; createdAt: number;
 }
-
 export interface PersistedThreadStore {
-	version: 1;
-	resolved: Record<string, ResolvedThreadRecord>;
-	metadata: Record<string, ThreadMetadataRecord>;
-	uiSync?: ThreadUiSyncState;
-	pendingPrompt?: PendingThreadPrompt;
+	version: 1; resolved: Record<string, ResolvedThreadRecord>; metadata: Record<string, ThreadMetadataRecord>;
+	uiSync?: ThreadUiSyncState; pendingPrompt?: PendingThreadPrompt;
+}
+export interface DiscoveredSubagentLink {
+	parentSessionPath: string; sessionPath: string; name: string; model?: string;
+	status: "working" | "done" | "error" | "cancelled"; worktreeBranch?: string; worktreePath?: string;
+	createdMs: number; modifiedMs: number; summary?: string;
 }
 
-export interface DiscoveredSubagentLink {
-	parentSessionPath: string;
-	sessionPath: string;
-	name: string;
-	model?: string;
-	status: "working" | "done" | "error" | "cancelled";
-	worktreeBranch?: string;
-	worktreePath?: string;
-	createdMs: number;
-	modifiedMs: number;
-	summary?: string;
-}
+type Obj = Record<string, unknown>;
+const isPlainObj = (v: unknown): v is Obj => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const isObj = (v: unknown): v is Obj => Boolean(v) && typeof v === "object";
+const trimStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const optNum = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
+const optBool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
+const normOpt = (p: unknown): string | undefined => (typeof p === "string" && p ? normalizeThreadPath(p) : undefined);
+const toMs = (d: Date | number): number => (d instanceof Date ? d.getTime() : Number(d) || 0);
+const parseAnyTs = (raw: unknown): number =>
+	typeof raw === "number" && Number.isFinite(raw) ? raw : typeof raw === "string" && !Number.isNaN(Date.parse(raw)) ? Date.parse(raw) : Date.now();
+const trimSlashes = (p: string): string => normalizeWslPath(p).replace(/\/+$/, "") || "/";
+const expandTilde = (raw: string, home: string): string =>
+	raw === "~" ? home : raw.startsWith("~/") || raw.startsWith("~\\") ? join(home, raw.slice(2)) : normalizeWslPath(raw);
+const treePrefix = (depth: number, anc: boolean[], isLast: boolean): string =>
+	depth > 0 ? anc.map((m) => (m ? "│ " : "  ")).join("") + (isLast ? "└─" : "├─") : "";
+const safeStat = (p: string) => { try { return statSync(p); } catch { return null; } };
+const isDirEntry = (parentDir: string, entry: Dirent): boolean =>
+	entry.isDirectory() || (entry.isSymbolicLink() && Boolean(safeStat(join(parentDir, entry.name))?.isDirectory()));
+const modelFromDetails = (details: Obj | undefined): string | undefined =>
+	typeof details?.model === "string"
+		? details.model
+		: typeof (details?.runtimePlan as { model?: unknown } | undefined)?.model === "string"
+			? String((details!.runtimePlan as { model: string }).model)
+			: undefined;
 
 export function normalizeThreadPath(p: string | undefined): string {
 	if (!p) return "";
 	const wsl = normalizeWslPath(p);
 	try {
 		const resolved = resolve(wsl);
-		if (process.platform === "win32" && /^[a-z]:[\\/]/.test(resolved)) {
-			return resolved[0]!.toUpperCase() + resolved.slice(1);
-		}
-		return resolved;
+		return process.platform === "win32" && /^[a-z]:[\\/]/.test(resolved) ? resolved[0]!.toUpperCase() + resolved.slice(1) : resolved;
 	} catch {
 		return wsl;
 	}
 }
 
-export function normalizeThreadFilter(raw: unknown): ThreadFilter {
-	if (raw === "project" || raw === "history" || raw === "global") return raw;
-	return "global";
-}
+export const normalizeThreadFilter = (raw: unknown): ThreadFilter =>
+	raw === "project" || raw === "history" || raw === "global" ? raw : "global";
 
 export function normalizeCollapseKey(p: string | undefined): string {
 	if (!p) return "";
-	if (p.startsWith("history:project:")) {
-		const root = normalizeThreadPath(p.slice("history:project:".length));
-		return root ? `history:project:${root}` : "";
-	}
-	if (p.startsWith("project:")) {
-		const root = normalizeThreadPath(p.slice("project:".length));
-		return root ? `project:${root}` : "";
+	for (const prefix of ["history:project:", "project:"]) {
+		if (p.startsWith(prefix)) {
+			const root = normalizeThreadPath(p.slice(prefix.length));
+			return root ? `${prefix}${root}` : "";
+		}
 	}
 	return normalizeThreadPath(p);
 }
 
 const projectRootCache = new Map<string, string>();
 const HERDR_WORKTREES_RE = /[\\/]\.herdr(?:-worktrees|[\\/]worktrees)[\\/]/;
+const HERDR_WT_GROUP_RE = /^(.*[\\/]\.herdr(?:-worktrees|[\\/]worktrees)[\\/]([^\\/]+))(?:[\\/].*)?$/;
 
-/**
- * Resolves a thread's working directory to its canonical project root.
- * Git worktrees (`.worktrees/<branch>`, `.herdr-worktrees/<repo>/<branch>`,
- * `.herdr/worktrees/<repo>/<branch>`, or any directory whose `.git` file points
- * to `<repo>/.git/worktrees/...`) are grouped back under their main repository root.
- */
-export function resolveProjectRoot(
-	cwd: string | undefined,
-	knownRoots?: ReadonlySet<string>,
-): string {
+export function resolveProjectRoot(cwd: string | undefined, knownRoots?: ReadonlySet<string>): string {
 	const norm = normalizeThreadPath(cwd);
 	if (!norm) return "";
-
-	// Fast pattern: <repo>/.worktrees/<name>
 	const wtMatch = /[\\/]\.worktrees[\\/]/.exec(norm);
-	if (wtMatch && wtMatch.index > 0) {
-		return norm.slice(0, wtMatch.index);
-	}
+	if (wtMatch && wtMatch.index > 0) return norm.slice(0, wtMatch.index);
 
-	// Check cached .git worktree resolution
 	const cached = projectRootCache.get(norm);
 	if (cached !== undefined) {
 		if (cached !== norm) return cached;
@@ -145,166 +105,86 @@ export function resolveProjectRoot(
 		try {
 			const dotGit = join(norm, ".git");
 			if (existsSync(dotGit) && statSync(dotGit).isFile()) {
-				const rawGit = readFileSync(dotGit, "utf8");
-				const match = /^gitdir:\s*(.+)$/m.exec(rawGit);
+				const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
 				if (match?.[1]) {
 					const gitDir = resolve(norm, match[1].trim());
 					const wtGitMatch = /[\\/]\.git[\\/]worktrees[\\/]/.exec(gitDir);
-					if (wtGitMatch && wtGitMatch.index > 0) {
-						resolvedRoot = normalizeThreadPath(gitDir.slice(0, wtGitMatch.index));
-					}
+					if (wtGitMatch && wtGitMatch.index > 0) resolvedRoot = normalizeThreadPath(gitDir.slice(0, wtGitMatch.index));
 				}
 			}
-		} catch {
-			// ignore unreadable .git file
-		}
+		} catch {}
 		projectRootCache.set(norm, resolvedRoot);
 		if (resolvedRoot !== norm) return resolvedRoot;
 	}
 
-	// Fallback for deleted Herdr worktrees: .../.herdr/worktrees/<repoName>/<branch> or .../.herdr-worktrees/<repoName>/<branch>
-	const herdrWtMatch = /^(.*[\\/]\.herdr(?:-worktrees|[\\/]worktrees)[\\/]([^\\/]+))(?:[\\/].*)?$/.exec(norm);
-	if (herdrWtMatch) {
-		const repoName = herdrWtMatch[2]!;
+	const herdrMatch = HERDR_WT_GROUP_RE.exec(norm);
+	if (herdrMatch) {
+		const repoName = herdrMatch[2]!;
 		if (knownRoots) {
 			for (const candidate of knownRoots) {
-				if (HERDR_WORKTREES_RE.test(candidate)) continue;
-				if (basename(candidate) === repoName) return candidate;
+				if (!HERDR_WORKTREES_RE.test(candidate) && basename(candidate) === repoName) return candidate;
 			}
 		}
-		return herdrWtMatch[1]!;
+		return herdrMatch[1]!;
 	}
-
 	return norm;
 }
 
-export function buildProjectDisplayNames(
-	projectRoots: Iterable<string>,
-	home = homedir(),
-): Map<string, string> {
+const pushTo = <K, V>(map: Map<K, V[]>, key: K, val: V): void => {
+	const b = map.get(key);
+	if (b) b.push(val);
+	else map.set(key, [val]);
+};
+
+export function buildProjectDisplayNames(projectRoots: Iterable<string>, home = homedir()): Map<string, string> {
 	const normHome = normalizeThreadPath(home);
-	const unique = Array.from(new Set(Array.from(projectRoots).filter(Boolean)));
 	const byBase = new Map<string, string[]>();
-	const baseLabelFor = (root: string): string => {
-		if (normHome && root === normHome) return "~";
-		const herdrMatch = /[\\/]\.herdr(?:-worktrees|[\\/]worktrees)[\\/]([^\\/]+)$/.exec(root);
-		if (herdrMatch?.[1]) return herdrMatch[1];
-		return basename(root) || root;
-	};
-	for (const root of unique) {
-		const base = baseLabelFor(root);
-		const bucket = byBase.get(base) ?? [];
-		bucket.push(root);
-		byBase.set(base, bucket);
+	for (const root of new Set(Array.from(projectRoots).filter(Boolean))) {
+		const hm = /[\\/]\.herdr(?:-worktrees|[\\/]worktrees)[\\/]([^\\/]+)$/.exec(root);
+		const base = normHome && root === normHome ? "~" : hm?.[1] || basename(root) || root;
+		pushTo(byBase, base, root);
 	}
 	const out = new Map<string, string>();
-	for (const [base, roots] of byBase.entries()) {
-		if (roots.length === 1) {
-			out.set(roots[0]!, base);
-			continue;
-		}
-		const byParentBase = new Map<string, string[]>();
+	for (const [base, roots] of byBase) {
+		if (roots.length === 1) { out.set(roots[0]!, base); continue; }
+		const byParent = new Map<string, string[]>();
 		for (const root of roots) {
 			const parentName = basename(dirname(root));
-			const lbl = parentName ? `${parentName}/${base}` : formatDisplayDir(root, home);
-			const b = byParentBase.get(lbl) ?? [];
-			b.push(root);
-			byParentBase.set(lbl, b);
+			pushTo(byParent, parentName ? `${parentName}/${base}` : formatDisplayDir(root, home), root);
 		}
-		for (const [lbl, list] of byParentBase.entries()) {
-			if (list.length === 1) {
-				out.set(list[0]!, lbl);
-			} else {
-				for (const root of list) {
-					out.set(root, formatDisplayDir(root, home));
-				}
-			}
+		for (const [lbl, list] of byParent) {
+			for (const root of list) out.set(root, list.length === 1 ? lbl : formatDisplayDir(root, home));
 		}
 	}
 	return out;
 }
 
-export function resolveThreadsStorePath(agentDir = resolveAgentDir()): string {
-	return join(agentDir, "lazypi-threads.json");
-}
-
-export function emptyThreadStore(): PersistedThreadStore {
-	return { version: 1, resolved: {}, metadata: {} };
-}
+export const resolveThreadsStorePath = (agentDir = resolveAgentDir()): string => join(agentDir, "lazypi-threads.json");
+export const emptyThreadStore = (): PersistedThreadStore => ({ version: 1, resolved: {}, metadata: {} });
 
 export function loadThreadStore(storePath = resolveThreadsStorePath()): PersistedThreadStore {
-	if (!existsSync(storePath)) return emptyThreadStore();
+	const raw = readJsonFile<Partial<PersistedThreadStore> | null>(storePath, null);
+	if (!raw || typeof raw !== "object") return emptyThreadStore();
 	try {
-		const raw = JSON.parse(stripUtf8Bom(readFileSync(storePath, "utf8"))) as Partial<PersistedThreadStore>;
-		const rawSync = raw.uiSync as Partial<ThreadUiSyncState> | undefined;
-		const uiSync: ThreadUiSyncState | undefined =
-			rawSync && typeof rawSync === "object" && typeof rawSync.handedOffAt === "number"
-				? {
-						lastVisitedPath: rawSync.lastVisitedPath ? normalizeThreadPath(rawSync.lastVisitedPath) : undefined,
-						targetSessionPath: rawSync.targetSessionPath ? normalizeThreadPath(rawSync.targetSessionPath) : undefined,
-						targetPaneId: typeof rawSync.targetPaneId === "string" && rawSync.targetPaneId.trim() ? rawSync.targetPaneId.trim() : undefined,
-						activeFocus: rawSync.activeFocus,
-						sourceAction:
-							rawSync.sourceAction === "activate" || rawSync.sourceAction === "focus-threads"
-								? rawSync.sourceAction
-								: undefined,
-						threadFilter: normalizeThreadFilter(rawSync.threadFilter),
-						collapsedPaths: Array.isArray(rawSync.collapsedPaths)
-							? rawSync.collapsedPaths.map((p) => normalizeCollapseKey(String(p))).filter(Boolean)
-							: undefined,
-						sidebarWidthRatio: typeof rawSync.sidebarWidthRatio === "number" ? rawSync.sidebarWidthRatio : undefined,
-						threadsWidthRatio: typeof rawSync.threadsWidthRatio === "number" ? rawSync.threadsWidthRatio : undefined,
-						zenMode: typeof rawSync.zenMode === "boolean" ? rawSync.zenMode : undefined,
-						handedOffAt: rawSync.handedOffAt,
-					}
-				: undefined;
-		const rawPending = raw.pendingPrompt as Partial<PendingThreadPrompt> | undefined;
+		const rs = isObj(raw.uiSync) ? (raw.uiSync as Partial<ThreadUiSyncState>) : undefined;
+		const uiSync: ThreadUiSyncState | undefined = rs && typeof rs.handedOffAt === "number" ? {
+			lastVisitedPath: normOpt(rs.lastVisitedPath), targetSessionPath: normOpt(rs.targetSessionPath), targetPaneId: trimStr(rs.targetPaneId),
+			activeFocus: rs.activeFocus, sourceAction: rs.sourceAction === "activate" || rs.sourceAction === "focus-threads" ? rs.sourceAction : undefined,
+			threadFilter: normalizeThreadFilter(rs.threadFilter),
+			collapsedPaths: Array.isArray(rs.collapsedPaths) ? rs.collapsedPaths.map((p) => normalizeCollapseKey(String(p))).filter(Boolean) : undefined,
+			sidebarWidthRatio: optNum(rs.sidebarWidthRatio), threadsWidthRatio: optNum(rs.threadsWidthRatio), zenMode: optBool(rs.zenMode), handedOffAt: rs.handedOffAt,
+		} : undefined;
+		const rp = isObj(raw.pendingPrompt) ? (raw.pendingPrompt as Partial<PendingThreadPrompt>) : undefined;
 		const pendingPrompt: PendingThreadPrompt | undefined =
-			rawPending &&
-			typeof rawPending === "object" &&
-			typeof rawPending.id === "string" &&
-			typeof rawPending.targetSessionPath === "string" &&
-			typeof rawPending.text === "string" &&
-			typeof rawPending.createdAt === "number"
-				? {
-						id: rawPending.id,
-						targetSessionPath: normalizeThreadPath(rawPending.targetSessionPath),
-						text: rawPending.text,
-						mode:
-							rawPending.mode === "steer" || rawPending.mode === "followUp"
-								? rawPending.mode
-								: "prompt",
-						createdAt: rawPending.createdAt,
-					}
+			rp && typeof rp.id === "string" && typeof rp.targetSessionPath === "string" && typeof rp.text === "string" && typeof rp.createdAt === "number"
+				? { id: rp.id, targetSessionPath: normalizeThreadPath(rp.targetSessionPath), text: rp.text, mode: rp.mode === "steer" || rp.mode === "followUp" ? rp.mode : "prompt", createdAt: rp.createdAt }
 				: undefined;
-		return {
-			version: 1,
-			resolved:
-				raw.resolved && typeof raw.resolved === "object" && !Array.isArray(raw.resolved)
-					? { ...raw.resolved }
-					: {},
-			metadata:
-				raw.metadata && typeof raw.metadata === "object" && !Array.isArray(raw.metadata)
-					? { ...raw.metadata }
-					: {},
-			...(uiSync ? { uiSync } : {}),
-			...(pendingPrompt ? { pendingPrompt } : {}),
-		};
-	} catch {
-		return emptyThreadStore();
-	}
+		return { version: 1, resolved: isPlainObj(raw.resolved) ? { ...raw.resolved } : {}, metadata: isPlainObj(raw.metadata) ? { ...raw.metadata } : {}, ...(uiSync ? { uiSync } : {}), ...(pendingPrompt ? { pendingPrompt } : {}) };
+	} catch { return emptyThreadStore(); }
 }
 
-export function saveThreadStore(
-	store: PersistedThreadStore,
-	storePath = resolveThreadsStorePath(),
-): void {
-	try {
-		mkdirSync(dirname(storePath), { recursive: true });
-		writeFileSync(storePath, `${JSON.stringify(store, null, 2)}\n`, "utf8");
-	} catch {
-		// ignore persistence errors
-	}
+export function saveThreadStore(store: PersistedThreadStore, storePath = resolveThreadsStorePath()): void {
+	writeJsonAtomic(storePath, store);
 }
 
 export function markThreadResolved(
@@ -315,22 +195,12 @@ export function markThreadResolved(
 ): PersistedThreadStore {
 	const key = normalizeThreadPath(sessionPath);
 	if (!key) return store;
-	store.resolved[key] = {
-		...info,
-		parentSessionPath: info.parentSessionPath
-			? normalizeThreadPath(info.parentSessionPath)
-			: undefined,
-		resolvedAt: Date.now(),
-	};
+	store.resolved[key] = { ...info, parentSessionPath: normOpt(info.parentSessionPath), resolvedAt: Date.now() };
 	if (storePath) saveThreadStore(store, storePath);
 	return store;
 }
 
-export function markThreadUnresolved(
-	store: PersistedThreadStore,
-	sessionPath: string,
-	storePath?: string,
-): PersistedThreadStore {
+export function markThreadUnresolved(store: PersistedThreadStore, sessionPath: string, storePath?: string): PersistedThreadStore {
 	const key = normalizeThreadPath(sessionPath);
 	if (!key) return store;
 	delete store.resolved[key];
@@ -338,45 +208,27 @@ export function markThreadUnresolved(
 	return store;
 }
 
-export function writeThreadUiSync(
-	store: PersistedThreadStore,
-	sync: ThreadUiSyncState,
-	storePath = resolveThreadsStorePath(),
-): void {
+export function writeThreadUiSync(store: PersistedThreadStore, sync: ThreadUiSyncState, storePath = resolveThreadsStorePath()): void {
 	store.uiSync = {
 		...sync,
-		lastVisitedPath: sync.lastVisitedPath ? normalizeThreadPath(sync.lastVisitedPath) : undefined,
-		targetSessionPath: sync.targetSessionPath ? normalizeThreadPath(sync.targetSessionPath) : undefined,
-		targetPaneId: sync.targetPaneId?.trim() || undefined,
+		lastVisitedPath: normOpt(sync.lastVisitedPath),
+		targetSessionPath: normOpt(sync.targetSessionPath),
+		targetPaneId: trimStr(sync.targetPaneId),
 		threadFilter: sync.threadFilter ? normalizeThreadFilter(sync.threadFilter) : undefined,
 		collapsedPaths: sync.collapsedPaths?.map((p) => normalizeCollapseKey(p)).filter(Boolean),
 	};
 	saveThreadStore(store, storePath);
 }
 
-export function readThreadUiSync(
-	storePath = resolveThreadsStorePath(),
-): ThreadUiSyncState | undefined {
-	return loadThreadStore(storePath).uiSync;
-}
+export const readThreadUiSync = (storePath = resolveThreadsStorePath()): ThreadUiSyncState | undefined =>
+	loadThreadStore(storePath).uiSync;
 
-export function writePendingThreadPrompt(
-	store: PersistedThreadStore,
-	prompt: PendingThreadPrompt,
-	storePath = resolveThreadsStorePath(),
-): void {
-	store.pendingPrompt = {
-		...prompt,
-		targetSessionPath: normalizeThreadPath(prompt.targetSessionPath),
-	};
+export function writePendingThreadPrompt(store: PersistedThreadStore, prompt: PendingThreadPrompt, storePath = resolveThreadsStorePath()): void {
+	store.pendingPrompt = { ...prompt, targetSessionPath: normalizeThreadPath(prompt.targetSessionPath) };
 	saveThreadStore(store, storePath);
 }
 
-export function consumePendingThreadPrompt(
-	currentSessionPath: string | undefined,
-	storePath = resolveThreadsStorePath(),
-	maxAgeMs = 25_000,
-): PendingThreadPrompt | undefined {
+export function consumePendingThreadPrompt(currentSessionPath: string | undefined, storePath = resolveThreadsStorePath(), maxAgeMs = 25_000): PendingThreadPrompt | undefined {
 	const curNorm = normalizeThreadPath(currentSessionPath);
 	if (!curNorm) return undefined;
 	const store = loadThreadStore(storePath);
@@ -393,114 +245,50 @@ export function consumePendingThreadPrompt(
 	return pending;
 }
 
-export function upsertThreadMetadata(
-	store: PersistedThreadStore,
-	sessionPath: string,
-	patch: ThreadMetadataRecord,
-	storePath?: string,
-): PersistedThreadStore {
+export function upsertThreadMetadata(store: PersistedThreadStore, sessionPath: string, patch: ThreadMetadataRecord, storePath?: string): PersistedThreadStore {
 	const key = normalizeThreadPath(sessionPath);
 	if (!key) return store;
-	store.metadata[key] = {
-		...(store.metadata[key] ?? {}),
-		...patch,
-		parentSessionPath: patch.parentSessionPath
-			? normalizeThreadPath(patch.parentSessionPath)
-			: store.metadata[key]?.parentSessionPath,
-	};
+	store.metadata[key] = { ...store.metadata[key], ...patch, parentSessionPath: normOpt(patch.parentSessionPath) ?? store.metadata[key]?.parentSessionPath };
 	if (storePath) saveThreadStore(store, storePath);
 	return store;
 }
 
-/**
- * Extracts subagent child links from Pi session entries (both toolResult launches
- * and custom_message subagent_result outcomes) so auto-exited lightweight subagents
- * stay nested under their parent thread with full read-only history.
- */
-export function extractSubagentLinksFromEntries(
-	parentSessionPath: string,
-	entries: readonly Record<string, unknown>[],
-): DiscoveredSubagentLink[] {
+const isSubagentTool = (name: unknown): boolean => name === "subagent" || name === "subagent_resume";
+
+export function extractSubagentLinksFromEntries(parentSessionPath: string, entries: readonly Obj[]): DiscoveredSubagentLink[] {
 	const parentNorm = normalizeThreadPath(parentSessionPath);
 	if (!parentNorm) return [];
-
 	const worktreeByCallId = new Map<string, string>();
 	const byChildPath = new Map<string, DiscoveredSubagentLink>();
 	const byName = new Map<string, DiscoveredSubagentLink>();
 
-	const parseTs = (raw: unknown): number => {
-		if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-		if (typeof raw === "string") {
-			const parsed = Date.parse(raw);
-			if (!Number.isNaN(parsed)) return parsed;
-		}
-		return Date.now();
-	};
-
 	for (const entry of entries) {
-		const ts = parseTs(entry.timestamp);
-		if (entry.type === "message" && entry.message && typeof entry.message === "object") {
-			const msg = entry.message as Record<string, unknown>;
+		const ts = parseAnyTs(entry.timestamp);
+		if (entry.type === "message" && isObj(entry.message)) {
+			const msg = entry.message;
 			if (msg.role === "assistant" && Array.isArray(msg.content)) {
 				for (const block of msg.content) {
-					if (!block || typeof block !== "object") continue;
-					const b = block as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
-					if (
-						b.type === "toolCall" &&
-						(b.name === "subagent" || b.name === "subagent_resume") &&
-						typeof b.id === "string"
-					) {
-						const args = b.arguments as { worktree?: { branch?: unknown } } | undefined;
-						if (typeof args?.worktree?.branch === "string" && args.worktree.branch.trim()) {
-							worktreeByCallId.set(b.id, args.worktree.branch.trim());
-						}
-					}
+					if (!isObj(block) || block.type !== "toolCall" || !isSubagentTool(block.name) || typeof block.id !== "string") continue;
+					const branch = trimStr((block.arguments as { worktree?: { branch?: unknown } } | undefined)?.worktree?.branch);
+					if (branch) worktreeByCallId.set(block.id, branch);
 				}
-			} else if (
-				msg.role === "toolResult" &&
-				(msg.toolName === "subagent" || msg.toolName === "subagent_resume")
-			) {
-				const details = msg.details as Record<string, unknown> | undefined;
-				const rawSessionFile =
-					typeof details?.sessionFile === "string" ? details.sessionFile : undefined;
-				if (!rawSessionFile) continue;
-				const childNorm = normalizeThreadPath(rawSessionFile);
+			} else if (msg.role === "toolResult" && isSubagentTool(msg.toolName)) {
+				const details = isObj(msg.details) ? msg.details : undefined;
+				const childNorm = normOpt(details?.sessionFile);
 				if (!childNorm) continue;
-				const name =
-					(typeof details?.name === "string" && details.name.trim()) ||
-					basename(childNorm, ".jsonl") ||
-					"subagent";
+				const name = trimStr(details?.name) || basename(childNorm, ".jsonl") || "subagent";
 				const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
-				const model =
-					typeof details?.model === "string"
-						? details.model
-						: typeof (details?.runtimePlan as { model?: unknown } | undefined)?.model === "string"
-							? String((details?.runtimePlan as { model: string }).model)
-							: undefined;
-				const worktreeBranch =
-					worktreeByCallId.get(callId) ??
-					(typeof (details?.worktree as { branch?: unknown } | undefined)?.branch === "string"
-						? String((details?.worktree as { branch: string }).branch)
-						: undefined);
-				const worktreePath =
-					typeof details?.worktreePath === "string"
-						? normalizeThreadPath(details.worktreePath)
-						: typeof (details?.worktree as { path?: unknown } | undefined)?.path === "string"
-							? normalizeThreadPath(String((details?.worktree as { path: string }).path))
-							: undefined;
+				const wt = isObj(details?.worktree) ? details.worktree : undefined;
+				const worktreeBranch = worktreeByCallId.get(callId) ?? (typeof wt?.branch === "string" ? wt.branch : undefined);
+				const worktreePath = normOpt(details?.worktreePath) ?? normOpt(wt?.path);
 				const isErr = msg.isError === true || Boolean(details?.error);
-				const hasExitCode = typeof details?.exitCode === "number";
-				const initialStatus: DiscoveredSubagentLink["status"] = isErr
-					? "error"
-					: hasExitCode
-						? (details!.exitCode === 0 ? "done" : "error")
-						: "working";
+				const initialStatus: DiscoveredSubagentLink["status"] = isErr ? "error" : typeof details?.exitCode === "number" ? (details.exitCode === 0 ? "done" : "error") : "working";
 				const existing = byChildPath.get(childNorm);
 				const link: DiscoveredSubagentLink = {
 					parentSessionPath: parentNorm,
 					sessionPath: childNorm,
 					name,
-					model: model ?? existing?.model,
+					model: modelFromDetails(details) ?? existing?.model,
 					status: existing && existing.status !== "working" ? existing.status : initialStatus,
 					worktreeBranch: worktreeBranch ?? existing?.worktreeBranch,
 					worktreePath: worktreePath ?? existing?.worktreePath,
@@ -512,174 +300,100 @@ export function extractSubagentLinksFromEntries(
 				byName.set(name, link);
 			}
 		} else if (entry.type === "custom_message" && entry.customType === "subagent_result") {
-			const details = entry.details as Record<string, unknown> | undefined;
-			const rawSessionFile =
-				typeof details?.sessionFile === "string" ? details.sessionFile : undefined;
-			const childNorm = rawSessionFile ? normalizeThreadPath(rawSessionFile) : "";
-			const name =
-				(typeof details?.name === "string" && details.name.trim()) ||
-				(childNorm ? basename(childNorm, ".jsonl") : "");
-			const target =
-				(childNorm ? byChildPath.get(childNorm) : undefined) ??
-				(name ? byName.get(name) : undefined);
-
+			const details = isObj(entry.details) ? entry.details : undefined;
+			const childNorm = normOpt(details?.sessionFile) ?? "";
+			const name = trimStr(details?.name) || (childNorm ? basename(childNorm, ".jsonl") : "");
+			const target = (childNorm ? byChildPath.get(childNorm) : undefined) ?? (name ? byName.get(name) : undefined);
 			const errText = typeof details?.error === "string" ? details.error : "";
 			const exitCode = typeof details?.exitCode === "number" ? details.exitCode : 0;
 			const nextStatus: DiscoveredSubagentLink["status"] =
-				errText === "cancelled" || /was cancelled/i.test(String(entry.content ?? ""))
-					? "cancelled"
-					: errText || exitCode !== 0
-						? "error"
-						: "done";
-
-			const model =
-				typeof details?.model === "string"
-					? details.model
-					: typeof (details?.runtimePlan as { model?: unknown } | undefined)?.model === "string"
-						? String((details?.runtimePlan as { model: string }).model)
-						: undefined;
-
+				errText === "cancelled" || /was cancelled/i.test(String(entry.content ?? "")) ? "cancelled" : errText || exitCode !== 0 ? "error" : "done";
+			const model = modelFromDetails(details);
 			if (target) {
 				target.status = nextStatus;
 				target.modifiedMs = Math.max(target.modifiedMs, ts);
 				if (model && !target.model) target.model = model;
 			} else if (childNorm && name) {
-				const link: DiscoveredSubagentLink = {
-					parentSessionPath: parentNorm,
-					sessionPath: childNorm,
-					name,
-					model,
-					status: nextStatus,
-					createdMs: ts,
-					modifiedMs: ts,
-				};
+				const link: DiscoveredSubagentLink = { parentSessionPath: parentNorm, sessionPath: childNorm, name, model, status: nextStatus, createdMs: ts, modifiedMs: ts };
 				byChildPath.set(childNorm, link);
 				byName.set(name, link);
 			}
 		}
 	}
-
 	return Array.from(byChildPath.values());
 }
 
-export function extractSubagentLinksFromSessionFile(sessionPath: string): DiscoveredSubagentLink[] {
-	return scanSessionFileFast(sessionPath).subagentLinks;
-}
+export const extractSubagentLinksFromSessionFile = (sessionPath: string): DiscoveredSubagentLink[] =>
+	scanSessionFileFast(sessionPath).subagentLinks;
 
-function mapHerdrStatus(raw: string | undefined): ThreadStatus {
-	const s = (raw ?? "").toLowerCase();
-	if (s === "working" || s === "running" || s === "busy") return "working";
-	if (s === "blocked" || s === "needs_input" || s === "waiting" || s === "question") return "blocked";
-	if (s === "done" || s === "completed") return "done";
-	if (s === "error" || s === "failed") return "error";
-	return "idle";
-}
+const HERDR_STATUS_MAP: Record<string, ThreadStatus> = {
+	working: "working", running: "working", busy: "working",
+	blocked: "blocked", needs_input: "blocked", waiting: "blocked", question: "blocked",
+	done: "done", completed: "done", error: "error", failed: "error",
+};
+const mapHerdrStatus = (raw: string | undefined): ThreadStatus => HERDR_STATUS_MAP[(raw ?? "").toLowerCase()] ?? "idle";
 
 function summarizeSessionLabel(info: Pick<SessionInfo, "name" | "firstMessage" | "path">): string {
 	const explicit = info.name?.trim();
 	if (explicit) return explicit;
-	const first = info.firstMessage.replace(/\s+/g, " ").trim();
-	if (first) return first.length > 36 ? `${first.slice(0, 33)}…` : first;
-	return basename(info.path, ".jsonl") || "main";
+	const first = cleanSingleLine(info.firstMessage);
+	return first ? (first.length > 36 ? `${first.slice(0, 33)}…` : first) : basename(info.path, ".jsonl") || "main";
 }
 
 function statSessionTimes(filePath: string): { createdMs?: number; modifiedMs?: number } {
-	try {
-		if (!filePath || !existsSync(filePath)) return {};
-		const st = statSync(filePath);
-		return {
-			createdMs: st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs,
-			modifiedMs: st.mtimeMs,
-		};
-	} catch {
-		return {};
-	}
+	const st = filePath ? safeStat(filePath) : null;
+	return st ? { createdMs: st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs, modifiedMs: st.mtimeMs } : {};
 }
 
 export interface BuildThreadTreeOptions {
-	sessions: readonly SessionInfo[];
-	herdrSnapshot?: HerdrSnapshot | null;
-	subagentLinks?: readonly DiscoveredSubagentLink[];
-	persisted?: PersistedThreadStore;
-	currentSessionFile?: string;
-	currentSessionId?: string;
-	currentSessionName?: string;
-	currentCwd: string;
-	currentStreaming?: boolean;
-	currentBlocked?: boolean;
-	currentPaneId?: string;
+	sessions: readonly SessionInfo[]; herdrSnapshot?: HerdrSnapshot | null; subagentLinks?: readonly DiscoveredSubagentLink[];
+	persisted?: PersistedThreadStore; currentSessionFile?: string; currentSessionId?: string; currentSessionName?: string;
+	currentCwd: string; currentStreaming?: boolean; currentBlocked?: boolean; currentPaneId?: string;
 }
 
-interface RawThreadRecord {
-	sessionPath: string;
-	id: string;
-	parentSessionPath?: string;
-	kind: ThreadKind;
-	name: string;
-	explicitName?: string;
-	model?: string;
-	status: ThreadStatus;
-	resolved: boolean;
-	resolvedAt?: number;
-	cwd: string;
-	worktreeBranch?: string;
-	worktreePath?: string;
-	paneId?: string;
-	tabId?: string;
-	workspaceId?: string;
-	isCurrent: boolean;
-	messageCount: number;
-	createdMs: number;
-	modifiedMs: number;
-	sourceCheckpointId?: string;
-	summary?: string;
-	isSynthetic?: boolean;
-}
+type RawThreadRecord = Omit<ThreadNode, "projectRoot" | "projectName" | "depth" | "prefix" | "hasChildren" | "childCount">;
 
-/**
- * Fuses Pi sessions (forks), lightweight subagent links (from parent .jsonl history),
- * live Herdr panes (from herdr.sock snapshot), and persisted resolve/metadata state
- * into a single deterministic hierarchical Thread Tree.
- */
+const normRecordMap = <T>(raw: Record<string, T> | undefined): Map<string, T> => {
+	const out = new Map<string, T>();
+	for (const [k, v] of Object.entries(raw ?? {})) {
+		const nk = normalizeThreadPath(k);
+		if (nk) out.set(nk, v);
+	}
+	return out;
+};
+
+const addKnownRoots = (set: Set<string>, items: Iterable<string | undefined>): void => {
+	for (const item of items) {
+		const r = item ? resolveProjectRoot(item) : "";
+		if (r && !HERDR_WORKTREES_RE.test(r)) set.add(r);
+	}
+};
+
 export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 	const persisted = options.persisted ?? emptyThreadStore();
 	const currentPath = normalizeThreadPath(options.currentSessionFile);
 	const currentId = options.currentSessionId ?? "";
 	const currentCwd = normalizeThreadPath(options.currentCwd) || options.currentCwd;
 
-	// 1. Index live Herdr panes by normalized Pi session path
+	const currentStatus = (livePane: HerdrPaneSnapshot | undefined, fallback: ThreadStatus): ThreadStatus =>
+		options.currentBlocked ? "blocked" : options.currentStreaming ? "working" : livePane ? mapHerdrStatus(livePane.agent_status) : fallback;
+
 	const paneBySession = new Map<string, HerdrPaneSnapshot>();
-	const snapshot = options.herdrSnapshot;
-	if (snapshot) {
-		const candidates = [...snapshot.agents, ...snapshot.panes];
-		for (const pane of candidates) {
-			const rawRef = pane.agent_session?.value;
-			if (!rawRef) continue;
-			const norm = normalizeThreadPath(rawRef);
+	if (options.herdrSnapshot) {
+		for (const pane of [...options.herdrSnapshot.agents, ...options.herdrSnapshot.panes]) {
+			const norm = normOpt(pane.agent_session?.value);
 			if (!norm) continue;
-			const existing = paneBySession.get(norm);
-			// Prefer focused or working/blocked pane if multiple panes opened same session
-			if (
-				!existing ||
-				pane.focused ||
-				(options.currentPaneId && pane.pane_id === options.currentPaneId) ||
-				(mapHerdrStatus(pane.agent_status) === "working" && mapHerdrStatus(existing.agent_status) !== "working")
-			) {
+			const prev = paneBySession.get(norm);
+			if (!prev || pane.focused || (options.currentPaneId && pane.pane_id === options.currentPaneId) || (mapHerdrStatus(pane.agent_status) === "working" && mapHerdrStatus(prev.agent_status) !== "working")) {
 				paneBySession.set(norm, pane);
 			}
 		}
 	}
 
-	// 2. Index discovered subagent links by normalized child session path.
-	// When forked child sessions contain copied subagent entries from an ancestor, prefer the
-	// earliest-created parent session (the original launcher) on equal modifiedMs so forks never
-	// steal their parent's subagents.
 	const sessionCreatedByPath = new Map<string, number>();
 	for (const s of options.sessions) {
 		const norm = normalizeThreadPath(s.path);
-		if (!norm) continue;
-		const createdMs = s.created instanceof Date ? s.created.getTime() : Number(s.created) || 0;
-		sessionCreatedByPath.set(norm, createdMs);
+		if (norm) sessionCreatedByPath.set(norm, toMs(s.created));
 	}
 	const subagentByPath = new Map<string, DiscoveredSubagentLink>();
 	for (const link of options.subagentLinks ?? []) {
@@ -687,463 +401,195 @@ export function buildThreadTree(options: BuildThreadTreeOptions): ThreadNode[] {
 		if (!norm) continue;
 		const parentNorm = normalizeThreadPath(link.parentSessionPath);
 		const prev = subagentByPath.get(norm);
-		if (!prev) {
-			subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
-			continue;
-		}
-		if (link.modifiedMs > prev.modifiedMs) {
-			subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
-			continue;
-		}
-		if (link.modifiedMs === prev.modifiedMs && parentNorm && parentNorm !== prev.parentSessionPath) {
-			const candCreated = sessionCreatedByPath.get(parentNorm) ?? Number.POSITIVE_INFINITY;
-			const prevCreated = sessionCreatedByPath.get(prev.parentSessionPath) ?? Number.POSITIVE_INFINITY;
-			if (candCreated < prevCreated) {
-				subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
-			}
-		}
+		const take =
+			!prev ||
+			link.modifiedMs > prev.modifiedMs ||
+			(link.modifiedMs === prev.modifiedMs && parentNorm && parentNorm !== prev.parentSessionPath &&
+				(sessionCreatedByPath.get(parentNorm) ?? Infinity) < (sessionCreatedByPath.get(prev.parentSessionPath) ?? Infinity));
+		if (take) subagentByPath.set(norm, { ...link, sessionPath: norm, parentSessionPath: parentNorm });
 	}
 
-	// 2b. Index persisted metadata & resolved maps by normalized path so POSIX/Windows/case variants always match
-	const metadataByPath = new Map<string, ThreadMetadataRecord>();
-	for (const [rawKey, rec] of Object.entries(persisted.metadata ?? {})) {
-		const normKey = normalizeThreadPath(rawKey);
-		if (normKey) metadataByPath.set(normKey, rec);
-	}
-	const resolvedByPath = new Map<string, ResolvedThreadRecord>();
-	for (const [rawKey, rec] of Object.entries(persisted.resolved ?? {})) {
-		const normKey = normalizeThreadPath(rawKey);
-		if (normKey) resolvedByPath.set(normKey, rec);
-	}
-
-	// 3. Build records from Pi SessionInfo list
+	const metadataByPath = normRecordMap(persisted.metadata);
+	const resolvedByPath = normRecordMap(persisted.resolved);
 	const byPath = new Map<string, RawThreadRecord>();
-	for (const s of options.sessions) {
-		const norm = normalizeThreadPath(s.path);
-		if (!norm) continue;
-		const meta = metadataByPath.get(norm);
-		const resRec = resolvedByPath.get(norm);
-		const sub = subagentByPath.get(norm);
-		const livePane = paneBySession.get(norm);
-		const isCurrent =
-			(Boolean(currentPath) && norm === currentPath) ||
-			(!currentPath && Boolean(currentId) && s.id === currentId);
-
-		const parentNorm = normalizeThreadPath(
-			sub?.parentSessionPath ?? meta?.parentSessionPath ?? s.parentSessionPath ?? resRec?.parentSessionPath,
-		);
-		const kind: ThreadKind = sub
-			? "subagent"
-			: meta?.kind
-				? meta.kind
-				: resRec?.kind
-					? resRec.kind
-					: parentNorm
-						? "fork"
-						: "main";
-
-		let status: ThreadStatus;
-		if (isCurrent) {
-			status = options.currentBlocked
-				? "blocked"
-				: options.currentStreaming
-					? "working"
-					: livePane
-						? mapHerdrStatus(livePane.agent_status)
-						: "idle";
-		} else if (livePane) {
-			status = mapHerdrStatus(livePane.agent_status);
-		} else if (sub) {
-			// Lightweight auto-exited subagent: if not running in a live pane, "working" means finished/stale -> parked/done
-			status = sub.status === "working" ? "parked" : sub.status;
-		} else {
-			status = "parked";
-		}
-
-		const resolved = isCurrent ? false : Boolean(resRec);
-		const name =
-			(isCurrent && options.currentSessionName?.trim()) ||
-			sub?.name ||
-			meta?.name ||
-			s.name?.trim() ||
-			summarizeSessionLabel(s);
-
+	const putRecord = (
+		norm: string,
+		meta: ThreadMetadataRecord | undefined,
+		resRec: ResolvedThreadRecord | undefined,
+		livePane: HerdrPaneSnapshot | undefined,
+		sub: DiscoveredSubagentLink | undefined,
+		rec: Omit<RawThreadRecord, "sessionPath" | "resolved" | "resolvedAt" | "paneId" | "tabId" | "workspaceId" | "model" | "worktreeBranch" | "worktreePath" | "summary" | "sourceCheckpointId"> & { summary?: string; sourceCheckpointId?: string },
+	) => {
 		byPath.set(norm, {
+			...rec,
 			sessionPath: norm,
-			id: s.id || norm,
-			parentSessionPath: parentNorm || undefined,
-			kind,
-			name,
-			explicitName: s.name?.trim() || meta?.name || sub?.name,
 			model: sub?.model ?? meta?.model,
-			status,
-			resolved,
+			resolved: rec.isCurrent ? false : Boolean(resRec),
 			resolvedAt: resRec?.resolvedAt,
-			cwd: normalizeThreadPath(livePane?.cwd ?? s.cwd) || currentCwd,
 			worktreeBranch: sub?.worktreeBranch ?? meta?.worktreeBranch ?? resRec?.worktreeBranch,
 			worktreePath: sub?.worktreePath ?? meta?.worktreePath ?? resRec?.worktreePath,
 			paneId: livePane?.pane_id,
 			tabId: livePane?.tab_id,
 			workspaceId: livePane?.workspace_id,
-			isCurrent,
-			messageCount: s.messageCount,
-			createdMs: s.created instanceof Date ? s.created.getTime() : Number(s.created) || Date.now(),
-			modifiedMs: Math.max(
-				s.modified instanceof Date ? s.modified.getTime() : Number(s.modified) || Date.now(),
-				sub?.modifiedMs ?? 0,
-			),
-			sourceCheckpointId: meta?.sourceCheckpointId,
-			summary: sub?.summary ?? resRec?.summary,
+			summary: rec.summary ?? sub?.summary ?? resRec?.summary,
+			sourceCheckpointId: rec.sourceCheckpointId ?? meta?.sourceCheckpointId,
+		});
+	};
+
+	for (const s of options.sessions) {
+		const norm = normalizeThreadPath(s.path);
+		if (!norm) continue;
+		const meta = metadataByPath.get(norm), resRec = resolvedByPath.get(norm), sub = subagentByPath.get(norm), livePane = paneBySession.get(norm);
+		const isCurrent = (Boolean(currentPath) && norm === currentPath) || (!currentPath && Boolean(currentId) && s.id === currentId);
+		const parentNorm = normalizeThreadPath(sub?.parentSessionPath ?? meta?.parentSessionPath ?? s.parentSessionPath ?? resRec?.parentSessionPath);
+		putRecord(norm, meta, resRec, livePane, sub, {
+			id: s.id || norm, parentSessionPath: parentNorm || undefined,
+			kind: sub ? "subagent" : meta?.kind ?? resRec?.kind ?? (parentNorm ? "fork" : "main"),
+			name: (isCurrent && options.currentSessionName?.trim()) || sub?.name || meta?.name || s.name?.trim() || summarizeSessionLabel(s),
+			explicitName: s.name?.trim() || meta?.name || sub?.name,
+			status: isCurrent ? currentStatus(livePane, "idle") : livePane ? mapHerdrStatus(livePane.agent_status) : sub ? (sub.status === "working" ? "parked" : sub.status) : "parked",
+			cwd: normalizeThreadPath(livePane?.cwd ?? s.cwd) || currentCwd, isCurrent, messageCount: s.messageCount,
+			createdMs: toMs(s.created) || Date.now(), modifiedMs: Math.max(toMs(s.modified) || Date.now(), sub?.modifiedMs ?? 0),
 		});
 	}
 
-	// 4. Include discovered subagent links whose .jsonl wasn't in SessionManager.list (e.g. just spawned or in worktree)
-	for (const [childNorm, sub] of subagentByPath.entries()) {
+	for (const [childNorm, sub] of subagentByPath) {
 		if (byPath.has(childNorm)) continue;
-		const meta = metadataByPath.get(childNorm);
-		const resRec = resolvedByPath.get(childNorm);
-		const livePane = paneBySession.get(childNorm);
+		const meta = metadataByPath.get(childNorm), resRec = resolvedByPath.get(childNorm), livePane = paneBySession.get(childNorm);
 		const fileTimes = statSessionTimes(childNorm);
 		const isCurrent = Boolean(currentPath) && childNorm === currentPath;
-		const status: ThreadStatus = isCurrent
-			? options.currentBlocked
-				? "blocked"
-				: options.currentStreaming
-					? "working"
-					: livePane
-						? mapHerdrStatus(livePane.agent_status)
-						: "idle"
-			: livePane
-				? mapHerdrStatus(livePane.agent_status)
-				: sub.status === "working"
-					? "working"
-					: sub.status;
 		const parentRec = sub.parentSessionPath ? byPath.get(sub.parentSessionPath) : undefined;
-		byPath.set(childNorm, {
-			sessionPath: childNorm,
-			id: childNorm,
-			parentSessionPath: sub.parentSessionPath || undefined,
-			kind: "subagent",
-			name: sub.name || meta?.name || resRec?.name || basename(childNorm, ".jsonl"),
-			explicitName: sub.name || meta?.name,
-			model: sub.model ?? meta?.model,
-			status,
-			resolved: isCurrent ? false : Boolean(resRec),
-			resolvedAt: resRec?.resolvedAt,
-			cwd:
-				normalizeThreadPath(
-					livePane?.cwd ?? sub.worktreePath ?? meta?.worktreePath ?? parentRec?.cwd,
-				) || currentCwd,
-			worktreeBranch: sub.worktreeBranch ?? meta?.worktreeBranch ?? resRec?.worktreeBranch,
-			worktreePath: sub.worktreePath ?? meta?.worktreePath ?? resRec?.worktreePath,
-			paneId: livePane?.pane_id,
-			tabId: livePane?.tab_id,
-			workspaceId: livePane?.workspace_id,
-			isCurrent,
-			messageCount: 0,
-			createdMs: sub.createdMs || fileTimes.createdMs || Date.now(),
-			modifiedMs: Math.max(sub.modifiedMs, fileTimes.modifiedMs ?? 0),
-			summary: sub.summary ?? resRec?.summary,
+		putRecord(childNorm, meta, resRec, livePane, sub, {
+			id: childNorm, parentSessionPath: sub.parentSessionPath || undefined, kind: "subagent",
+			name: sub.name || meta?.name || resRec?.name || basename(childNorm, ".jsonl"), explicitName: sub.name || meta?.name,
+			status: isCurrent ? currentStatus(livePane, "idle") : livePane ? mapHerdrStatus(livePane.agent_status) : sub.status,
+			cwd: normalizeThreadPath(livePane?.cwd ?? sub.worktreePath ?? meta?.worktreePath ?? parentRec?.cwd) || currentCwd,
+			isCurrent, messageCount: 0, createdMs: sub.createdMs || fileTimes.createdMs || Date.now(), modifiedMs: Math.max(sub.modifiedMs, fileTimes.modifiedMs ?? 0),
 		});
 	}
 
-	// 5. Include live Herdr panes pointing to a session not in SessionManager.list (e.g. worktree fork in another cwd)
-	for (const [norm, livePane] of paneBySession.entries()) {
+	for (const [norm, livePane] of paneBySession) {
 		if (byPath.has(norm)) continue;
-		const meta = metadataByPath.get(norm);
-		const resRec = resolvedByPath.get(norm);
+		const meta = metadataByPath.get(norm), resRec = resolvedByPath.get(norm);
 		const isCurrent = Boolean(currentPath) && norm === currentPath;
 		const parentNorm = normalizeThreadPath(meta?.parentSessionPath ?? resRec?.parentSessionPath);
 		const fileTimes = statSessionTimes(norm);
-		byPath.set(norm, {
-			sessionPath: norm,
-			id: norm,
-			parentSessionPath: parentNorm || undefined,
-			kind: meta?.kind ?? resRec?.kind ?? (parentNorm ? "fork" : "main"),
-			name: meta?.name ?? resRec?.name ?? (livePane.terminal_title_stripped || basename(norm, ".jsonl")),
-			explicitName: meta?.name,
-			model: meta?.model,
-			status: isCurrent && options.currentBlocked
-				? "blocked"
-				: isCurrent && options.currentStreaming
-					? "working"
-					: mapHerdrStatus(livePane.agent_status),
-			resolved: isCurrent ? false : Boolean(resRec),
-			resolvedAt: resRec?.resolvedAt,
-			cwd: normalizeThreadPath(livePane.cwd) || currentCwd,
-			worktreeBranch: meta?.worktreeBranch ?? resRec?.worktreeBranch,
-			worktreePath: meta?.worktreePath ?? resRec?.worktreePath,
-			paneId: livePane.pane_id,
-			tabId: livePane.tab_id,
-			workspaceId: livePane.workspace_id,
-			isCurrent,
-			messageCount: 0,
-			createdMs: fileTimes.createdMs ?? Date.now(),
-			modifiedMs: fileTimes.modifiedMs ?? Date.now(),
-			sourceCheckpointId: meta?.sourceCheckpointId,
+		putRecord(norm, meta, resRec, livePane, undefined, {
+			id: norm, parentSessionPath: parentNorm || undefined, kind: meta?.kind ?? resRec?.kind ?? (parentNorm ? "fork" : "main"),
+			name: meta?.name ?? resRec?.name ?? (livePane.terminal_title_stripped || basename(norm, ".jsonl")), explicitName: meta?.name,
+			status: isCurrent ? currentStatus(livePane, mapHerdrStatus(livePane.agent_status)) : mapHerdrStatus(livePane.agent_status),
+			cwd: normalizeThreadPath(livePane.cwd) || currentCwd, isCurrent, messageCount: 0,
+			createdMs: fileTimes.createdMs ?? Date.now(), modifiedMs: fileTimes.modifiedMs ?? Date.now(),
 		});
 	}
 
-	// 6. Ensure current session is always represented even before first message is persisted
-	const hasCurrent = Array.from(byPath.values()).some((r) => r.isCurrent);
-	if (!hasCurrent) {
+	if (!Array.from(byPath.values()).some((r) => r.isCurrent)) {
 		const synthPath = currentPath || `synthetic:${currentId || "current"}`;
 		const livePane = currentPath ? paneBySession.get(currentPath) : undefined;
 		byPath.set(synthPath, {
-			sessionPath: synthPath,
-			id: currentId || synthPath,
-			kind: "main",
+			sessionPath: synthPath, id: currentId || synthPath, kind: "main",
 			name: options.currentSessionName?.trim() || basename(currentCwd) || "main",
 			explicitName: options.currentSessionName?.trim() || undefined,
-			status: options.currentBlocked
-				? "blocked"
-				: options.currentStreaming
-					? "working"
-					: "idle",
-			resolved: false,
-			cwd: currentCwd,
-			paneId: livePane?.pane_id ?? options.currentPaneId,
-			tabId: livePane?.tab_id,
-			workspaceId: livePane?.workspace_id,
-			isCurrent: true,
-			messageCount: 0,
-			createdMs: Date.now(),
-			modifiedMs: Date.now(),
-			isSynthetic: !currentPath,
+			status: options.currentBlocked ? "blocked" : options.currentStreaming ? "working" : "idle",
+			resolved: false, cwd: currentCwd, paneId: livePane?.pane_id ?? options.currentPaneId, tabId: livePane?.tab_id, workspaceId: livePane?.workspace_id,
+			isCurrent: true, messageCount: 0, createdMs: Date.now(), modifiedMs: Date.now(), isSynthetic: !currentPath,
 		});
 	}
 
-	// 7. Build parent -> children adjacency and emit DFS forest strictly sorted by recency
 	const childrenByParent = new Map<string, RawThreadRecord[]>();
 	const roots: RawThreadRecord[] = [];
-
 	for (const rec of byPath.values()) {
-		const parentKey = rec.parentSessionPath;
-		if (parentKey && parentKey !== rec.sessionPath && byPath.has(parentKey)) {
-			const bucket = childrenByParent.get(parentKey) ?? [];
-			bucket.push(rec);
-			childrenByParent.set(parentKey, bucket);
-		} else {
-			roots.push(rec);
-		}
+		const p = rec.parentSessionPath;
+		if (p && p !== rec.sessionPath && byPath.has(p)) pushTo(childrenByParent, p, rec);
+		else roots.push(rec);
 	}
 
-	const containsCurrentCache = new Map<string, boolean>();
-	const containsCurrent = (path: string, seen = new Set<string>()): boolean => {
-		if (containsCurrentCache.has(path)) return containsCurrentCache.get(path)!;
-		if (seen.has(path)) return false;
-		seen.add(path);
-		const rec = byPath.get(path);
-		if (!rec) return false;
-		if (rec.isCurrent) {
-			containsCurrentCache.set(path, true);
-			return true;
-		}
-		for (const c of childrenByParent.get(path) ?? []) {
-			if (containsCurrent(c.sessionPath, seen)) {
-				containsCurrentCache.set(path, true);
-				return true;
-			}
-		}
-		containsCurrentCache.set(path, false);
-		return false;
+	const memoBool = (pred: (r: RawThreadRecord) => boolean) => {
+		const cache = new Map<string, boolean>();
+		const fn = (path: string, seen = new Set<string>()): boolean => {
+			if (cache.has(path)) return cache.get(path)!;
+			if (seen.has(path)) return false;
+			seen.add(path);
+			const rec = byPath.get(path);
+			const hit = Boolean(rec && (pred(rec) || (childrenByParent.get(path) ?? []).some((c) => fn(c.sessionPath, seen))));
+			if (rec) cache.set(path, hit);
+			return hit;
+		};
+		return fn;
 	};
+	const containsCurrent = memoBool((r) => r.isCurrent);
+	const hasLivePane = memoBool((r) => Boolean(r.paneId));
 
-	const hasLivePaneCache = new Map<string, boolean>();
-	const hasLivePane = (path: string, seen = new Set<string>()): boolean => {
-		if (hasLivePaneCache.has(path)) return hasLivePaneCache.get(path)!;
-		if (seen.has(path)) return false;
-		seen.add(path);
-		const rec = byPath.get(path);
-		if (!rec) return false;
-		if (rec.paneId) {
-			hasLivePaneCache.set(path, true);
-			return true;
-		}
-		for (const c of childrenByParent.get(path) ?? []) {
-			if (hasLivePane(c.sessionPath, seen)) {
-				hasLivePaneCache.set(path, true);
-				return true;
-			}
-		}
-		hasLivePaneCache.set(path, false);
-		return false;
-	};
-
-	const activeRecencyCache = new Map<string, number>();
+	const recencyCache = new Map<string, number>();
 	const activeRecencyMs = (path: string, seen = new Set<string>()): number => {
-		if (activeRecencyCache.has(path)) return activeRecencyCache.get(path)!;
+		if (recencyCache.has(path)) return recencyCache.get(path)!;
 		if (seen.has(path)) return 0;
 		seen.add(path);
 		const rec = byPath.get(path);
 		if (!rec) return 0;
 		let best = rec.modifiedMs;
 		for (const c of childrenByParent.get(path) ?? []) {
-			// Ignore hidden resolved children when ranking an unresolved lineage in Active view
 			if (!rec.resolved && c.resolved) continue;
 			best = Math.max(best, activeRecencyMs(c.sessionPath, seen));
 		}
-		activeRecencyCache.set(path, best);
+		recencyCache.set(path, best);
 		return best;
 	};
 
-	const compareByRecency = (a: RawThreadRecord, b: RawThreadRecord): number => {
-		const ra = activeRecencyMs(a.sessionPath);
-		const rb = activeRecencyMs(b.sessionPath);
-		if (ra !== rb) return rb - ra;
-		if (a.modifiedMs !== b.modifiedMs) return b.modifiedMs - a.modifiedMs;
-		if (a.createdMs !== b.createdMs) return b.createdMs - a.createdMs;
-		return a.name.localeCompare(b.name);
-	};
+	const byRecency = (a: RawThreadRecord, b: RawThreadRecord): number =>
+		activeRecencyMs(b.sessionPath) - activeRecencyMs(a.sessionPath) ||
+		b.modifiedMs - a.modifiedMs ||
+		b.createdMs - a.createdMs ||
+		a.name.localeCompare(b.name);
 
-	// Always sort both root lineages and child threads newest-first by recency
-	roots.sort(compareByRecency);
+	roots.sort(byRecency);
+	for (const bucket of childrenByParent.values()) bucket.sort(byRecency);
 
-	for (const bucket of childrenByParent.values()) {
-		bucket.sort(compareByRecency);
-	}
+	const keepRoot = (r: RawThreadRecord): boolean =>
+		containsCurrent(r.sessionPath) || hasLivePane(r.sessionPath) || (childrenByParent.get(r.sessionPath) ?? []).some((k) => !k.resolved) || !r.resolved;
+	const orderedRoots = [...roots.filter(keepRoot), ...roots.filter((r) => !keepRoot(r))];
 
-	// Keep the current lineage + any live Herdr pane lineages + recent unresolved roots
-	const keepRoot = (r: RawThreadRecord): boolean => {
-		if (containsCurrent(r.sessionPath)) return true;
-		if (hasLivePane(r.sessionPath)) return true;
-		const kids = childrenByParent.get(r.sessionPath) ?? [];
-		if (kids.some((k) => !k.resolved)) return true;
-		return !r.resolved;
-	};
-
-	const activeRoots = roots.filter(keepRoot);
-	const resolvedRoots = roots.filter((r) => !keepRoot(r));
-	// Keep ALL active and resolved roots so users can scroll through every thread across projects
-	const orderedRoots = [...activeRoots, ...resolvedRoots];
-
-	// Collect non-worktree project roots first so deleted .herdr/worktrees/<repo> roots match back to their repo
 	const knownRoots = new Set<string>();
-	const curProjRaw = currentCwd ? resolveProjectRoot(currentCwd) : "";
-	if (curProjRaw && !HERDR_WORKTREES_RE.test(curProjRaw)) knownRoots.add(curProjRaw);
-	for (const r of orderedRoots) {
-		const raw = resolveProjectRoot(r.cwd);
-		if (raw && !HERDR_WORKTREES_RE.test(raw)) knownRoots.add(raw);
-	}
-	const rootProjectByPath = new Map<string, string>();
-	for (const r of orderedRoots) {
-		const proj = resolveProjectRoot(r.cwd, knownRoots) || currentCwd || r.cwd;
-		rootProjectByPath.set(r.sessionPath, proj);
-	}
+	addKnownRoots(knownRoots, [currentCwd, ...orderedRoots.map((r) => r.cwd)]);
+	const rootProjectByPath = new Map(orderedRoots.map((r) => [r.sessionPath, resolveProjectRoot(r.cwd, knownRoots) || currentCwd || r.cwd]));
 	const projectNames = buildProjectDisplayNames(rootProjectByPath.values());
 
 	const out: ThreadNode[] = [];
 	const visited = new Set<string>();
-
-	const visit = (
-		rec: RawThreadRecord,
-		depth: number,
-		ancestorHasMore: boolean[],
-		isLast: boolean,
-		lineageProjectRoot: string,
-		lineageProjectName: string,
-	) => {
+	const visit = (rec: RawThreadRecord, depth: number, anc: boolean[], isLast: boolean, projRoot: string, projName: string) => {
 		if (visited.has(rec.sessionPath)) return;
 		visited.add(rec.sessionPath);
-
-		let prefix = "";
-		if (depth > 0) {
-			for (let i = 0; i < ancestorHasMore.length; i++) {
-				prefix += ancestorHasMore[i] ? "│ " : "  ";
-			}
-			prefix += isLast ? "└─" : "├─";
-		}
-
-		const kids = (childrenByParent.get(rec.sessionPath) ?? []).filter(
-			(k) => !visited.has(k.sessionPath),
-		);
-
+		const kids = (childrenByParent.get(rec.sessionPath) ?? []).filter((k) => !visited.has(k.sessionPath));
 		out.push({
-			id: rec.id,
-			sessionPath: rec.sessionPath,
-			parentSessionPath: rec.parentSessionPath,
-			kind: rec.kind,
-			name: rec.name,
-			explicitName: rec.explicitName,
-			model: rec.model,
-			status: rec.status,
-			resolved: rec.resolved,
-			resolvedAt: rec.resolvedAt,
-			cwd: rec.cwd,
-			projectRoot: lineageProjectRoot,
-			projectName: lineageProjectName,
-			worktreeBranch: rec.worktreeBranch,
-			worktreePath: rec.worktreePath,
-			paneId: rec.paneId,
-			tabId: rec.tabId,
-			workspaceId: rec.workspaceId,
-			isCurrent: rec.isCurrent,
+			...rec,
+			projectRoot: projRoot,
+			projectName: projName,
 			depth,
-			prefix,
+			prefix: treePrefix(depth, anc, isLast),
 			hasChildren: kids.length > 0,
 			childCount: kids.length,
-			messageCount: rec.messageCount,
-			createdMs: rec.createdMs,
-			modifiedMs: rec.modifiedMs,
-			sourceCheckpointId: rec.sourceCheckpointId,
-			summary: rec.summary,
-			isSynthetic: rec.isSynthetic,
 		});
-
-		for (let i = 0; i < kids.length; i++) {
-			const childIsLast = i === kids.length - 1;
-			visit(
-				kids[i]!,
-				depth + 1,
-				depth > 0 ? [...ancestorHasMore, !isLast] : [],
-				childIsLast,
-				lineageProjectRoot,
-				lineageProjectName,
-			);
-		}
+		const nextAnc = depth > 0 ? [...anc, !isLast] : [];
+		kids.forEach((k, i) => visit(k, depth + 1, nextAnc, i === kids.length - 1, projRoot, projName));
 	};
-
-	for (let i = 0; i < orderedRoots.length; i++) {
-		const root = orderedRoots[i]!;
+	orderedRoots.forEach((root, i) => {
 		const projRoot = rootProjectByPath.get(root.sessionPath) || currentCwd || root.cwd;
-		const projName = projectNames.get(projRoot) || basename(projRoot) || projRoot || "project";
-		visit(root, 0, [], i === orderedRoots.length - 1, projRoot, projName);
-	}
-
+		visit(root, 0, [], i === orderedRoots.length - 1, projRoot, projectNames.get(projRoot) || basename(projRoot) || projRoot || "project");
+	});
 	return out;
 }
 
-interface FastSessionScanCacheEntry {
-	mtimeMs: number;
-	size: number;
-	info: SessionInfo | null;
-	subagentLinks: DiscoveredSubagentLink[];
-}
-
+interface FastSessionScanCacheEntry { mtimeMs: number; size: number; info: SessionInfo | null; subagentLinks: DiscoveredSubagentLink[]; }
 interface SerializedSessionInfo {
-	path: string;
-	id: string;
-	cwd: string;
-	name?: string;
-	parentSessionPath?: string;
-	createdMs: number;
-	modifiedMs: number;
-	messageCount: number;
-	firstMessage: string;
+	path: string; id: string; cwd: string; name?: string; parentSessionPath?: string;
+	createdMs: number; modifiedMs: number; messageCount: number; firstMessage: string;
 }
-
-interface SerializedSessionIndexEntry {
-	mtimeMs: number;
-	size: number;
-	info: SerializedSessionInfo | null;
-	subagentLinks: DiscoveredSubagentLink[];
-}
-
 interface DiskSessionIndexFile {
 	version: 1;
-	entries: Record<string, SerializedSessionIndexEntry>;
+	entries: Record<string, { mtimeMs: number; size: number; info: SerializedSessionInfo | null; subagentLinks: DiscoveredSubagentLink[] }>;
 }
 
+const FAST_SESSION_SCAN_CACHE_MAX = 2000;
 const fastSessionScanCache = new Map<string, FastSessionScanCacheEntry>();
 const loadedDiskIndexDirs = new Set<string>();
 const SESSION_INDEX_VERSION = 1;
@@ -1152,483 +598,250 @@ const CHUNK_SCAN_BUFFER_BYTES = 256 * 1024;
 const MAX_SINGLE_LINE_BYTES = 16 * 1024 * 1024;
 
 const BUF_SESSION_INFO = Buffer.from('"session_info"');
-const BUF_TYPE_MSG_1 = Buffer.from('"type":"message"');
-const BUF_TYPE_MSG_2 = Buffer.from('"type": "message"');
-const BUF_ROLE_USER_1 = Buffer.from('"role":"user"');
-const BUF_ROLE_USER_2 = Buffer.from('"role": "user"');
-const BUF_SUBAGENT = Buffer.from('"subagent"');
-const BUF_SUBAGENT_RESUME = Buffer.from('"subagent_resume"');
-const BUF_SUBAGENT_RESULT = Buffer.from('"subagent_result"');
+const BUF_MSG_1 = Buffer.from('"type":"message"');
+const BUF_MSG_2 = Buffer.from('"type": "message"');
+const BUF_USER_1 = Buffer.from('"role":"user"');
+const BUF_USER_2 = Buffer.from('"role": "user"');
+const BUF_SUB_TAGS = [Buffer.from('"subagent"'), Buffer.from('"subagent_resume"'), Buffer.from('"subagent_result"')];
 
-function resolveSessionIndexPath(agentDir: string): string {
-	return join(agentDir, ".lazy-cache", "lazypi-session-index-v1.json");
+function cacheFastScan(key: string, value: FastSessionScanCacheEntry): void {
+	fastSessionScanCache.delete(key);
+	fastSessionScanCache.set(key, value);
+	if (fastSessionScanCache.size > FAST_SESSION_SCAN_CACHE_MAX) {
+		const oldest = fastSessionScanCache.keys().next();
+		if (!oldest.done) fastSessionScanCache.delete(oldest.value);
+	}
 }
 
-function hydrateSessionInfo(s: SerializedSessionInfo): SessionInfo {
-	return {
-		path: s.path,
-		id: s.id,
-		cwd: s.cwd,
-		name: s.name,
-		parentSessionPath: s.parentSessionPath,
-		created: new Date(s.createdMs),
-		modified: new Date(s.modifiedMs),
-		messageCount: s.messageCount,
-		firstMessage: s.firstMessage,
-		allMessagesText: "",
-	};
-}
-
-function serializeSessionInfo(info: SessionInfo): SerializedSessionInfo {
-	return {
-		path: info.path,
-		id: info.id,
-		cwd: info.cwd,
-		...(info.name ? { name: info.name } : {}),
-		...(info.parentSessionPath ? { parentSessionPath: info.parentSessionPath } : {}),
-		createdMs: info.created instanceof Date ? info.created.getTime() : Number(info.created) || 0,
-		modifiedMs: info.modified instanceof Date ? info.modified.getTime() : Number(info.modified) || 0,
-		messageCount: info.messageCount,
-		firstMessage: info.firstMessage,
-	};
-}
+const resolveSessionIndexPath = (agentDir: string): string => join(agentDir, ".lazy-cache", "lazypi-session-index-v1.json");
+const hydrateSessionInfo = (s: SerializedSessionInfo): SessionInfo => ({
+	path: s.path, id: s.id, cwd: s.cwd, name: s.name, parentSessionPath: s.parentSessionPath,
+	created: new Date(s.createdMs), modified: new Date(s.modifiedMs), messageCount: s.messageCount, firstMessage: s.firstMessage, allMessagesText: "",
+});
+const serializeSessionInfo = (info: SessionInfo): SerializedSessionInfo => ({
+	path: info.path, id: info.id, cwd: info.cwd,
+	...(info.name ? { name: info.name } : {}),
+	...(info.parentSessionPath ? { parentSessionPath: info.parentSessionPath } : {}),
+	createdMs: toMs(info.created), modifiedMs: toMs(info.modified), messageCount: info.messageCount, firstMessage: info.firstMessage,
+});
 
 function ensureDiskSessionIndexLoaded(agentDir: string): void {
 	const normAgent = normalizeThreadPath(agentDir);
 	if (!normAgent || loadedDiskIndexDirs.has(normAgent)) return;
 	loadedDiskIndexDirs.add(normAgent);
-	const indexPath = resolveSessionIndexPath(normAgent);
-	if (!existsSync(indexPath)) return;
+	const raw = readJsonFile<Partial<DiskSessionIndexFile> | null>(resolveSessionIndexPath(normAgent), null);
+	if (!raw || raw.version !== SESSION_INDEX_VERSION || !isObj(raw.entries)) return;
 	try {
-		const raw = JSON.parse(stripUtf8Bom(readFileSync(indexPath, "utf8"))) as Partial<DiskSessionIndexFile>;
-		if (raw?.version !== SESSION_INDEX_VERSION || !raw.entries || typeof raw.entries !== "object") {
-			return;
-		}
 		for (const [rawKey, entry] of Object.entries(raw.entries)) {
 			if (!entry || typeof entry.mtimeMs !== "number" || typeof entry.size !== "number") continue;
 			const key = normalizeThreadPath(rawKey);
-			if (!key || fastSessionScanCache.has(key)) continue;
-			fastSessionScanCache.set(key, {
-				mtimeMs: entry.mtimeMs,
-				size: entry.size,
-				info: entry.info ? hydrateSessionInfo(entry.info) : null,
-				subagentLinks: Array.isArray(entry.subagentLinks) ? entry.subagentLinks : [],
-			});
+			if (key && !fastSessionScanCache.has(key)) {
+				cacheFastScan(key, { mtimeMs: entry.mtimeMs, size: entry.size, info: entry.info ? hydrateSessionInfo(entry.info) : null, subagentLinks: Array.isArray(entry.subagentLinks) ? entry.subagentLinks : [] });
+			}
 		}
-	} catch {
-		// ignore corrupt disk cache — will rebuild cleanly
-	}
+	} catch {}
 }
 
 function persistDiskSessionIndex(agentDir: string, activeFiles?: ReadonlySet<string>): void {
 	const normAgent = normalizeThreadPath(agentDir);
 	if (!normAgent) return;
-	const indexPath = resolveSessionIndexPath(normAgent);
 	const sessionsPrefix = `${normalizeThreadPath(join(normAgent, "sessions"))}${sep}`;
-	const entries: Record<string, SerializedSessionIndexEntry> = {};
-	for (const [key, entry] of fastSessionScanCache.entries()) {
-		if (activeFiles) {
-			if (!activeFiles.has(key)) continue;
-		} else if (!key.startsWith(sessionsPrefix)) {
-			continue;
-		}
-		entries[key] = {
-			mtimeMs: entry.mtimeMs,
-			size: entry.size,
-			info: entry.info ? serializeSessionInfo(entry.info) : null,
-			subagentLinks: entry.subagentLinks,
-		};
+	const entries: DiskSessionIndexFile["entries"] = {};
+	for (const [key, entry] of fastSessionScanCache) {
+		if (activeFiles ? !activeFiles.has(key) : !key.startsWith(sessionsPrefix)) continue;
+		entries[key] = { mtimeMs: entry.mtimeMs, size: entry.size, info: entry.info ? serializeSessionInfo(entry.info) : null, subagentLinks: entry.subagentLinks };
 	}
-	try {
-		mkdirSync(dirname(indexPath), { recursive: true });
-		const payload: DiskSessionIndexFile = { version: SESSION_INDEX_VERSION, entries };
-		const tmpPath = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
-		writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
-		renameSync(tmpPath, indexPath);
-	} catch {
-		// ignore write errors (e.g. read-only agentDir)
-	}
+	writeJsonAtomic(resolveSessionIndexPath(normAgent), { version: SESSION_INDEX_VERSION, entries });
 }
 
-function extractUserTextFromMessage(message: Record<string, unknown>): string {
-	const content = message.content;
-	if (typeof content === "string") return content.trim();
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const block of content) {
-		if (!block || typeof block !== "object") continue;
-		const b = block as { type?: unknown; text?: unknown };
-		if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
-			parts.push(b.text.trim());
-		}
-	}
-	return parts.join(" ").trim();
+function extractUserText(message: Obj): string {
+	const c = message.content;
+	if (typeof c === "string") return c.trim();
+	if (!Array.isArray(c)) return "";
+	return c.map((b) => (isObj(b) && b.type === "text" && typeof b.text === "string" ? b.text.trim() : "")).filter(Boolean).join(" ").trim();
 }
 
-function parseTimestampFromMessageLine(lastMessageLine: string): number {
-	if (!lastMessageLine) return NaN;
+function parseTimestampFromMessageLine(line: string): number {
+	if (!line) return NaN;
 	try {
-		const parsed = JSON.parse(lastMessageLine) as {
-			timestamp?: unknown;
-			message?: { timestamp?: unknown };
-		};
-		return typeof parsed.message?.timestamp === "number"
-			? parsed.message.timestamp
-			: typeof parsed.timestamp === "string"
-				? Date.parse(parsed.timestamp)
-				: typeof parsed.timestamp === "number"
-					? parsed.timestamp
-					: NaN;
+		const p = JSON.parse(line) as { timestamp?: unknown; message?: { timestamp?: unknown } };
+		return typeof p.message?.timestamp === "number" ? p.message.timestamp : typeof p.timestamp === "string" ? Date.parse(p.timestamp) : typeof p.timestamp === "number" ? p.timestamp : NaN;
 	} catch {
 		return NaN;
 	}
 }
 
-/**
- * Streams a large `.jsonl` session file in 256KB Buffer chunks so we NEVER allocate a
- * multi-megabyte string and NEVER miss subagent links anywhere in the file.
- * Fast native Buffer.includes() filters out 99% of lines without UTF-8 decoding.
- */
-function scanLargeSessionFileChunked(
-	norm: string,
-	st: ReturnType<typeof statSync>,
-): { info: SessionInfo | null; subagentLinks: DiscoveredSubagentLink[] } {
-	let header: Record<string, unknown> | null = null;
+const hasSubTagStr = (s: string): boolean => s.includes('"subagent"') || s.includes('"subagent_result"') || s.includes('"subagent_resume"');
+
+function createSessionScanner(norm: string, st: ReturnType<typeof statSync>) {
+	let header: Obj | null = null;
+	let invalidHeader = false;
 	let name: string | undefined;
 	let firstMessage = "";
 	let messageCount = 0;
 	let lastMessageLine = "";
-	const subagentEntries: Record<string, unknown>[] = [];
-	let invalidHeader = false;
+	const subagentEntries: Obj[] = [];
 
-	const processLineBuffer = (lineBuf: Buffer) => {
-		if (invalidHeader || lineBuf.length === 0) return;
-		const trimmedLen = lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
-		if (trimmedLen <= 0) return;
-		const slice = trimmedLen === lineBuf.length ? lineBuf : lineBuf.subarray(0, trimmedLen);
-
+	const tryJson = (s: string): Obj | null => { try { const p = JSON.parse(s); return isObj(p) ? p : null; } catch { return null; } };
+	const feedFlags = (getStr: () => string, isInfo: boolean, isMsg: boolean, isUser: boolean, isSub: boolean, bigLine: boolean) => {
+		if (invalidHeader) return;
 		if (!header) {
-			try {
-				const parsed = JSON.parse(stripUtf8Bom(slice.toString("utf8"))) as Record<string, unknown>;
-				if (parsed?.type !== "session") {
-					invalidHeader = true;
-					return;
-				}
-				header = parsed;
-			} catch {
-				invalidHeader = true;
-			}
+			const parsed = tryJson(stripUtf8Bom(getStr()));
+			if (parsed?.type === "session") header = parsed; else invalidHeader = true;
 			return;
 		}
-
-		let decoded: string | undefined;
-		const getStr = () => {
-			if (decoded === undefined) decoded = slice.toString("utf8");
-			return decoded;
-		};
-
-		if (slice.includes(BUF_SESSION_INFO)) {
-			try {
-				const parsed = JSON.parse(getStr()) as { type?: unknown; name?: unknown };
-				if (parsed.type === "session_info") {
-					name = typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : undefined;
-				}
-			} catch {
-				// ignore malformed line
-			}
+		if (isInfo) {
+			const p = tryJson(getStr());
+			if (p?.type === "session_info") name = trimStr(p.name);
 		}
-
-		const isMsg = slice.includes(BUF_TYPE_MSG_1) || slice.includes(BUF_TYPE_MSG_2);
 		if (isMsg) {
 			messageCount++;
-			// Only keep lastMessageLine when reasonably bounded (timestamp is near top of entry anyway)
-			if (slice.length <= 512 * 1024) {
-				lastMessageLine = getStr();
-			} else {
-				const headTs = slice.subarray(0, 512).toString("utf8");
-				const tsMatch = /"timestamp"\s*:\s*("[^"]+"|\d+)/.exec(headTs);
-				if (tsMatch?.[1]) {
-					lastMessageLine = `{"timestamp":${tsMatch[1]}}`;
-				}
+			if (!bigLine) lastMessageLine = getStr();
+			else {
+				const m = /"timestamp"\s*:\s*("[^"]+"|\d+)/.exec(getStr().slice(0, 512));
+				if (m?.[1]) lastMessageLine = `{"timestamp":${m[1]}}`;
 			}
-			if (!firstMessage && (slice.includes(BUF_ROLE_USER_1) || slice.includes(BUF_ROLE_USER_2))) {
-				try {
-					const parsed = JSON.parse(getStr()) as { type?: unknown; message?: Record<string, unknown> };
-					if (parsed.type === "message" && parsed.message?.role === "user") {
-						const text = extractUserTextFromMessage(parsed.message);
-						if (text) firstMessage = text;
-					}
-				} catch {
-					// ignore malformed line
-				}
+			if (!firstMessage && isUser) {
+				const p = tryJson(getStr());
+				if (p?.type === "message" && isObj(p.message) && p.message.role === "user") firstMessage = extractUserText(p.message) || firstMessage;
 			}
 		}
-
-		if (
-			slice.includes(BUF_SUBAGENT) ||
-			slice.includes(BUF_SUBAGENT_RESULT) ||
-			slice.includes(BUF_SUBAGENT_RESUME)
-		) {
-			try {
-				const parsed = JSON.parse(getStr()) as Record<string, unknown>;
-				if (parsed && typeof parsed === "object") subagentEntries.push(parsed);
-			} catch {
-				// ignore malformed line
-			}
+		if (isSub) {
+			const p = tryJson(getStr());
+			if (p) subagentEntries.push(p);
 		}
 	};
 
+	return {
+		isInvalid: () => invalidHeader,
+		feedLine(line: string, checkSub: boolean) {
+			if (!line || invalidHeader) return;
+			if (!header) { feedFlags(() => line, false, false, false, false, false); return; }
+			const isMsg = line.includes('"type":"message"') || line.includes('"type": "message"');
+			feedFlags(() => line, line.includes('"session_info"'), isMsg, isMsg && !firstMessage && (line.includes('"role":"user"') || line.includes('"role": "user"')), checkSub && hasSubTagStr(line), false);
+		},
+		feedBuf(lineBuf: Buffer) {
+			if (invalidHeader || lineBuf.length === 0) return;
+			const len = lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
+			if (len <= 0) return;
+			const slice = len === lineBuf.length ? lineBuf : lineBuf.subarray(0, len);
+			let decoded: string | undefined;
+			const getStr = () => (decoded ??= slice.toString("utf8"));
+			if (!header) { feedFlags(getStr, false, false, false, false, false); return; }
+			const isMsg = slice.includes(BUF_MSG_1) || slice.includes(BUF_MSG_2);
+			feedFlags(
+				getStr,
+				slice.includes(BUF_SESSION_INFO),
+				isMsg,
+				isMsg && !firstMessage && (slice.includes(BUF_USER_1) || slice.includes(BUF_USER_2)),
+				BUF_SUB_TAGS.some((t) => slice.includes(t)),
+				slice.length > CHUNK_SCAN_THRESHOLD_BYTES,
+			);
+		},
+		finish(): { info: SessionInfo | null; subagentLinks: DiscoveredSubagentLink[] } {
+			if (!header || invalidHeader) return { info: null, subagentLinks: [] };
+			const headerTime = typeof header.timestamp === "string" ? Date.parse(header.timestamp) : NaN;
+			const msgTs = parseTimestampFromMessageLine(lastMessageLine);
+			const lastActivityMs = Math.max(Number.isNaN(headerTime) ? st.mtimeMs : headerTime, Number.isFinite(msgTs) && msgTs > 0 ? msgTs : 0);
+			return {
+				info: {
+					path: norm,
+					id: typeof header.id === "string" && header.id ? header.id : basename(norm, ".jsonl"),
+					cwd: typeof header.cwd === "string" ? header.cwd : "",
+					name,
+					parentSessionPath: typeof header.parentSession === "string" ? header.parentSession : undefined,
+					created: new Date(Number.isNaN(headerTime) ? st.birthtimeMs || st.mtimeMs : headerTime),
+					modified: new Date(Math.max(lastActivityMs, st.mtimeMs)),
+					messageCount,
+					firstMessage: firstMessage || "(no messages)",
+					allMessagesText: "",
+				},
+				subagentLinks: subagentEntries.length > 0 ? extractSubagentLinksFromEntries(norm, subagentEntries) : [],
+			};
+		},
+	};
+}
+
+function scanLargeSessionFileChunked(norm: string, st: ReturnType<typeof statSync>) {
+	const scanner = createSessionScanner(norm, st);
 	const fd = openSync(norm, "r");
 	try {
 		const chunk = Buffer.allocUnsafe(CHUNK_SCAN_BUFFER_BYTES);
 		let carry: Buffer | null = null;
-		let skipOversizedLine = false;
+		let skipOversized = false;
 		let pos = 0;
-
-		while (pos < st.size && !invalidHeader) {
+		while (pos < st.size && !scanner.isInvalid()) {
 			const bytesRead = readSync(fd, chunk, 0, CHUNK_SCAN_BUFFER_BYTES, pos);
 			if (bytesRead <= 0) break;
 			pos += bytesRead;
-
 			let start = 0;
-			while (start < bytesRead && !invalidHeader) {
+			while (start < bytesRead && !scanner.isInvalid()) {
 				const nl = chunk.indexOf(0x0a, start);
 				if (nl === -1 || nl >= bytesRead) {
-					if (!skipOversizedLine) {
+					if (!skipOversized) {
 						const tail = chunk.subarray(start, bytesRead);
-						const nextLen = (carry?.length ?? 0) + tail.length;
-						if (nextLen > MAX_SINGLE_LINE_BYTES) {
-							carry = null;
-							skipOversizedLine = true;
-						} else {
-							carry = carry ? Buffer.concat([carry, tail]) : Buffer.from(tail);
-						}
+						if ((carry?.length ?? 0) + tail.length > MAX_SINGLE_LINE_BYTES) { carry = null; skipOversized = true; }
+						else carry = carry ? Buffer.concat([carry, tail]) : Buffer.from(tail);
 					}
 					break;
 				}
-
-				if (skipOversizedLine) {
-					skipOversizedLine = false;
-					carry = null;
-				} else if (carry) {
+				if (skipOversized) { skipOversized = false; carry = null; }
+				else if (carry) {
 					const piece = chunk.subarray(start, nl);
-					if (carry.length + piece.length <= MAX_SINGLE_LINE_BYTES) {
-						processLineBuffer(Buffer.concat([carry, piece]));
-					}
+					if (carry.length + piece.length <= MAX_SINGLE_LINE_BYTES) scanner.feedBuf(Buffer.concat([carry, piece]));
 					carry = null;
-				} else {
-					processLineBuffer(chunk.subarray(start, nl));
-				}
+				} else scanner.feedBuf(chunk.subarray(start, nl));
 				start = nl + 1;
 			}
 		}
-
-		if (carry && !skipOversizedLine && !invalidHeader) {
-			processLineBuffer(carry);
-		}
+		if (carry && !skipOversized && !scanner.isInvalid()) scanner.feedBuf(carry);
 	} finally {
 		closeSync(fd);
 	}
-
-	if (!header || invalidHeader) {
-		return { info: null, subagentLinks: [] };
-	}
-
-	const headerTime = typeof (header as Record<string, unknown>).timestamp === "string"
-		? Date.parse(String((header as Record<string, unknown>).timestamp))
-		: NaN;
-	let lastActivityMs = Number.isNaN(headerTime) ? st.mtimeMs : headerTime;
-	const msgTs = parseTimestampFromMessageLine(lastMessageLine);
-	if (Number.isFinite(msgTs) && msgTs > 0) {
-		lastActivityMs = Math.max(lastActivityMs, msgTs);
-	}
-
-	const h = header as Record<string, unknown>;
-	const created = new Date(Number.isNaN(headerTime) ? st.birthtimeMs || st.mtimeMs : headerTime);
-	const modified = new Date(Math.max(lastActivityMs, st.mtimeMs));
-	const info: SessionInfo = {
-		path: norm,
-		id: typeof h.id === "string" && h.id ? h.id : basename(norm, ".jsonl"),
-		cwd: typeof h.cwd === "string" ? h.cwd : "",
-		name,
-		parentSessionPath: typeof h.parentSession === "string" ? h.parentSession : undefined,
-		created,
-		modified,
-		messageCount,
-		firstMessage: firstMessage || "(no messages)",
-		allMessagesText: "",
-	};
-	const subagentLinks =
-		subagentEntries.length > 0 ? extractSubagentLinksFromEntries(norm, subagentEntries) : [];
-	return { info, subagentLinks };
+	return scanner.finish();
 }
 
-function scanSessionFileFast(filePath: string): {
-	info: SessionInfo | null;
-	subagentLinks: DiscoveredSubagentLink[];
-	cacheHit: boolean;
-} {
+function scanSessionFileFast(filePath: string): { info: SessionInfo | null; subagentLinks: DiscoveredSubagentLink[]; cacheHit: boolean } {
 	const norm = normalizeThreadPath(filePath);
 	if (!norm) return { info: null, subagentLinks: [], cacheHit: true };
-	let st: ReturnType<typeof statSync>;
-	try {
-		st = statSync(norm);
-	} catch {
-		fastSessionScanCache.delete(norm);
-		return { info: null, subagentLinks: [], cacheHit: false };
-	}
+	const st = safeStat(norm);
+	if (!st) { fastSessionScanCache.delete(norm); return { info: null, subagentLinks: [], cacheHit: false }; }
 	const cached = fastSessionScanCache.get(norm);
 	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
 		return { info: cached.info, subagentLinks: cached.subagentLinks, cacheHit: true };
 	}
-
 	try {
+		let scanned: { info: SessionInfo | null; subagentLinks: DiscoveredSubagentLink[] };
 		if (st.size > CHUNK_SCAN_THRESHOLD_BYTES) {
-			const scanned = scanLargeSessionFileChunked(norm, st);
-			fastSessionScanCache.set(norm, {
-				mtimeMs: st.mtimeMs,
-				size: st.size,
-				info: scanned.info,
-				subagentLinks: scanned.subagentLinks,
-			});
-			return { ...scanned, cacheHit: false };
-		}
-
-		const raw = readFileSync(norm, "utf8");
-		const lines = raw.split("\n");
-		let header: Record<string, unknown> | null = null;
-		let name: string | undefined;
-		let firstMessage = "";
-		let messageCount = 0;
-		let lastMessageLine = "";
-		const subagentEntries: Record<string, unknown>[] = [];
-		const hasSubagent =
-			raw.includes('"subagent"') ||
-			raw.includes('"subagent_result"') ||
-			raw.includes('"subagent_resume"');
-
-		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i]!;
-			if (!line) continue;
-			if (!header) {
-				try {
-					const parsed = JSON.parse(stripUtf8Bom(line)) as Record<string, unknown>;
-					if (parsed?.type !== "session") {
-						fastSessionScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, info: null, subagentLinks: [] });
-						return { info: null, subagentLinks: [], cacheHit: false };
-					}
-					header = parsed;
-				} catch {
-					fastSessionScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, info: null, subagentLinks: [] });
-					return { info: null, subagentLinks: [], cacheHit: false };
-				}
-				continue;
+			scanned = scanLargeSessionFileChunked(norm, st);
+		} else {
+			const raw = readFileSync(norm, "utf8");
+			const hasSub = hasSubTagStr(raw);
+			const scanner = createSessionScanner(norm, st);
+			for (const line of raw.split("\n")) {
+				scanner.feedLine(line, hasSub);
+				if (scanner.isInvalid()) break;
 			}
-
-			if (line.includes('"session_info"')) {
-				try {
-					const parsed = JSON.parse(line) as { type?: unknown; name?: unknown };
-					if (parsed.type === "session_info") {
-						name = typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : undefined;
-					}
-				} catch {
-					// ignore malformed line
-				}
-			}
-
-			const isMessageLine = line.includes('"type":"message"') || line.includes('"type": "message"');
-			if (isMessageLine) {
-				messageCount++;
-				lastMessageLine = line;
-				if (!firstMessage && (line.includes('"role":"user"') || line.includes('"role": "user"'))) {
-					try {
-						const parsed = JSON.parse(line) as { type?: unknown; message?: Record<string, unknown> };
-						if (parsed.type === "message" && parsed.message?.role === "user") {
-							const text = extractUserTextFromMessage(parsed.message);
-							if (text) firstMessage = text;
-						}
-					} catch {
-						// ignore malformed line
-					}
-				}
-			}
-
-			if (
-				hasSubagent &&
-				(line.includes('"subagent"') ||
-					line.includes('"subagent_result"') ||
-					line.includes('"subagent_resume"'))
-			) {
-				try {
-					const parsed = JSON.parse(line) as Record<string, unknown>;
-					if (parsed && typeof parsed === "object") subagentEntries.push(parsed);
-				} catch {
-					// ignore malformed line
-				}
-			}
+			scanned = scanner.finish();
 		}
-
-		if (!header) {
-			fastSessionScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, info: null, subagentLinks: [] });
-			return { info: null, subagentLinks: [], cacheHit: false };
-		}
-
-		const headerTime = typeof header.timestamp === "string" ? Date.parse(header.timestamp) : NaN;
-		let lastActivityMs = Number.isNaN(headerTime) ? st.mtimeMs : headerTime;
-		const msgTs = parseTimestampFromMessageLine(lastMessageLine);
-		if (Number.isFinite(msgTs) && msgTs > 0) {
-			lastActivityMs = Math.max(lastActivityMs, msgTs);
-		}
-
-		const created = new Date(Number.isNaN(headerTime) ? st.birthtimeMs || st.mtimeMs : headerTime);
-		const modified = new Date(Math.max(lastActivityMs, st.mtimeMs));
-		const info: SessionInfo = {
-			path: norm,
-			id: typeof header.id === "string" && header.id ? header.id : basename(norm, ".jsonl"),
-			cwd: typeof header.cwd === "string" ? header.cwd : "",
-			name,
-			parentSessionPath: typeof header.parentSession === "string" ? header.parentSession : undefined,
-			created,
-			modified,
-			messageCount,
-			firstMessage: firstMessage || "(no messages)",
-			allMessagesText: "",
-		};
-		const subagentLinks =
-			subagentEntries.length > 0 ? extractSubagentLinksFromEntries(norm, subagentEntries) : [];
-
-		fastSessionScanCache.set(norm, { mtimeMs: st.mtimeMs, size: st.size, info, subagentLinks });
-		return { info, subagentLinks, cacheHit: false };
+		cacheFastScan(norm, { mtimeMs: st.mtimeMs, size: st.size, info: scanned.info, subagentLinks: scanned.subagentLinks });
+		return { ...scanned, cacheHit: false };
 	} catch {
 		return { info: null, subagentLinks: [], cacheHit: false };
 	}
 }
 
-async function scanSessionsFromDirsAsync(
-	dirs: readonly string[],
-	agentDir?: string,
-	pruneMissing = false,
-): Promise<{
-	sessions: SessionInfo[];
-	subagentLinks: DiscoveredSubagentLink[];
-}> {
-	if (agentDir) {
-		ensureDiskSessionIndexLoaded(agentDir);
-	}
+async function scanSessionsFromDirsAsync(dirs: readonly string[], agentDir?: string, pruneMissing = false) {
+	if (agentDir) ensureDiskSessionIndexLoaded(agentDir);
 	const sessions: SessionInfo[] = [];
 	const subagentLinks: DiscoveredSubagentLink[] = [];
 	const seenFiles = new Set<string>();
 	let dirty = false;
 	let batchStart = Date.now();
-
 	for (const dir of dirs) {
 		if (!dir || !existsSync(dir)) continue;
 		let files: string[];
-		try {
-			files = readdirSync(dir);
-		} catch {
-			continue;
-		}
+		try { files = readdirSync(dir); } catch { continue; }
 		for (const file of files) {
 			if (!file.endsWith(".jsonl")) continue;
 			const full = normalizeThreadPath(join(dir, file));
@@ -1637,172 +850,98 @@ async function scanSessionsFromDirsAsync(
 			const scanned = scanSessionFileFast(full);
 			if (!scanned.cacheHit) {
 				dirty = true;
-				// Yield periodically during cold scans so the TUI stays 100% responsive
 				if (Date.now() - batchStart >= 12) {
-					await new Promise<void>((resolveYield) => setImmediate(resolveYield));
+					await new Promise<void>((r) => setImmediate(r));
 					batchStart = Date.now();
 				}
 			}
 			if (scanned.info) sessions.push(scanned.info);
-			if (scanned.subagentLinks.length > 0) subagentLinks.push(...scanned.subagentLinks);
+			if (scanned.subagentLinks.length) subagentLinks.push(...scanned.subagentLinks);
 		}
 	}
-
-	if (agentDir && dirty) {
-		persistDiskSessionIndex(agentDir, pruneMissing ? seenFiles : undefined);
-	}
-
+	if (agentDir && dirty) persistDiskSessionIndex(agentDir, pruneMissing ? seenFiles : undefined);
 	return { sessions, subagentLinks };
 }
 
-/**
- * Fast stat + disk-index cached session scanner for a single session directory.
- * Shared with `forks.ts` so `refreshForks` avoids redundantly re-parsing `.jsonl` files.
- */
-export async function scanSessionsInDir(
-	dir: string,
-	agentDir = resolveAgentDir(),
-): Promise<SessionInfo[]> {
-	if (!dir || !existsSync(dir)) return [];
-	const { sessions } = await scanSessionsFromDirsAsync([dir], agentDir, false);
-	return sessions;
+export async function scanSessionsInDir(dir: string, agentDir = resolveAgentDir()): Promise<SessionInfo[]> {
+	return dir && existsSync(dir) ? (await scanSessionsFromDirsAsync([dir], agentDir, false)).sessions : [];
 }
 
-/**
- * Discovers the unified cross-project Thread Tree by combining:
- * - Fast stat-cached + disk-indexed scanning across ALL Pi project session directories (under `<agentDir>/sessions/`)
- * - Current workspace session dir (including custom `--session-dir` overrides)
- * - Subagent links parsed from full session files (chunked for >512KB files) & live Herdr panes
- * - Live Herdr snapshot (if inside Herdr)
- * - Persisted resolve/metadata store
- */
 export async function listWorkspaceThreadTree(options: {
-	cwd: string;
-	sessionDir?: string;
-	includeAllProjects?: boolean;
-	agentDir?: string;
-	currentSessionFile?: string;
-	currentSessionId?: string;
-	currentSessionName?: string;
-	currentBranchEntries?: readonly Record<string, unknown>[];
-	currentStreaming?: boolean;
-	currentBlocked?: boolean;
-	currentPaneId?: string;
-	herdrSnapshot?: HerdrSnapshot | null;
-	persisted?: PersistedThreadStore;
+	cwd: string; sessionDir?: string; includeAllProjects?: boolean; agentDir?: string;
+	currentSessionFile?: string; currentSessionId?: string; currentSessionName?: string;
+	currentBranchEntries?: readonly Obj[]; currentStreaming?: boolean; currentBlocked?: boolean;
+	currentPaneId?: string; herdrSnapshot?: HerdrSnapshot | null; persisted?: PersistedThreadStore;
 }): Promise<ThreadNode[]> {
 	const resolvedAgentDir = options.agentDir ?? resolveAgentDir();
 	const sessionsRoot = normalizeThreadPath(join(resolvedAgentDir, "sessions"));
 	const normSessionDir = options.sessionDir ? normalizeThreadPath(options.sessionDir) : "";
-	const sessionsRootWithSep = sessionsRoot
-		? sessionsRoot.endsWith(sep)
-			? sessionsRoot
-			: `${sessionsRoot}${sep}`
-		: "";
 	const isCustomSessionDir = Boolean(
-		normSessionDir &&
-			sessionsRoot &&
-			normSessionDir !== sessionsRoot &&
-			!normSessionDir.startsWith(sessionsRootWithSep) &&
-			!normSessionDir.startsWith(`${sessionsRoot}/`),
+		normSessionDir && sessionsRoot && normSessionDir !== sessionsRoot &&
+		!normSessionDir.startsWith(sessionsRoot.endsWith(sep) ? sessionsRoot : `${sessionsRoot}${sep}`) &&
+		!normSessionDir.startsWith(`${sessionsRoot}/`),
 	);
 	const includeAllProjects = options.includeAllProjects ?? !isCustomSessionDir;
-
 	const sessionsByPath = new Map<string, SessionInfo>();
 	const subagentLinks: DiscoveredSubagentLink[] = [];
 	const scannedParents = new Set<string>();
+	const addSessions = (list: readonly SessionInfo[], markScanned: boolean) => {
+		for (const s of list) {
+			const n = normalizeThreadPath(s.path);
+			if (!n) continue;
+			sessionsByPath.set(n, s);
+			if (markScanned) scannedParents.add(n);
+		}
+	};
 
 	if (includeAllProjects) {
-		const dirsToScan: string[] = [];
+		const dirs: string[] = [];
 		if (sessionsRoot && existsSync(sessionsRoot)) {
 			try {
-				for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
-					if (entry.isDirectory() || entry.isSymbolicLink()) {
-						dirsToScan.push(join(sessionsRoot, entry.name));
-					}
+				for (const e of readdirSync(sessionsRoot, { withFileTypes: true })) {
+					if (e.isDirectory() || e.isSymbolicLink()) dirs.push(join(sessionsRoot, e.name));
 				}
-			} catch {
-				// ignore unreadable sessions root
-			}
+			} catch {}
 		}
-		if (normSessionDir && !dirsToScan.includes(normSessionDir)) {
-			dirsToScan.push(normSessionDir);
-		}
-		const scanned = await scanSessionsFromDirsAsync(dirsToScan, resolvedAgentDir, true);
-		for (const s of scanned.sessions) {
-			const norm = normalizeThreadPath(s.path);
-			if (norm) {
-				sessionsByPath.set(norm, s);
-				scannedParents.add(norm);
-			}
-		}
+		if (normSessionDir && !dirs.includes(normSessionDir)) dirs.push(normSessionDir);
+		const scanned = await scanSessionsFromDirsAsync(dirs, resolvedAgentDir, true);
+		addSessions(scanned.sessions, true);
+		subagentLinks.push(...scanned.subagentLinks);
+	} else if (normSessionDir && existsSync(normSessionDir)) {
+		const scanned = await scanSessionsFromDirsAsync([normSessionDir], resolvedAgentDir, false);
+		addSessions(scanned.sessions, true);
 		subagentLinks.push(...scanned.subagentLinks);
 	} else {
-		let localSessions: SessionInfo[] = [];
-		if (normSessionDir && existsSync(normSessionDir)) {
-			const scanned = await scanSessionsFromDirsAsync([normSessionDir], resolvedAgentDir, false);
-			localSessions = scanned.sessions;
-			subagentLinks.push(...scanned.subagentLinks);
-			for (const s of scanned.sessions) {
-				const norm = normalizeThreadPath(s.path);
-				if (norm) scannedParents.add(norm);
-			}
-		} else {
-			try {
-				localSessions = await SessionManager.list(options.cwd, options.sessionDir);
-			} catch {
-				localSessions = [];
-			}
-		}
-		for (const s of localSessions) {
-			const norm = normalizeThreadPath(s.path);
-			if (norm) sessionsByPath.set(norm, s);
-		}
+		try { addSessions(await SessionManager.list(options.cwd, options.sessionDir), false); } catch {}
 	}
 
 	const currentNorm = normalizeThreadPath(options.currentSessionFile);
-	if (currentNorm && options.currentBranchEntries && options.currentBranchEntries.length > 0) {
+	if (currentNorm && options.currentBranchEntries?.length) {
 		scannedParents.add(currentNorm);
-		subagentLinks.push(
-			...extractSubagentLinksFromEntries(currentNorm, options.currentBranchEntries),
-		);
+		subagentLinks.push(...extractSubagentLinksFromEntries(currentNorm, options.currentBranchEntries));
 	}
 
-	// Ensure current session file and live Herdr panes are always scanned even if stored outside default dirs
 	const extraPaths: string[] = [];
 	if (currentNorm) extraPaths.push(currentNorm);
-	if (options.herdrSnapshot) {
-		for (const pane of options.herdrSnapshot.panes) {
-			const p = normalizeThreadPath(pane.agent_session?.value);
-			if (p) extraPaths.push(p);
-		}
+	for (const pane of options.herdrSnapshot?.panes ?? []) {
+		const p = normOpt(pane.agent_session?.value);
+		if (p) extraPaths.push(p);
 	}
-	if (!includeAllProjects) {
-		for (const p of sessionsByPath.keys()) {
-			extraPaths.push(p);
-		}
-	}
+	if (!includeAllProjects) extraPaths.push(...sessionsByPath.keys());
 	for (const p of extraPaths) {
 		if (!p) continue;
 		if (!sessionsByPath.has(p) && existsSync(p)) {
 			const scanned = scanSessionFileFast(p);
 			if (scanned.info) sessionsByPath.set(p, scanned.info);
-			if (!scannedParents.has(p)) {
-				scannedParents.add(p);
-				subagentLinks.push(...scanned.subagentLinks);
-			}
-			continue;
-		}
-		if (!scannedParents.has(p)) {
+			if (!scannedParents.has(p)) { scannedParents.add(p); subagentLinks.push(...scanned.subagentLinks); }
+		} else if (!scannedParents.has(p)) {
 			scannedParents.add(p);
 			subagentLinks.push(...extractSubagentLinksFromSessionFile(p));
 		}
 	}
 
-	const sessions = Array.from(sessionsByPath.values());
-
 	return buildThreadTree({
-		sessions,
+		sessions: Array.from(sessionsByPath.values()),
 		herdrSnapshot: options.herdrSnapshot,
 		subagentLinks,
 		persisted: options.persisted,
@@ -1816,181 +955,145 @@ export async function listWorkspaceThreadTree(options: {
 	});
 }
 
-/**
- * Creates a true parallel Pi fork session file on disk up to `entryId` WITHOUT mutating
- * or replacing the currently running Pi session. Supports both same-dir parallel forks
- * and isolated worktree forks (`targetCwd` updated in the new session header).
- */
 export function createParallelForkSession(options: {
-	sourceSessionFile: string;
-	entryId?: string;
-	name: string;
-	targetCwd: string;
-	sessionDir?: string;
-	sourceCheckpointId?: string;
-	worktreeBranch?: string;
-	worktreePath?: string;
-	store?: PersistedThreadStore;
-	storePath?: string;
+	sourceSessionFile: string; entryId?: string; name: string; targetCwd: string; sessionDir?: string;
+	sourceCheckpointId?: string; worktreeBranch?: string; worktreePath?: string; store?: PersistedThreadStore; storePath?: string;
 }): { ok: boolean; sessionPath?: string; name: string; error?: string } {
 	const sourceNorm = normalizeThreadPath(options.sourceSessionFile);
 	const cleanName = options.name.replace(/[\r\n]+/g, " ").trim() || "Forked session";
-	if (!sourceNorm || !existsSync(sourceNorm)) {
-		return { ok: false, name: cleanName, error: "Source session file not found on disk" };
-	}
-
+	if (!sourceNorm || !existsSync(sourceNorm)) return { ok: false, name: cleanName, error: "Source session file not found on disk" };
 	try {
-		let newSessionPath: string | undefined;
-		if (options.entryId) {
-			const isolated = SessionManager.open(sourceNorm, options.sessionDir);
-			newSessionPath = isolated.createBranchedSession(options.entryId);
-		} else {
-			const forked = SessionManager.forkFrom(sourceNorm, options.targetCwd, options.sessionDir);
-			newSessionPath = forked.getSessionFile();
-		}
+		const newSessionPath = options.entryId
+			? SessionManager.open(sourceNorm, options.sessionDir).createBranchedSession(options.entryId)
+			: SessionManager.forkFrom(sourceNorm, options.targetCwd, options.sessionDir).getSessionFile();
+		if (!newSessionPath || !existsSync(newSessionPath)) return { ok: false, name: cleanName, error: "Failed to write branched session file" };
 
-		if (!newSessionPath || !existsSync(newSessionPath)) {
-			return { ok: false, name: cleanName, error: "Failed to write branched session file" };
-		}
-
-		// Ensure header points to targetCwd (for worktree forks) and preserves parentSession link
 		const raw = normalizeLineEndings(stripUtf8Bom(readFileSync(newSessionPath, "utf8")));
-		const nlIdx = raw.indexOf("\n");
-		const firstLine = nlIdx === -1 ? raw : raw.slice(0, nlIdx);
-		const rest = nlIdx === -1 ? "" : raw.slice(nlIdx);
+		const nl = raw.indexOf("\n");
 		try {
-			const header = JSON.parse(firstLine) as Record<string, unknown>;
+			const header = JSON.parse(nl === -1 ? raw : raw.slice(0, nl)) as Obj;
 			if (header.type === "session") {
 				header.cwd = options.targetCwd;
 				header.parentSession = sourceNorm;
-				writeFileSync(newSessionPath, `${JSON.stringify(header)}${rest}`, "utf8");
+				writeFileSync(newSessionPath, `${JSON.stringify(header)}${nl === -1 ? "" : raw.slice(nl)}`, "utf8");
 			}
-		} catch {
-			// keep file as-is if header parse fails
-		}
-
-		// Persist display name via Pi's native session_info entry
-		try {
-			const opened = SessionManager.open(newSessionPath, options.sessionDir);
-			opened.appendSessionInfo(cleanName);
-		} catch {
-			// ignore name write failure
-		}
-
+		} catch {}
+		try { SessionManager.open(newSessionPath, options.sessionDir).appendSessionInfo(cleanName); } catch {}
 		if (options.store) {
-			upsertThreadMetadata(
-				options.store,
-				newSessionPath,
-				{
-					name: cleanName,
-					kind: "fork",
-					parentSessionPath: sourceNorm,
-					sourceCheckpointId: options.sourceCheckpointId,
-					worktreeBranch: options.worktreeBranch,
-					worktreePath: options.worktreePath,
-				},
-				options.storePath,
-			);
+			upsertThreadMetadata(options.store, newSessionPath, {
+				name: cleanName, kind: "fork", parentSessionPath: sourceNorm,
+				sourceCheckpointId: options.sourceCheckpointId, worktreeBranch: options.worktreeBranch, worktreePath: options.worktreePath,
+			}, options.storePath);
 		}
-
 		return { ok: true, sessionPath: normalizeThreadPath(newSessionPath), name: cleanName };
 	} catch (err) {
-		return {
-			ok: false,
-			name: cleanName,
-			error: err instanceof Error ? err.message : String(err),
-		};
+		return { ok: false, name: cleanName, error: err instanceof Error ? err.message : String(err) };
 	}
 }
 
-/**
- * Creates a brand-new empty Pi session file on disk (flushing the v3 header + session_info name)
- * WITHOUT mutating or replacing the currently running Pi session. Supports both same-dir fresh
- * threads and isolated Git worktree threads.
- */
 export function createFreshThreadSession(options: {
-	name: string;
-	targetCwd: string;
-	sessionDir?: string;
-	worktreeBranch?: string;
-	worktreePath?: string;
-	store?: PersistedThreadStore;
-	storePath?: string;
+	name: string; targetCwd: string; sessionDir?: string;
+	worktreeBranch?: string; worktreePath?: string; store?: PersistedThreadStore; storePath?: string;
 }): { ok: boolean; sessionPath?: string; name: string; error?: string } {
 	const cleanName = options.name.replace(/[\r\n]+/g, " ").trim() || "New thread";
 	try {
 		const fresh = SessionManager.create(options.targetCwd, options.sessionDir);
 		fresh.appendSessionInfo(cleanName);
 		const rawPath = fresh.getSessionFile();
-		if (!rawPath) {
-			return { ok: false, name: cleanName, error: "Could not allocate new session file path" };
-		}
 		const header = fresh.getHeader();
-		if (!header) {
-			return { ok: false, name: cleanName, error: "Could not construct session header" };
-		}
+		if (!rawPath) return { ok: false, name: cleanName, error: "Could not allocate new session file path" };
+		if (!header) return { ok: false, name: cleanName, error: "Could not construct session header" };
 		mkdirSync(dirname(rawPath), { recursive: true });
-		const lines = [
-			JSON.stringify({ ...header, cwd: options.targetCwd }),
-			...fresh.getEntries().map((e) => JSON.stringify(e)),
-		];
-		writeFileSync(rawPath, `${lines.join("\n")}\n`, "utf8");
-
+		writeFileSync(rawPath, `${[JSON.stringify({ ...header, cwd: options.targetCwd }), ...fresh.getEntries().map((e) => JSON.stringify(e))].join("\n")}\n`, "utf8");
 		const normPath = normalizeThreadPath(rawPath);
 		if (options.store) {
-			upsertThreadMetadata(
-				options.store,
-				normPath,
-				{
-					name: cleanName,
-					kind: "main",
-					worktreeBranch: options.worktreeBranch,
-					worktreePath: options.worktreePath,
-				},
-				options.storePath,
-			);
+			upsertThreadMetadata(options.store, normPath, { name: cleanName, kind: "main", worktreeBranch: options.worktreeBranch, worktreePath: options.worktreePath }, options.storePath);
 		}
 		return { ok: true, sessionPath: normPath, name: cleanName };
 	} catch (err) {
-		return {
-			ok: false,
-			name: cleanName,
-			error: err instanceof Error ? err.message : String(err),
-		};
+		return { ok: false, name: cleanName, error: err instanceof Error ? err.message : String(err) };
 	}
 }
 
-function statusPriority(status: ThreadStatus): number {
-	switch (status) {
-		case "blocked":
-			return 5;
-		case "working":
-			return 4;
-		case "error":
-			return 3;
-		case "done":
-			return 2;
-		case "idle":
-			return 1;
-		default:
-			return 0;
-	}
-}
+const STATUS_PRIORITY: Partial<Record<ThreadStatus, number>> = { blocked: 5, working: 4, error: 3, done: 2, idle: 1 };
 
-export function resolveCurrentProjectRoot(
-	nodes: readonly ThreadNode[],
-	currentCwd?: string,
-): string {
+export function resolveCurrentProjectRoot(nodes: readonly ThreadNode[], currentCwd?: string): string {
 	const cur = nodes.find((n) => n.isCurrent && n.kind !== "project");
-	if (cur?.projectRoot) return cur.projectRoot;
-	if (cur?.cwd) return resolveProjectRoot(cur.cwd);
-	return currentCwd ? resolveProjectRoot(currentCwd) : "";
+	return cur?.projectRoot || (cur?.cwd ? resolveProjectRoot(cur.cwd) : currentCwd ? resolveProjectRoot(currentCwd) : "");
 }
 
-/**
- * Filter and flatten ThreadNodes for Global (project -> thread -> children),
- * Project (current project thread -> children), or History (project -> resolved thread -> children) view.
- */
+function buildThreadAdjacency(nodes: readonly ThreadNode[]) {
+	const byPath = new Map(nodes.map((n) => [n.sessionPath, n]));
+	const childrenByParent = new Map<string, ThreadNode[]>();
+	const roots: ThreadNode[] = [];
+	for (const n of nodes) {
+		const p = n.parentSessionPath;
+		if (p && p !== n.sessionPath && byPath.has(p)) pushTo(childrenByParent, p, n);
+		else roots.push(n);
+	}
+	return { byPath, childrenByParent, roots };
+}
+
+function flattenGroupTree(opts: {
+	prefixKey: string; roots: readonly ThreadNode[]; childrenByParent: Map<string, ThreadNode[]>;
+	rootProjectFor: (r: ThreadNode) => string; currentProjectRoot: string; activityMs: (n: ThreadNode) => number;
+	trackStatus: boolean; collapsedPaths?: ReadonlySet<string>;
+	visit: (node: ThreadNode, depth: number, anc: boolean[], isLast: boolean) => void; out: ThreadNode[];
+}): void {
+	const collect = (node: ThreadNode, acc: ThreadNode[], seen = new Set<string>()) => {
+		if (seen.has(node.sessionPath)) return;
+		seen.add(node.sessionPath); acc.push(node);
+		for (const k of opts.childrenByParent.get(node.sessionPath) ?? []) collect(k, acc, seen);
+	};
+	interface Bucket {
+		projectRoot: string; roots: ThreadNode[]; allThreads: ThreadNode[]; hasCurrent: boolean;
+		maxMs: number; minCreatedMs: number; bestStatus: ThreadStatus; explicitName?: string;
+	}
+	const buckets = new Map<string, Bucket>();
+	for (const root of opts.roots) {
+		const projRoot = opts.rootProjectFor(root);
+		let b = buckets.get(projRoot);
+		if (!b) {
+			b = {
+				projectRoot: projRoot, roots: [], allThreads: [],
+				hasCurrent: Boolean(opts.currentProjectRoot && projRoot === opts.currentProjectRoot),
+				maxMs: 0, minCreatedMs: Infinity, bestStatus: "parked", explicitName: root.projectName,
+			};
+			buckets.set(projRoot, b);
+		}
+		b.roots.push(root);
+		const sub: ThreadNode[] = [];
+		collect(root, sub);
+		for (const item of sub) {
+			b.allThreads.push(item);
+			if (opts.trackStatus && item.isCurrent) b.hasCurrent = true;
+			const ms = opts.activityMs(item);
+			if (ms > b.maxMs) b.maxMs = ms;
+			if (item.createdMs < b.minCreatedMs) b.minCreatedMs = item.createdMs;
+			if (opts.trackStatus && (STATUS_PRIORITY[item.status] ?? 0) > (STATUS_PRIORITY[b.bestStatus] ?? 0)) b.bestStatus = item.status;
+		}
+	}
+
+	const displayNames = buildProjectDisplayNames(buckets.keys());
+	const ordered = Array.from(buckets.values()).sort((a, b) =>
+		a.hasCurrent !== b.hasCurrent ? (a.hasCurrent ? -1 : 1) :
+		a.maxMs !== b.maxMs ? b.maxMs - a.maxMs :
+		(displayNames.get(a.projectRoot) ?? a.explicitName ?? a.projectRoot).localeCompare(displayNames.get(b.projectRoot) ?? b.explicitName ?? b.projectRoot),
+	);
+	for (const b of ordered) {
+		const projName = displayNames.get(b.projectRoot) ?? b.explicitName ?? basename(b.projectRoot) ?? b.projectRoot;
+		const groupKey = `${opts.prefixKey}${b.projectRoot}`;
+		opts.out.push({
+			id: groupKey, sessionPath: groupKey, kind: "project", name: projName, status: b.bestStatus, resolved: false,
+			cwd: b.projectRoot, projectRoot: b.projectRoot, projectName: projName, isCurrent: false, depth: 0, prefix: "",
+			hasChildren: b.allThreads.length > 0, childCount: b.allThreads.length,
+			messageCount: b.allThreads.reduce((s, t) => s + (t.messageCount || 0), 0),
+			createdMs: Number.isFinite(b.minCreatedMs) ? b.minCreatedMs : b.maxMs, modifiedMs: b.maxMs, isSynthetic: true,
+		});
+		if (!opts.collapsedPaths?.has(groupKey)) b.roots.forEach((r, i) => opts.visit(r, 1, [], i === b.roots.length - 1));
+	}
+}
+
 export function getVisibleThreadNodes(
 	nodes: readonly ThreadNode[],
 	filter: ThreadFilter,
@@ -1999,828 +1102,282 @@ export function getVisibleThreadNodes(
 ): ThreadNode[] {
 	const normFilter = normalizeThreadFilter(filter);
 	const realNodes = nodes.filter((n) => n.kind !== "project");
+	const currentProjectRoot = resolveCurrentProjectRoot(realNodes, currentCwd);
+	const out: ThreadNode[] = [];
+	const visited = new Set<string>();
+
+	const makeVisitor = (childrenByParent: Map<string, ThreadNode[]>, reuseUnchanged: boolean) => {
+		const visit = (node: ThreadNode, depth: number, anc: boolean[], isLast: boolean) => {
+			if (visited.has(node.sessionPath)) return;
+			visited.add(node.sessionPath);
+			const prefix = treePrefix(depth, anc, isLast);
+			const kids = (childrenByParent.get(node.sessionPath) ?? []).filter((k) => !visited.has(k.sessionPath));
+			const hasChildren = kids.length > 0;
+			out.push(
+				reuseUnchanged && node.depth === depth && node.prefix === prefix && node.hasChildren === hasChildren && node.childCount === kids.length
+					? node
+					: { ...node, depth, prefix, hasChildren, childCount: kids.length },
+			);
+			if (collapsedPaths?.has(node.sessionPath) && hasChildren) return;
+			const nextAnc = depth > 0 ? [...anc, !isLast] : [];
+			kids.forEach((k, i) => visit(k, depth + 1, nextAnc, i === kids.length - 1));
+		};
+		return visit;
+	};
 
 	if (normFilter === "history") {
 		const resolvedNodes = realNodes.filter((n) => n.resolved);
-		if (resolvedNodes.length === 0) return [];
-
-		const resolvedByPath = new Map<string, ThreadNode>();
-		for (const n of resolvedNodes) {
-			resolvedByPath.set(n.sessionPath, n);
-		}
-		const histChildrenByParent = new Map<string, ThreadNode[]>();
-		const histRoots: ThreadNode[] = [];
-		for (const n of resolvedNodes) {
-			const parentKey = n.parentSessionPath;
-			if (parentKey && parentKey !== n.sessionPath && resolvedByPath.has(parentKey)) {
-				const bucket = histChildrenByParent.get(parentKey) ?? [];
-				bucket.push(n);
-				histChildrenByParent.set(parentKey, bucket);
-			} else {
-				histRoots.push(n);
-			}
-		}
-
-		const histActivityCache = new Map<string, number>();
-		const histActivityMs = (node: ThreadNode, seen = new Set<string>()): number => {
-			if (histActivityCache.has(node.sessionPath)) return histActivityCache.get(node.sessionPath)!;
-			if (seen.has(node.sessionPath)) return Math.max(node.resolvedAt ?? 0, node.modifiedMs);
-			seen.add(node.sessionPath);
-			let best = Math.max(node.resolvedAt ?? 0, node.modifiedMs);
-			for (const kid of histChildrenByParent.get(node.sessionPath) ?? []) {
-				best = Math.max(best, histActivityMs(kid, seen));
-			}
-			histActivityCache.set(node.sessionPath, best);
+		if (!resolvedNodes.length) return [];
+		const { childrenByParent, roots } = buildThreadAdjacency(resolvedNodes);
+		const actCache = new Map<string, number>();
+		const histAct = (n: ThreadNode, seen = new Set<string>()): number => {
+			if (actCache.has(n.sessionPath)) return actCache.get(n.sessionPath)!;
+			const base = Math.max(n.resolvedAt ?? 0, n.modifiedMs);
+			if (seen.has(n.sessionPath)) return base;
+			seen.add(n.sessionPath);
+			let best = base;
+			for (const k of childrenByParent.get(n.sessionPath) ?? []) best = Math.max(best, histAct(k, seen));
+			actCache.set(n.sessionPath, best);
 			return best;
 		};
+		const cmpHist = (a: ThreadNode, b: ThreadNode) =>
+			histAct(b) - histAct(a) || Math.max(b.resolvedAt ?? 0, b.modifiedMs) - Math.max(a.resolvedAt ?? 0, a.modifiedMs) || b.modifiedMs - a.modifiedMs || a.name.localeCompare(b.name);
+		roots.sort(cmpHist);
+		for (const kids of childrenByParent.values()) kids.sort(cmpHist);
 
-		const compareHistory = (a: ThreadNode, b: ThreadNode): number =>
-			histActivityMs(b) - histActivityMs(a) ||
-			Math.max(b.resolvedAt ?? 0, b.modifiedMs) - Math.max(a.resolvedAt ?? 0, a.modifiedMs) ||
-			b.modifiedMs - a.modifiedMs ||
-			a.name.localeCompare(b.name);
-
-		histRoots.sort(compareHistory);
-		for (const kids of histChildrenByParent.values()) {
-			kids.sort(compareHistory);
-		}
-
-		// Collect non-worktree roots across ALL threads so deleted worktree history still maps back to its project
 		const knownRoots = new Set<string>();
-		const curProjRaw = currentCwd ? resolveProjectRoot(currentCwd) : "";
-		if (curProjRaw && !HERDR_WORKTREES_RE.test(curProjRaw)) knownRoots.add(curProjRaw);
-		for (const n of realNodes) {
-			const pr = n.projectRoot || resolveProjectRoot(n.cwd);
-			if (pr && !HERDR_WORKTREES_RE.test(pr)) knownRoots.add(pr);
-		}
-		const rootProjectFor = (r: ThreadNode): string =>
-			r.projectRoot || resolveProjectRoot(r.cwd, knownRoots) || normalizeThreadPath(r.cwd) || "default";
-		const currentProjectRoot = resolveCurrentProjectRoot(realNodes, currentCwd);
-
-		interface HistoryProjectBucket {
-			projectRoot: string;
-			roots: ThreadNode[];
-			allThreads: ThreadNode[];
-			hasCurrent: boolean;
-			maxActivityMs: number;
-			minCreatedMs: number;
-			explicitName?: string;
-		}
-
-		const collectHistSubtree = (root: ThreadNode, acc: ThreadNode[], seen = new Set<string>()) => {
-			if (seen.has(root.sessionPath)) return;
-			seen.add(root.sessionPath);
-			acc.push(root);
-			for (const kid of histChildrenByParent.get(root.sessionPath) ?? []) {
-				collectHistSubtree(kid, acc, seen);
-			}
-		};
-
-		const buckets = new Map<string, HistoryProjectBucket>();
-		for (const root of histRoots) {
-			const projRoot = rootProjectFor(root);
-			let bucket = buckets.get(projRoot);
-			if (!bucket) {
-				bucket = {
-					projectRoot: projRoot,
-					roots: [],
-					allThreads: [],
-					hasCurrent: Boolean(currentProjectRoot && projRoot === currentProjectRoot),
-					maxActivityMs: 0,
-					minCreatedMs: Number.POSITIVE_INFINITY,
-					explicitName: root.projectName,
-				};
-				buckets.set(projRoot, bucket);
-			}
-			bucket.roots.push(root);
-			const sub: ThreadNode[] = [];
-			collectHistSubtree(root, sub);
-			for (const item of sub) {
-				bucket.allThreads.push(item);
-				const actMs = Math.max(item.resolvedAt ?? 0, item.modifiedMs);
-				if (actMs > bucket.maxActivityMs) bucket.maxActivityMs = actMs;
-				if (item.createdMs < bucket.minCreatedMs) bucket.minCreatedMs = item.createdMs;
-			}
-		}
-
-		const displayNames = buildProjectDisplayNames(buckets.keys());
-		const orderedBuckets = Array.from(buckets.values()).sort((a, b) => {
-			if (a.hasCurrent !== b.hasCurrent) return a.hasCurrent ? -1 : 1;
-			if (a.maxActivityMs !== b.maxActivityMs) return b.maxActivityMs - a.maxActivityMs;
-			const na = displayNames.get(a.projectRoot) ?? a.explicitName ?? a.projectRoot;
-			const nb = displayNames.get(b.projectRoot) ?? b.explicitName ?? b.projectRoot;
-			return na.localeCompare(nb);
+		addKnownRoots(knownRoots, [currentCwd, ...realNodes.map((n) => n.projectRoot || n.cwd)]);
+		flattenGroupTree({
+			prefixKey: "history:project:", roots, childrenByParent, currentProjectRoot, collapsedPaths, out,
+			rootProjectFor: (r) => r.projectRoot || resolveProjectRoot(r.cwd, knownRoots) || normalizeThreadPath(r.cwd) || "default",
+			activityMs: (n) => Math.max(n.resolvedAt ?? 0, n.modifiedMs),
+			trackStatus: false,
+			visit: makeVisitor(childrenByParent, false),
 		});
-
-		const histOut: ThreadNode[] = [];
-		const histVisited = new Set<string>();
-		const visitHist = (node: ThreadNode, depth: number, ancestorHasMore: boolean[], isLast: boolean) => {
-			if (histVisited.has(node.sessionPath)) return;
-			histVisited.add(node.sessionPath);
-
-			let prefix = "";
-			if (depth > 0) {
-				for (let i = 0; i < ancestorHasMore.length; i++) {
-					prefix += ancestorHasMore[i] ? "│ " : "  ";
-				}
-				prefix += isLast ? "└─" : "├─";
-			}
-
-			const kids = (histChildrenByParent.get(node.sessionPath) ?? []).filter(
-				(k) => !histVisited.has(k.sessionPath),
-			);
-			const hasChildren = kids.length > 0;
-			const childCount = kids.length;
-
-			histOut.push({
-				...node,
-				depth,
-				prefix,
-				hasChildren,
-				childCount,
-			});
-
-			if (collapsedPaths?.has(node.sessionPath) && hasChildren) {
-				return;
-			}
-			const nextAncestors = depth > 0 ? [...ancestorHasMore, !isLast] : [];
-			for (let i = 0; i < kids.length; i++) {
-				visitHist(kids[i]!, depth + 1, nextAncestors, i === kids.length - 1);
-			}
-		};
-
-		for (const bucket of orderedBuckets) {
-			const projName =
-				displayNames.get(bucket.projectRoot) ??
-				bucket.explicitName ??
-				basename(bucket.projectRoot) ??
-				bucket.projectRoot;
-			const groupKey = `history:project:${bucket.projectRoot}`;
-			const projectNode: ThreadNode = {
-				id: groupKey,
-				sessionPath: groupKey,
-				kind: "project",
-				name: projName,
-				status: "parked",
-				resolved: false,
-				cwd: bucket.projectRoot,
-				projectRoot: bucket.projectRoot,
-				projectName: projName,
-				isCurrent: false,
-				depth: 0,
-				prefix: "",
-				hasChildren: bucket.allThreads.length > 0,
-				childCount: bucket.allThreads.length,
-				messageCount: bucket.allThreads.reduce((sum, t) => sum + (t.messageCount || 0), 0),
-				createdMs: Number.isFinite(bucket.minCreatedMs) ? bucket.minCreatedMs : bucket.maxActivityMs,
-				modifiedMs: bucket.maxActivityMs,
-				isSynthetic: true,
-			};
-			histOut.push(projectNode);
-
-			if (collapsedPaths?.has(groupKey)) continue;
-
-			for (let i = 0; i < bucket.roots.length; i++) {
-				visitHist(bucket.roots[i]!, 1, [], i === bucket.roots.length - 1);
-			}
-		}
-
-		return histOut;
-	}
-
-	const allByPath = new Map<string, ThreadNode>();
-	for (const n of realNodes) {
-		allByPath.set(n.sessionPath, n);
-	}
-	const activeSet = new Set<string>();
-	for (const n of realNodes) {
-		if (!n.resolved || n.isCurrent) activeSet.add(n.sessionPath);
-	}
-	// If the currently open thread is a child/subagent whose parent was previously resolved,
-	// keep its ancestor chain visible in Active view so the parent -> child hierarchy never breaks.
-	for (const n of realNodes) {
-		if (!n.isCurrent) continue;
-		let parentKey = n.parentSessionPath;
-		const guard = new Set<string>([n.sessionPath]);
-		while (parentKey && !guard.has(parentKey)) {
-			guard.add(parentKey);
-			const parentNode = allByPath.get(parentKey);
-			if (!parentNode) break;
-			activeSet.add(parentNode.sessionPath);
-			parentKey = parentNode.parentSessionPath;
-		}
-	}
-	const activeNodes = realNodes.filter((n) => activeSet.has(n.sessionPath));
-	if (activeNodes.length === 0) return [];
-
-	// Build parent -> children map over active real threads
-	const activeByPath = new Map<string, ThreadNode>();
-	for (const n of activeNodes) {
-		activeByPath.set(n.sessionPath, n);
-	}
-	const childrenByParent = new Map<string, ThreadNode[]>();
-	const roots: ThreadNode[] = [];
-	for (const n of activeNodes) {
-		const parentKey = n.parentSessionPath;
-		if (parentKey && parentKey !== n.sessionPath && activeByPath.has(parentKey)) {
-			const bucket = childrenByParent.get(parentKey) ?? [];
-			bucket.push(n);
-			childrenByParent.set(parentKey, bucket);
-		} else {
-			roots.push(n);
-		}
-	}
-
-	// Known non-worktree roots for fallback resolution when callers build synthetic ThreadNodes directly
-	const knownRoots = new Set<string>();
-	for (const r of roots) {
-		const pr = r.projectRoot || resolveProjectRoot(r.cwd);
-		if (pr && !HERDR_WORKTREES_RE.test(pr)) knownRoots.add(pr);
-	}
-	const rootProjectFor = (r: ThreadNode): string =>
-		r.projectRoot || resolveProjectRoot(r.cwd, knownRoots) || normalizeThreadPath(r.cwd) || "default";
-
-	const currentProjectRoot = resolveCurrentProjectRoot(realNodes, currentCwd);
-
-	const out: ThreadNode[] = [];
-	const visited = new Set<string>();
-	const visit = (node: ThreadNode, depth: number, ancestorHasMore: boolean[], isLast: boolean) => {
-		if (visited.has(node.sessionPath)) return;
-		visited.add(node.sessionPath);
-
-		let prefix = "";
-		if (depth > 0) {
-			for (let i = 0; i < ancestorHasMore.length; i++) {
-				prefix += ancestorHasMore[i] ? "│ " : "  ";
-			}
-			prefix += isLast ? "└─" : "├─";
-		}
-
-		const kids = (childrenByParent.get(node.sessionPath) ?? []).filter(
-			(k) => !visited.has(k.sessionPath),
-		);
-		const hasChildren = kids.length > 0;
-		const childCount = kids.length;
-
-		if (
-			node.depth === depth &&
-			node.prefix === prefix &&
-			node.hasChildren === hasChildren &&
-			node.childCount === childCount
-		) {
-			out.push(node);
-		} else {
-			out.push({
-				...node,
-				depth,
-				prefix,
-				hasChildren,
-				childCount,
-			});
-		}
-
-		if (collapsedPaths?.has(node.sessionPath) && hasChildren) {
-			return;
-		}
-		const nextAncestors = depth > 0 ? [...ancestorHasMore, !isLast] : [];
-		for (let i = 0; i < kids.length; i++) {
-			visit(kids[i]!, depth + 1, nextAncestors, i === kids.length - 1);
-		}
-	};
-
-	if (normFilter === "project") {
-		const scopedRoots = currentProjectRoot
-			? roots.filter((r) => rootProjectFor(r) === currentProjectRoot)
-			: roots;
-		for (let i = 0; i < scopedRoots.length; i++) {
-			visit(scopedRoots[i]!, 0, [], i === scopedRoots.length - 1);
-		}
 		return out;
 	}
 
-	// Global view: project -> thread -> child threads hierarchy
-	interface ProjectBucket {
-		projectRoot: string;
-		roots: ThreadNode[];
-		allThreads: ThreadNode[];
-		hasCurrent: boolean;
-		maxModifiedMs: number;
-		minCreatedMs: number;
-		bestStatus: ThreadStatus;
-		explicitName?: string;
-	}
-
-	const collectSubtree = (root: ThreadNode, acc: ThreadNode[], seen = new Set<string>()) => {
-		if (seen.has(root.sessionPath)) return;
-		seen.add(root.sessionPath);
-		acc.push(root);
-		for (const kid of childrenByParent.get(root.sessionPath) ?? []) {
-			collectSubtree(kid, acc, seen);
-		}
-	};
-
-	const buckets = new Map<string, ProjectBucket>();
-	for (const root of roots) {
-		const projRoot = rootProjectFor(root);
-		let bucket = buckets.get(projRoot);
-		if (!bucket) {
-			bucket = {
-				projectRoot: projRoot,
-				roots: [],
-				allThreads: [],
-				hasCurrent: projRoot === currentProjectRoot,
-				maxModifiedMs: 0,
-				minCreatedMs: Number.POSITIVE_INFINITY,
-				bestStatus: "parked",
-				explicitName: root.projectName,
-			};
-			buckets.set(projRoot, bucket);
-		}
-		bucket.roots.push(root);
-		const sub: ThreadNode[] = [];
-		collectSubtree(root, sub);
-		for (const item of sub) {
-			bucket.allThreads.push(item);
-			if (item.isCurrent) bucket.hasCurrent = true;
-			if (item.modifiedMs > bucket.maxModifiedMs) bucket.maxModifiedMs = item.modifiedMs;
-			if (item.createdMs < bucket.minCreatedMs) bucket.minCreatedMs = item.createdMs;
-			if (statusPriority(item.status) > statusPriority(bucket.bestStatus)) {
-				bucket.bestStatus = item.status;
-			}
+	const allByPath = new Map(realNodes.map((n) => [n.sessionPath, n]));
+	const activeSet = new Set(realNodes.filter((n) => !n.resolved || n.isCurrent).map((n) => n.sessionPath));
+	for (const n of realNodes) {
+		if (!n.isCurrent) continue;
+		let p = n.parentSessionPath;
+		const guard = new Set([n.sessionPath]);
+		while (p && !guard.has(p)) {
+			guard.add(p);
+			const parentNode = allByPath.get(p);
+			if (!parentNode) break;
+			activeSet.add(parentNode.sessionPath);
+			p = parentNode.parentSessionPath;
 		}
 	}
+	const activeNodes = realNodes.filter((n) => activeSet.has(n.sessionPath));
+	if (!activeNodes.length) return [];
+	const { childrenByParent, roots } = buildThreadAdjacency(activeNodes);
+	const knownRoots = new Set<string>();
+	addKnownRoots(knownRoots, roots.map((r) => r.projectRoot || r.cwd));
+	const rootProjectFor = (r: ThreadNode) => r.projectRoot || resolveProjectRoot(r.cwd, knownRoots) || normalizeThreadPath(r.cwd) || "default";
+	const visit = makeVisitor(childrenByParent, true);
 
-	const displayNames = buildProjectDisplayNames(buckets.keys());
-	const orderedBuckets = Array.from(buckets.values()).sort((a, b) => {
-		if (a.hasCurrent !== b.hasCurrent) return a.hasCurrent ? -1 : 1;
-		if (a.maxModifiedMs !== b.maxModifiedMs) return b.maxModifiedMs - a.maxModifiedMs;
-		const na = displayNames.get(a.projectRoot) ?? a.explicitName ?? a.projectRoot;
-		const nb = displayNames.get(b.projectRoot) ?? b.explicitName ?? b.projectRoot;
-		return na.localeCompare(nb);
+	if (normFilter === "project") {
+		const scoped = currentProjectRoot ? roots.filter((r) => rootProjectFor(r) === currentProjectRoot) : roots;
+		scoped.forEach((r, i) => visit(r, 0, [], i === scoped.length - 1));
+		return out;
+	}
+
+	flattenGroupTree({
+		prefixKey: "project:", roots, childrenByParent, rootProjectFor, currentProjectRoot, collapsedPaths, out,
+		activityMs: (n) => n.modifiedMs,
+		trackStatus: true,
+		visit,
 	});
-
-	for (const bucket of orderedBuckets) {
-		const projName =
-			displayNames.get(bucket.projectRoot) ??
-			bucket.explicitName ??
-			basename(bucket.projectRoot) ??
-			bucket.projectRoot;
-		const groupKey = `project:${bucket.projectRoot}`;
-		const projectNode: ThreadNode = {
-			id: groupKey,
-			sessionPath: groupKey,
-			kind: "project",
-			name: projName,
-			status: bucket.bestStatus,
-			resolved: false,
-			cwd: bucket.projectRoot,
-			projectRoot: bucket.projectRoot,
-			projectName: projName,
-			isCurrent: false,
-			depth: 0,
-			prefix: "",
-			hasChildren: bucket.allThreads.length > 0,
-			childCount: bucket.allThreads.length,
-			messageCount: bucket.allThreads.reduce((sum, t) => sum + (t.messageCount || 0), 0),
-			createdMs: Number.isFinite(bucket.minCreatedMs) ? bucket.minCreatedMs : bucket.maxModifiedMs,
-			modifiedMs: bucket.maxModifiedMs,
-			isSynthetic: true,
-		};
-		out.push(projectNode);
-
-		if (collapsedPaths?.has(groupKey)) continue;
-
-		for (let i = 0; i < bucket.roots.length; i++) {
-			visit(bucket.roots[i]!, 1, [], i === bucket.roots.length - 1);
-		}
-	}
-
 	return out;
 }
 
-/** Style B: ]t / [t / gt / gT next/previous active thread in tree order. */
-export function findNextThread(
-	visibleNodes: readonly ThreadNode[],
-	currentSessionPath: string | undefined,
-	delta: -1 | 1,
-): ThreadNode | undefined {
+export function findNextThread(visibleNodes: readonly ThreadNode[], currentSessionPath: string | undefined, delta: -1 | 1): ThreadNode | undefined {
 	const threads = visibleNodes.filter((n) => n.kind !== "project");
-	if (threads.length === 0) return undefined;
+	if (!threads.length) return undefined;
 	const norm = normalizeThreadPath(currentSessionPath);
-	let idx = norm
-		? threads.findIndex((n) => n.sessionPath === norm)
-		: threads.findIndex((n) => n.isCurrent);
+	let idx = norm ? threads.findIndex((n) => n.sessionPath === norm) : threads.findIndex((n) => n.isCurrent);
 	if (idx < 0) idx = threads.findIndex((n) => n.isCurrent);
-	if (idx < 0) idx = 0;
-	const nextIdx = (idx + delta + threads.length) % threads.length;
-	return threads[nextIdx];
+	return threads[((idx < 0 ? 0 : idx) + delta + threads.length) % threads.length];
 }
 
-/** Style B: gp -> jump to parent thread of the current thread. */
-export function findParentThread(
-	allNodes: readonly ThreadNode[],
-	currentSessionPath: string | undefined,
-): ThreadNode | undefined {
+export function findParentThread(allNodes: readonly ThreadNode[], currentSessionPath: string | undefined): ThreadNode | undefined {
 	const real = allNodes.filter((n) => n.kind !== "project");
 	const norm = normalizeThreadPath(currentSessionPath);
-	const current =
-		(norm ? real.find((n) => n.sessionPath === norm) : undefined) ??
-		real.find((n) => n.isCurrent);
-	if (!current?.parentSessionPath) return undefined;
-	return real.find((n) => n.sessionPath === current.parentSessionPath);
+	const cur = (norm ? real.find((n) => n.sessionPath === norm) : undefined) ?? real.find((n) => n.isCurrent);
+	return cur?.parentSessionPath ? real.find((n) => n.sessionPath === cur.parentSessionPath) : undefined;
 }
 
-/** Style B: ga -> jump to next thread needing attention (blocked first, then done/error). */
-export function findAttentionThread(
-	allNodes: readonly ThreadNode[],
-	currentSessionPath: string | undefined,
-): ThreadNode | undefined {
+export function findAttentionThread(allNodes: readonly ThreadNode[], currentSessionPath: string | undefined): ThreadNode | undefined {
 	const norm = normalizeThreadPath(currentSessionPath);
-	const active = allNodes.filter(
-		(n) => n.kind !== "project" && !n.resolved && !n.isCurrent && (!norm || n.sessionPath !== norm),
-	);
-	const blocked = active.find((n) => n.status === "blocked");
-	if (blocked) return blocked;
-	const errored = active.find((n) => n.status === "error");
-	if (errored) return errored;
-	const done = active.find((n) => n.status === "done");
-	if (done) return done;
-	return active.find((n) => n.status === "working");
+	const active = allNodes.filter((n) => n.kind !== "project" && !n.resolved && !n.isCurrent && (!norm || n.sessionPath !== norm));
+	for (const status of ["blocked", "error", "done", "working"] as const) {
+		const hit = active.find((n) => n.status === status);
+		if (hit) return hit;
+	}
+	return undefined;
 }
 
-/** Bulk-resolve target list (X): all unresolved, non-current, non-working/non-blocked child threads under parent. */
-export function getBulkResolvableChildThreads(
-	allNodes: readonly ThreadNode[],
-	parentSessionPath: string | undefined,
-): ThreadNode[] {
+export function getBulkResolvableChildThreads(allNodes: readonly ThreadNode[], parentSessionPath: string | undefined): ThreadNode[] {
 	const norm = normalizeThreadPath(parentSessionPath);
 	if (!norm) return [];
 	const real = allNodes.filter((n) => n.kind !== "project");
-	// Collect entire descendant set under parentSessionPath
 	const descendants = new Set<string>();
 	let grew = true;
 	while (grew) {
 		grew = false;
 		for (const n of real) {
-			if (descendants.has(n.sessionPath)) continue;
-			if (n.parentSessionPath === norm || (n.parentSessionPath && descendants.has(n.parentSessionPath))) {
+			if (!descendants.has(n.sessionPath) && (n.parentSessionPath === norm || (n.parentSessionPath && descendants.has(n.parentSessionPath)))) {
 				descendants.add(n.sessionPath);
 				grew = true;
 			}
 		}
 	}
-	return real.filter(
-		(n) =>
-			descendants.has(n.sessionPath) &&
-			!n.resolved &&
-			!n.isCurrent &&
-			n.status !== "working" &&
-			n.status !== "blocked",
-	);
+	return real.filter((n) => descendants.has(n.sessionPath) && !n.resolved && !n.isCurrent && n.status !== "working" && n.status !== "blocked");
 }
 
-export interface SubagentRuntimeInfo {
-	isSubagent: boolean;
-	subagentId?: string;
-	depth: number;
-}
-
-/**
- * Detects whether this Pi process was spawned as a delegated subagent child
- * (pi-herdr-agents exports PI_SUBAGENT_ID and PI_SUBAGENT_DEPTH > 0).
- */
+export interface SubagentRuntimeInfo { isSubagent: boolean; subagentId?: string; depth: number; }
 export function detectSubagentContext(env: NodeJS.ProcessEnv = process.env): SubagentRuntimeInfo {
-	const subagentId = env.PI_SUBAGENT_ID?.trim() || undefined;
+	const subagentId = trimStr(env.PI_SUBAGENT_ID);
 	const rawDepth = env.PI_SUBAGENT_DEPTH?.trim();
 	const depth = rawDepth !== undefined && /^\d+$/.test(rawDepth) ? Number.parseInt(rawDepth, 10) : 0;
-	return {
-		isSubagent: Boolean(subagentId) || depth > 0,
-		subagentId,
-		depth,
-	};
+	return { isSubagent: Boolean(subagentId) || depth > 0, subagentId, depth };
 }
-
 export interface SharedThreadsLeaderInfo {
-	/** True when this pane owns rendering [1] Threads (solo pane, tab leader, or outside Herdr). */
-	isLeader: boolean;
-	/** Number of Pi/agent panes sharing this Herdr tab (1 when solo or outside Herdr). */
-	siblingPaneCount: number;
-	/** Pane ID of the tab leader owning [1] Threads. */
-	leaderPaneId?: string;
-	/** Herdr tab ID shared by sibling panes. */
-	tabId?: string;
-	/** Herdr workspace ID containing the tab. */
-	workspaceId?: string;
-	/** Session path of the tab leader when available. */
-	leaderSessionPath?: string;
+	isLeader: boolean; siblingPaneCount: number; leaderPaneId?: string; tabId?: string; workspaceId?: string; leaderSessionPath?: string;
 }
 
-/**
- * Deterministically elects a single [1] Threads tab leader per Herdr tab so split panes
- * share one [1] panel instead of duplicating [1] in every side-by-side pane.
- * Non-Pi shell panes in the same tab are ignored. Non-subagent/shallowest panes always win.
- */
+const LEADER_KIND_RANK: Partial<Record<ThreadKind, number>> = { main: 0, fork: 1, subagent: 3 };
+
 export function resolveSharedThreadsLeader(
 	snapshot: HerdrSnapshot | null | undefined,
 	currentPaneId: string | undefined,
 	allNodes?: readonly ThreadNode[],
 ): SharedThreadsLeaderInfo {
-	const curPane = currentPaneId?.trim();
-	if (!snapshot || !curPane) {
-		return { isLeader: true, siblingPaneCount: 1 };
-	}
-	const myPane = snapshot.panes.find((p) => p.pane_id === curPane);
-	if (!myPane?.tab_id) {
-		return { isLeader: true, siblingPaneCount: 1 };
-	}
+	const curPane = trimStr(currentPaneId);
+	const myPane = snapshot && curPane ? snapshot.panes.find((p) => p.pane_id === curPane) : undefined;
+	if (!snapshot || !curPane || !myPane?.tab_id) return { isLeader: true, siblingPaneCount: 1 };
 
 	const nodeByPaneId = new Map<string, ThreadNode>();
-	if (allNodes) {
-		for (const n of allNodes) {
-			if (n.kind !== "project" && n.paneId && !nodeByPaneId.has(n.paneId)) {
-				nodeByPaneId.set(n.paneId, n);
-			}
-		}
+	for (const n of allNodes ?? []) {
+		if (n.kind !== "project" && n.paneId && !nodeByPaneId.has(n.paneId)) nodeByPaneId.set(n.paneId, n);
 	}
-
-	const isPiPane = (p: HerdrPaneSnapshot): boolean =>
-		p.pane_id === curPane ||
-		Boolean(p.agent) ||
-		Boolean(p.agent_session?.value) ||
-		nodeByPaneId.has(p.pane_id);
-
-	const piTabPanes = snapshot.panes
-		.map((pane, idx) => ({ pane, idx }))
-		.filter(({ pane }) => pane.tab_id === myPane.tab_id && isPiPane(pane));
-
-	if (piTabPanes.length <= 1) {
-		const selfNode = nodeByPaneId.get(curPane);
-		return {
-			isLeader: true,
-			siblingPaneCount: 1,
-			leaderPaneId: curPane,
-			tabId: myPane.tab_id,
-			workspaceId: myPane.workspace_id,
-			leaderSessionPath: normalizeThreadPath(myPane.agent_session?.value) || selfNode?.sessionPath,
-		};
+	const isPiPane = (p: HerdrPaneSnapshot) => p.pane_id === curPane || Boolean(p.agent) || Boolean(p.agent_session?.value) || nodeByPaneId.has(p.pane_id);
+	const piTabPanes = snapshot.panes.map((pane, idx) => ({ pane, idx })).filter(({ pane }) => pane.tab_id === myPane.tab_id && isPiPane(pane));
+	const kindRank = (id: string) => LEADER_KIND_RANK[nodeByPaneId.get(id)?.kind ?? "project"] ?? 2;
+	if (piTabPanes.length > 1) {
+		piTabPanes.sort((a, b) =>
+			kindRank(a.pane.pane_id) - kindRank(b.pane.pane_id) ||
+			(nodeByPaneId.get(a.pane.pane_id)?.depth ?? 0) - (nodeByPaneId.get(b.pane.pane_id)?.depth ?? 0) ||
+			a.idx - b.idx,
+		);
 	}
-
-	const kindRank = (paneId: string): number => {
-		const kind = nodeByPaneId.get(paneId)?.kind;
-		if (kind === "main") return 0;
-		if (kind === "fork") return 1;
-		if (kind === "subagent") return 3;
-		return 2;
-	};
-
-	piTabPanes.sort((a, b) => {
-		const ra = kindRank(a.pane.pane_id);
-		const rb = kindRank(b.pane.pane_id);
-		if (ra !== rb) return ra - rb;
-		const da = nodeByPaneId.get(a.pane.pane_id)?.depth ?? 0;
-		const db = nodeByPaneId.get(b.pane.pane_id)?.depth ?? 0;
-		if (da !== db) return da - db;
-		return a.idx - b.idx;
-	});
-
-	const leader = piTabPanes[0]!.pane;
-	const leaderNode = nodeByPaneId.get(leader.pane_id);
+	const leader = piTabPanes[0]?.pane ?? myPane;
 	return {
 		isLeader: leader.pane_id === curPane,
-		siblingPaneCount: piTabPanes.length,
+		siblingPaneCount: Math.max(1, piTabPanes.length),
 		leaderPaneId: leader.pane_id,
 		tabId: myPane.tab_id,
 		workspaceId: myPane.workspace_id,
-		leaderSessionPath: normalizeThreadPath(leader.agent_session?.value) || leaderNode?.sessionPath,
+		leaderSessionPath: normalizeThreadPath(leader.agent_session?.value) || nodeByPaneId.get(leader.pane_id)?.sessionPath,
 	};
 }
 
 export interface ThreadAttentionCounts {
-	active: number;
-	projectActive: number;
-	working: number;
-	blocked: number;
-	done: number;
-	resolved: number;
-	firstBlockedName?: string;
+	active: number; projectActive: number; working: number; blocked: number; done: number; resolved: number; firstBlockedName?: string;
 }
 
-export function countThreadAttention(
-	nodes: readonly ThreadNode[],
-	currentCwd?: string,
-): ThreadAttentionCounts {
-	let active = 0;
-	let projectActive = 0;
-	let working = 0;
-	let blocked = 0;
-	let done = 0;
-	let resolved = 0;
+export function countThreadAttention(nodes: readonly ThreadNode[], currentCwd?: string): ThreadAttentionCounts {
+	let active = 0, projectActive = 0, working = 0, blocked = 0, done = 0, resolved = 0;
 	let firstBlockedName: string | undefined;
 	const realNodes = nodes.filter((n) => n.kind !== "project");
 	const curProjRoot = resolveCurrentProjectRoot(realNodes, currentCwd);
-	const activeByPath = new Map<string, ThreadNode>();
-	for (const n of realNodes) {
-		if (!n.resolved) activeByPath.set(n.sessionPath, n);
-	}
-	const rootProjectCache = new Map<string, string>();
-	const getLineageProject = (n: ThreadNode, seen = new Set<string>()): string => {
-		if (rootProjectCache.has(n.sessionPath)) return rootProjectCache.get(n.sessionPath)!;
-		if (seen.has(n.sessionPath)) return n.projectRoot || resolveProjectRoot(n.cwd);
+	const activeByPath = new Map(realNodes.filter((n) => !n.resolved).map((n) => [n.sessionPath, n]));
+	const cache = new Map<string, string>();
+	const lineageProj = (n: ThreadNode, seen = new Set<string>()): string => {
+		if (cache.has(n.sessionPath)) return cache.get(n.sessionPath)!;
+		const fallback = n.projectRoot || resolveProjectRoot(n.cwd);
+		if (seen.has(n.sessionPath)) return fallback;
 		seen.add(n.sessionPath);
 		const parent = n.parentSessionPath ? activeByPath.get(n.parentSessionPath) : undefined;
-		const res = parent ? getLineageProject(parent, seen) : n.projectRoot || resolveProjectRoot(n.cwd);
-		rootProjectCache.set(n.sessionPath, res);
+		const res = parent ? lineageProj(parent, seen) : fallback;
+		cache.set(n.sessionPath, res);
 		return res;
 	};
-
 	for (const n of realNodes) {
-		if (n.resolved) {
-			resolved++;
-			continue;
-		}
+		if (n.resolved) { resolved++; continue; }
 		active++;
-		if (!curProjRoot || getLineageProject(n) === curProjRoot) {
-			projectActive++;
-		}
+		if (!curProjRoot || lineageProj(n) === curProjRoot) projectActive++;
 		if (n.status === "working") working++;
-		if (n.status === "blocked") {
-			blocked++;
-			if (!firstBlockedName && !n.isCurrent) firstBlockedName = n.name;
-		}
+		if (n.status === "blocked") { blocked++; if (!firstBlockedName && !n.isCurrent) firstBlockedName = n.name; }
 		if (n.status === "done" && !n.isCurrent) done++;
 	}
 	return { active, projectActive, working, blocked, done, resolved, firstBlockedName };
 }
 
 export function slugifyBranchName(raw: string, prefix = "fork"): string {
-	const cleaned = raw
-		.toLowerCase()
-		.replace(/[^a-z0-9_-]+/g, "-")
-		.replace(/-+/g, "-")
-		.replace(/^-+|-+$/g, "")
-		.slice(0, 48);
+	const cleaned = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
 	const base = cleaned || `session-${Date.now().toString(36).slice(-4)}`;
-	const dupPrefix = `${prefix}-`;
-	return base.startsWith(dupPrefix)
-		? `${prefix}/${base.slice(dupPrefix.length) || "session"}`
-		: `${prefix}/${base}`;
+	const dup = `${prefix}-`;
+	return base.startsWith(dup) ? `${prefix}/${base.slice(dup.length) || "session"}` : `${prefix}/${base}`;
 }
 
-/** Format an absolute path concisely with `~` when inside the user's home directory. */
 export function formatDisplayDir(absPath: string, home = homedir()): string {
-	const toSlash = (p: string): string => {
-		const normalized = normalizeWslPath(p).replace(/\\/g, "/").replace(/\/+$/, "");
-		return normalized || "/";
-	};
+	const toSlash = (p: string) => normalizeWslPath(p).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
 	const norm = toSlash(absPath);
 	const normHome = toSlash(home);
 	if (normHome) {
-		const same =
-			process.platform === "win32"
-				? norm.toLowerCase() === normHome.toLowerCase()
-				: norm === normHome;
-		if (same) return "~";
-		const prefix = `${normHome}/`;
-		const within =
-			process.platform === "win32"
-				? norm.toLowerCase().startsWith(prefix.toLowerCase())
-				: norm.startsWith(prefix);
-		if (within) return `~/${norm.slice(prefix.length)}`;
+		const isWin = process.platform === "win32";
+		const cmp = (a: string, b: string) => (isWin ? a.toLowerCase() === b.toLowerCase() : a === b);
+		const starts = (a: string, b: string) => (isWin ? a.toLowerCase().startsWith(b.toLowerCase()) : a.startsWith(b));
+		if (cmp(norm, normHome)) return "~";
+		if (starts(norm, `${normHome}/`)) return `~/${norm.slice(normHome.length + 1)}`;
 	}
 	return norm;
 }
 
-/** Expand `~`, normalize WSL paths, and resolve relative paths against `fallbackCwd`. */
-export function resolveBaseDirectory(
-	rawInput: string | undefined,
-	fallbackCwd: string,
-	home = homedir(),
-): { ok: boolean; path: string; error?: string } {
+export function resolveBaseDirectory(rawInput: string | undefined, fallbackCwd: string, home = homedir()): { ok: boolean; path: string; error?: string } {
 	const trimmed = (rawInput ?? "").trim();
-	let expanded: string;
-	if (!trimmed) {
-		expanded = fallbackCwd;
-	} else if (trimmed === "~") {
-		expanded = home;
-	} else if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-		expanded = join(home, trimmed.slice(2));
-	} else {
-		expanded = normalizeWslPath(trimmed);
-	}
-	const resolved = resolve(fallbackCwd, expanded);
-	try {
-		const st = statSync(resolved);
-		if (!st.isDirectory()) {
-			return { ok: false, path: resolved, error: `Not a directory: ${formatDisplayDir(resolved, home)}` };
-		}
-		return { ok: true, path: resolved };
-	} catch {
-		return { ok: false, path: resolved, error: `Directory not found: ${formatDisplayDir(resolved, home)}` };
-	}
+	const resolved = resolve(fallbackCwd, trimmed ? expandTilde(trimmed, home) : fallbackCwd);
+	const st = safeStat(resolved);
+	if (!st) return { ok: false, path: resolved, error: `Directory not found: ${formatDisplayDir(resolved, home)}` };
+	return st.isDirectory() ? { ok: true, path: resolved } : { ok: false, path: resolved, error: `Not a directory: ${formatDisplayDir(resolved, home)}` };
 }
 
-/** List matching subdirectory paths for Tab-completion in the New Thread DIR input. */
-export function listDirectoryCompletions(
-	rawInput: string,
-	fallbackCwd: string,
-	home = homedir(),
-): string[] {
+export function listDirectoryCompletions(rawInput: string, fallbackCwd: string, home = homedir()): string[] {
 	const trimmed = rawInput.trim();
 	const useTilde = trimmed === "~" || trimmed.startsWith("~/");
-	let expanded: string;
-	if (!trimmed) {
-		expanded = fallbackCwd.endsWith("/") ? fallbackCwd : `${fallbackCwd}/`;
-	} else if (trimmed === "~") {
-		expanded = `${home}/`;
-	} else if (trimmed.startsWith("~/")) {
-		expanded = join(home, trimmed.slice(2)) + (trimmed.endsWith("/") ? "/" : "");
-	} else {
-		expanded = normalizeWslPath(trimmed);
-	}
-
+	const expanded = !trimmed
+		? (fallbackCwd.endsWith("/") ? fallbackCwd : `${fallbackCwd}/`)
+		: trimmed === "~" ? `${home}/` : trimmed.startsWith("~/") ? join(home, trimmed.slice(2)) + (trimmed.endsWith("/") ? "/" : "") : normalizeWslPath(trimmed);
 	const abs = resolve(fallbackCwd, expanded) + (expanded.endsWith("/") && expanded !== "/" ? "/" : "");
 	const endsWithSlash = abs.endsWith("/");
 	const parentDir = endsWithSlash ? abs.replace(/\/+$/, "") || "/" : dirname(abs);
 	const prefix = endsWithSlash ? "" : basename(abs);
 	const prefixLower = prefix.toLowerCase();
 	const includeHidden = prefix.startsWith(".");
-
 	try {
-		const entries = readdirSync(parentDir, { withFileTypes: true });
-		const matches: string[] = [];
-		for (const entry of entries) {
-			if (!includeHidden && entry.name.startsWith(".")) continue;
-			if (!entry.name.toLowerCase().startsWith(prefixLower)) continue;
-			const full = join(parentDir, entry.name);
-			let isDir = entry.isDirectory();
-			if (!isDir && entry.isSymbolicLink()) {
-				try {
-					isDir = statSync(full).isDirectory();
-				} catch {
-					isDir = false;
-				}
-			}
-			if (!isDir) continue;
-			matches.push(useTilde ? formatDisplayDir(full, home) : full);
-		}
-		matches.sort((a, b) => a.localeCompare(b));
-		return matches;
+		return readdirSync(parentDir, { withFileTypes: true })
+			.filter((e) => (includeHidden || !e.name.startsWith(".")) && e.name.toLowerCase().startsWith(prefixLower) && isDirEntry(parentDir, e))
+			.map((e) => { const full = join(parentDir, e.name); return useTilde ? formatDisplayDir(full, home) : full; })
+			.sort((a, b) => a.localeCompare(b));
 	} catch {
 		return [];
 	}
 }
 
-const SKIP_FUZZY_DIR_NAMES = new Set([
-	"node_modules",
-	".git",
-	"dist",
-	"build",
-	"target",
-	".next",
-	".nuxt",
-	".cache",
-	"vendor",
-	"__pycache__",
-	".venv",
-	"venv",
-	"coverage",
-]);
-
-const WORKSPACE_CONTAINER_NAMES = [
-	"Repositories",
-	"Projects",
-	"projects",
-	"Code",
-	"code",
-	"dev",
-	"src",
-	"workspace",
-	"work",
-	"repos",
-];
-
+const SKIP_FUZZY_DIR_NAMES = new Set(["node_modules", ".git", "dist", "build", "target", ".next", ".nuxt", ".cache", "vendor", "__pycache__", ".venv", "venv", "coverage"]);
+const WORKSPACE_CONTAINER_NAMES = ["Repositories", "Projects", "projects", "Code", "code", "dev", "src", "workspace", "work", "repos"];
 const dirPoolCache = new Map<string, { at: number; dirs: string[] }>();
 const DIR_POOL_TTL_MS = 8_000;
 
 function readChildDirs(parentDir: string, includeHidden = false): string[] {
 	try {
-		const entries = readdirSync(parentDir, { withFileTypes: true });
-		const out: string[] = [];
-		for (const entry of entries) {
-			if (!includeHidden && entry.name.startsWith(".")) continue;
-			if (SKIP_FUZZY_DIR_NAMES.has(entry.name)) continue;
-			const full = join(parentDir, entry.name);
-			let isDir = entry.isDirectory();
-			if (!isDir && entry.isSymbolicLink()) {
-				try {
-					isDir = statSync(full).isDirectory();
-				} catch {
-					isDir = false;
-				}
-			}
-			if (isDir) out.push(full);
-		}
-		return out;
+		return readdirSync(parentDir, { withFileTypes: true })
+			.filter((e) => (includeHidden || !e.name.startsWith(".")) && !SKIP_FUZZY_DIR_NAMES.has(e.name) && isDirEntry(parentDir, e))
+			.map((e) => join(parentDir, e.name));
 	} catch {
 		return [];
 	}
@@ -2829,160 +1386,78 @@ function readChildDirs(parentDir: string, includeHidden = false): string[] {
 function getFuzzyDirPool(currentCwd: string, home: string): string[] {
 	const key = `${currentCwd}::${home}`;
 	const cached = dirPoolCache.get(key);
-	if (cached && Date.now() - cached.at < DIR_POOL_TTL_MS) {
-		return cached.dirs;
-	}
+	if (cached && Date.now() - cached.at < DIR_POOL_TTL_MS) return cached.dirs;
 	const seen = new Set<string>();
-	const add = (p: string | undefined) => {
-		if (!p) return;
-		const norm = normalizeWslPath(p).replace(/\/+$/, "") || "/";
-		seen.add(norm);
-	};
-
+	const add = (p: string | undefined) => { if (p) seen.add(trimSlashes(p)); };
 	add(currentCwd);
-	// Sibling directories of current workspace (e.g. ~/Repositories/*)
-	const parentOfCwd = dirname(currentCwd);
-	if (parentOfCwd && parentOfCwd !== currentCwd) {
-		for (const d of readChildDirs(parentOfCwd, false)) add(d);
-	}
-	// Direct subdirectories of current workspace
-	for (const d of readChildDirs(currentCwd, false)) add(d);
-	// Common workspace containers & top-level home dirs
+	const parent = dirname(currentCwd);
+	if (parent && parent !== currentCwd) readChildDirs(parent).forEach(add);
+	readChildDirs(currentCwd).forEach(add);
 	if (home) {
 		add(home);
-		for (const dot of [".dotfiles", ".config"]) {
-			const dotPath = join(home, dot);
-			if (existsSync(dotPath)) add(dotPath);
-		}
-		for (const d of readChildDirs(home, false)) add(d);
+		for (const dot of [".dotfiles", ".config"]) if (existsSync(join(home, dot))) add(join(home, dot));
+		readChildDirs(home).forEach(add);
 		for (const name of WORKSPACE_CONTAINER_NAMES) {
 			const root = join(home, name);
-			if (!existsSync(root)) continue;
-			add(root);
-			for (const d of readChildDirs(root, false)) add(d);
+			if (existsSync(root)) { add(root); readChildDirs(root).forEach(add); }
 		}
 	}
-
 	const dirs = Array.from(seen);
 	dirPoolCache.set(key, { at: Date.now(), dirs });
 	return dirs;
 }
 
-/**
- * Fuzzy-finds directories from the workspace pool + live filesystem path drilling.
- * Supports both bare fuzzy queries (e.g. "lazy", "dot") and path queries (e.g. "~/Repositories/l", "/tmp/").
- */
-export function fuzzyFindDirectories(
-	rawQuery: string,
-	currentCwd: string,
-	options?: { extraDirs?: readonly string[]; home?: string; limit?: number },
-): string[] {
+export function fuzzyFindDirectories(rawQuery: string, currentCwd: string, options?: { extraDirs?: readonly string[]; home?: string; limit?: number }): string[] {
 	const home = options?.home ?? homedir();
 	const limit = options?.limit ?? 8;
 	const trimmed = rawQuery.trim();
-	const curNorm = normalizeWslPath(currentCwd).replace(/\/+$/, "") || "/";
+	const curNorm = trimSlashes(currentCwd);
 	const curDisplay = formatDisplayDir(curNorm, home);
-
 	const pool = new Set<string>(getFuzzyDirPool(curNorm, home));
-	if (options?.extraDirs) {
-		for (const d of options.extraDirs) {
-			if (!d) continue;
-			pool.add(normalizeWslPath(d).replace(/\/+$/, "") || "/");
-		}
-	}
+	for (const d of options?.extraDirs ?? []) if (d) pool.add(trimSlashes(d));
 
-	// If query looks like a path, also live-scan the parent directory (and itself if it's a dir)
-	const looksLikePath =
-		trimmed.startsWith("/") ||
-		trimmed.startsWith("~") ||
-		trimmed.startsWith(".") ||
-		trimmed.includes("/");
+	const looksLikePath = /^[~./]/.test(trimmed) || trimmed.includes("/");
 	if (looksLikePath) {
-		let expanded: string;
-		if (trimmed === "~") expanded = home;
-		else if (trimmed.startsWith("~/")) expanded = join(home, trimmed.slice(2));
-		else expanded = normalizeWslPath(trimmed);
-		const abs = resolve(curNorm, expanded);
+		const abs = resolve(curNorm, expandTilde(trimmed, home));
 		const endsWithSlash = trimmed.endsWith("/");
 		const scanDir = endsWithSlash ? abs : dirname(abs);
-		const basePrefix = endsWithSlash ? "" : basename(abs);
-		const includeHidden = basePrefix.startsWith(".");
 		if (existsSync(scanDir)) {
 			pool.add(scanDir.replace(/\/+$/, "") || "/");
-			for (const d of readChildDirs(scanDir, includeHidden)) pool.add(d);
+			readChildDirs(scanDir, !endsWithSlash && basename(abs).startsWith(".")).forEach((d) => pool.add(d));
 		}
-		if (!endsWithSlash && existsSync(abs)) {
-			try {
-				if (statSync(abs).isDirectory()) {
-					pool.add(abs.replace(/\/+$/, "") || "/");
-					for (const d of readChildDirs(abs, false)) pool.add(d);
-				}
-			} catch {
-				// ignore
-			}
+		if (!endsWithSlash && safeStat(abs)?.isDirectory()) {
+			pool.add(abs.replace(/\/+$/, "") || "/");
+			readChildDirs(abs).forEach((d) => pool.add(d));
 		}
 	}
 
-	const displayItems = Array.from(pool).map((abs) => ({
-		abs,
-		display: formatDisplayDir(abs, home),
-		base: basename(abs) || abs,
-	}));
-
-	// Empty query: show current dir first, then sibling/workspace dirs alphabetically
+	const items = Array.from(pool, (abs) => ({ abs, display: formatDisplayDir(abs, home), base: basename(abs) || abs }));
 	if (!trimmed) {
-		displayItems.sort((a, b) => {
-			if (a.abs === curNorm) return -1;
-			if (b.abs === curNorm) return 1;
-			const aSibling = dirname(a.abs) === dirname(curNorm);
-			const bSibling = dirname(b.abs) === dirname(curNorm);
-			if (aSibling !== bSibling) return aSibling ? -1 : 1;
-			return a.display.localeCompare(b.display);
-		});
-		return displayItems.slice(0, limit).map((x) => x.display);
+		return items
+			.sort((a, b) => (a.abs === curNorm ? -1 : b.abs === curNorm ? 1 : (dirname(a.abs) === dirname(curNorm) ? 0 : 1) - (dirname(b.abs) === dirname(curNorm) ? 0 : 1) || a.display.localeCompare(b.display)))
+			.slice(0, limit)
+			.map((x) => x.display);
 	}
 
 	const qLower = trimmed.toLowerCase();
-	const qNormDisplay = looksLikePath
-		? formatDisplayDir(
-				resolve(
-					curNorm,
-					trimmed === "~"
-						? home
-						: trimmed.startsWith("~/")
-							? join(home, trimmed.slice(2))
-							: normalizeWslPath(trimmed),
-				),
-				home,
-			)
-		: trimmed;
+	const qNormDisplay = looksLikePath ? formatDisplayDir(resolve(curNorm, expandTilde(trimmed, home)), home) : trimmed;
 	const qNormLower = qNormDisplay.toLowerCase();
-
 	const scored: Array<{ display: string; score: number }> = [];
-	for (const item of displayItems) {
+	for (const item of items) {
 		const dispLower = item.display.toLowerCase();
 		const baseLower = item.base.toLowerCase();
 		const pathHit = fuzzyMatch(trimmed, item.display);
-		const normPathHit = qNormDisplay !== trimmed ? fuzzyMatch(qNormDisplay, item.display) : pathHit;
+		const normHit = qNormDisplay !== trimmed ? fuzzyMatch(qNormDisplay, item.display) : pathHit;
 		const baseHit = !looksLikePath ? fuzzyMatch(trimmed, item.base) : { matches: false, score: 0 };
-		if (!pathHit.matches && !normPathHit.matches && !baseHit.matches) continue;
-
-		let best = Number.POSITIVE_INFINITY;
-		if (pathHit.matches) best = Math.min(best, pathHit.score);
-		if (normPathHit.matches) best = Math.min(best, normPathHit.score);
-		if (baseHit.matches) best = Math.min(best, baseHit.score - 40);
-
-		// Strong ranking bonuses for exact/prefix/substring matches
+		if (!pathHit.matches && !normHit.matches && !baseHit.matches) continue;
+		let best = Math.min(pathHit.matches ? pathHit.score : Infinity, normHit.matches ? normHit.score : Infinity, baseHit.matches ? baseHit.score - 40 : Infinity);
 		if (dispLower === qLower || dispLower === qNormLower) best -= 200;
 		else if (baseLower === qLower) best -= 160;
 		else if (baseLower.startsWith(qLower)) best -= 100;
 		else if (dispLower.startsWith(qLower) || dispLower.startsWith(qNormLower)) best -= 80;
 		else if (baseLower.includes(qLower)) best -= 50;
 		if (item.display === curDisplay) best -= 5;
-
 		scored.push({ display: item.display, score: best });
 	}
-
-	scored.sort((a, b) => a.score - b.score || a.display.length - b.display.length || a.display.localeCompare(b.display));
-	return scored.slice(0, limit).map((x) => x.display);
+	return scored.sort((a, b) => a.score - b.score || a.display.length - b.display.length || a.display.localeCompare(b.display)).slice(0, limit).map((x) => x.display);
 }

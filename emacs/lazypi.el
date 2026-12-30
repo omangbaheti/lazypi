@@ -1,17 +1,11 @@
 ;;; lazypi.el --- Emacs companion for LazyPi -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2026 LazyPi Contributors
 ;; Author: LazyPi Contributors
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: tools, convenience, processes
 
 ;;; Commentary:
-
-;; Bidirectional Unix domain socket NDJSON JSON-RPC 2.0 companion for LazyPi.
-;; Discovers live LazyPi sessions from ~/.pi/agent/lazypi/ipc/*.json, sends
-;; buffer/region/diagnostics/org context to LazyPi, manages Kanban cards over
-;; IPC, and handles inbound jump-to-location and Kanban refresh notifications.
 
 ;;; Code:
 
