@@ -68,11 +68,22 @@ import {
 	compositeQuickJumpModal,
 	compositeThreadPickerModal,
 } from "./modals.ts";
+import type {
+	BtwAskFn,
+	BtwContextSnapshotInput,
+	BtwCopyFn,
+	BtwPromoteFn,
+} from "./btw-overlay.ts";
 import type { InPlacePresetManager, PresetSessionAdapter } from "./preset-apply.ts";
 import { PresetsModalController, type PresetsModalDeps } from "./presets-modal.ts";
 import type { ProviderQuotaSnapshot } from "./quota-tracker.ts";
 import { formatActiveFiveHourQuotaBar } from "./quota-view.ts";
 import { applyDiffRowBg, resolveDiffHighlightBg } from "./raw-highlight.ts";
+import type {
+	RemoteHerdrModalCallbacks,
+	RemoteHostSnapshot,
+} from "./remote-herdr.ts";
+import type { WorkflowsModalOptions } from "./workflows-view.ts";
 import { TaskboardHub } from "./taskboard-hub.ts";
 import { SubagentPresetStore } from "./presets-store.ts";
 import {
@@ -190,12 +201,28 @@ export interface WorkspaceCallbacks {
 	presetApplyManager?: InPlacePresetManager;
 	getPresetSessionAdapter?: () => PresetSessionAdapter | undefined;
 	onHandoffTrigger?: (args?: string) => void | Promise<void>;
+	onBtwAsk?: BtwAskFn;
+	onBtwCopy?: BtwCopyFn;
+	onBtwPromote?: BtwPromoteFn;
+	onBtwClear?: () => void;
+	getBtwContext?: () => BtwContextSnapshotInput;
+	onJumpToEmacs?: (args?: string) => void | Promise<void>;
+	onOpenEmacsStatus?: (args?: string) => void | Promise<void>;
 	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
 	onRefreshQuota?: () => void | Promise<void>;
+	getRemoteSnapshots?: () => RemoteHostSnapshot[];
+	onRefreshRemote?: RemoteHerdrModalCallbacks["onRefresh"];
+	onAttachRemote?: RemoteHerdrModalCallbacks["onAttach"];
+	onSpawnRemote?: RemoteHerdrModalCallbacks["onSpawn"];
+	onSteerRemote?: RemoteHerdrModalCallbacks["onSteer"];
+	onToggleRemoteHost?: RemoteHerdrModalCallbacks["onToggleHost"];
 	orgAgendaFiles?: string[];
+	workflowsOptions?: WorkflowsModalOptions;
+	onWorkflowsCommand?: (args: string) => void | Promise<void>;
 	getSessionMeta(): {
 		cwd?: string;
 		cwdLabel: string;
+		modelProvider?: string;
 		modelLabel: string;
 		thinkingLevel: string;
 		contextLabel: string;
@@ -552,6 +579,13 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			onHandoff: this.callbacks.onHandoffTrigger
 				? (args) => this.callbacks.onHandoffTrigger?.(args)
 				: undefined,
+			onEmacs:
+				this.callbacks.onJumpToEmacs || this.callbacks.onOpenEmacsStatus
+					? (args) =>
+							args
+								? this.callbacks.onJumpToEmacs?.(args)
+								: (this.callbacks.onOpenEmacsStatus ?? this.callbacks.onJumpToEmacs)?.(args)
+					: undefined,
 			onPresets: (args) => this.openPresetsModal(args),
 			isNavMode: () =>
 				this.activeFocus !== "prompt" &&
@@ -596,10 +630,24 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 				this.outputScroll = 0;
 				return this.getActiveDiffFilesForReview();
 			},
+			getBtwContext: () =>
+				this.callbacks.getBtwContext?.() ?? { cwd: this.callbacks.getSessionMeta().cwd },
+			btwAskFn: this.callbacks.onBtwAsk,
+			btwCopyFn:
+				this.callbacks.onBtwCopy ??
+				(this.callbacks.onCopyText
+					? async (txt) => {
+							await this.callbacks.onCopyText?.(txt);
+						}
+					: undefined),
+			btwPromoteToForkFn: this.callbacks.onBtwPromote,
+			btwOnClear: this.callbacks.onBtwClear,
 			orgKanbanOptions: {
 				cwd: initialCwd,
 				files: this.callbacks.orgAgendaFiles,
 			},
+			workflowsOptions: this.callbacks.workflowsOptions,
+			onWorkflowsCommand: this.callbacks.onWorkflowsCommand,
 			quotaOptions: {
 				onRefresh: this.callbacks.onRefreshQuota
 					? () => {
@@ -608,6 +656,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					: undefined,
 			},
 			getQuotaSnapshots: this.callbacks.getQuotaSnapshots,
+			getRemoteSnapshots: this.callbacks.getRemoteSnapshots,
+			remoteCallbacks: {
+				onRefresh: this.callbacks.onRefreshRemote,
+				onAttach: this.callbacks.onAttachRemote,
+				onSpawn: this.callbacks.onSpawnRemote,
+				onSteer: this.callbacks.onSteerRemote,
+				onToggleHost: this.callbacks.onToggleRemoteHost,
+			},
 			presetApplyManager: this.callbacks.presetApplyManager,
 			onPresetPrefixMutated: (reason) => this.callbacks.onPrefixMutated?.(reason),
 			getPresetAdapter: this.callbacks.getPresetSessionAdapter,
@@ -1062,9 +1118,27 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
+	openBtwOverlay(question?: string): void {
+		this.closeLegacyModalsForTaskboard();
+		this.taskboardHub.openBtw(question);
+		this.tui.requestRender();
+	}
+
+	openWorkflowsModal(args?: string): void {
+		this.closeLegacyModalsForTaskboard();
+		this.taskboardHub.openWorkflows(args);
+		this.tui.requestRender();
+	}
+
 	openQuotaModal(): void {
 		this.closeLegacyModalsForTaskboard();
 		this.taskboardHub.openQuota();
+		this.tui.requestRender();
+	}
+
+	openRemoteModal(): void {
+		this.closeLegacyModalsForTaskboard();
+		this.taskboardHub.openRemote();
 		this.tui.requestRender();
 	}
 
@@ -2011,6 +2085,12 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					return;
 				}
 			}
+			if (this.taskboardHub.isAnyModalOpen()) {
+				this.resetCursorBlink();
+				this.taskboardHub.handleKey(data);
+				this.tui.requestRender();
+				return;
+			}
 			const meta = this.callbacks.getSessionMeta();
 			if (meta.streaming) {
 				this.callbacks.onAbortStreaming();
@@ -2037,6 +2117,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}
 
 		if (
+			!this.taskboardHub.isAnyModalOpen() &&
 			this.activeFocus === "prompt" &&
 			matchesKey(data, "ctrl+d") &&
 			this.prompt.getText().length === 0 &&
@@ -4872,6 +4953,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 					(this.activeFocus === "extensions" && this.extFilterMode);
 				this.syncCursorBlink(hasBlinkingModalInput);
 				if (this.presetsModal.isOpen()) {
+					dimBackdropScreen(screen);
 					this.presetsModal.composite(screen, safeWidth, termHeight, this.cursorBlinkVisible);
 				} else if (this.taskboardHub.isAnyModalOpen()) {
 					this.taskboardHub.compositeActiveModal(screen, safeWidth, termHeight);

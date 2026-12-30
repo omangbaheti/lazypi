@@ -9,6 +9,14 @@ import {
 } from "@earendil-works/pi-tui";
 import { dimBackdropScreen, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import {
+	BtwOverlayController,
+	type BtwAskFn,
+	type BtwContextSnapshotInput,
+	type BtwCopyFn,
+	type BtwMouseEvent,
+	type BtwPromoteFn,
+} from "./btw-overlay.ts";
+import {
 	DiffReviewController,
 	type DiffReviewHitRegion,
 	type DiffReviewScopeInfo,
@@ -30,6 +38,12 @@ import {
 	formatCompactQuotaIndicator,
 } from "./quota-tracker.ts";
 import { QuotaModalController, type QuotaModalOptions } from "./quota-view.ts";
+import {
+	RemoteHerdrModalController,
+	type RemoteHerdrModalCallbacks,
+	type RemoteHitRegion,
+	type RemoteHostSnapshot,
+} from "./remote-herdr.ts";
 import type { FileDiffRecord, PresetModelOption } from "./types.ts";
 import {
 	ViewOverlayHost,
@@ -40,10 +54,18 @@ import {
 	dispatchSlashCommand,
 	parseSlashDispatch,
 } from "./view-switcher.ts";
+import {
+	WorkflowsModalController,
+	type WorkflowsModalOptions,
+} from "./workflows-view.ts";
+
 export type ActiveTaskboardModalKind =
 	| "view-switcher"
 	| "org-kanban"
-	| "quota";
+	| "btw"
+	| "workflows"
+	| "quota"
+	| "remote";
 
 export interface TaskboardHubDeps {
 	onRequestRender?: () => void;
@@ -51,6 +73,7 @@ export interface TaskboardHubDeps {
 	onStatusMessage?: (message: string) => void;
 	showToast?: (message: string, level?: "info" | "warning" | "error") => void;
 	onHandoff?: (args?: string) => void | Promise<void>;
+	onEmacs?: (args?: string) => void | Promise<void>;
 	onPresets?: (args?: string) => void | Promise<void>;
 	onDiffReviewToggled?: (active: boolean) => void;
 	isNavMode?: () => boolean;
@@ -60,9 +83,18 @@ export interface TaskboardHubDeps {
 	getSelectedDiffFile?: () => number | string | undefined;
 	getDiffScopeInfo?: () => DiffReviewScopeInfo | undefined;
 	onToggleDiffScope?: (targetScope?: "checkpoint" | "all") => FileDiffRecord[] | void;
+	getBtwContext?: () => BtwContextSnapshotInput;
+	btwAskFn?: BtwAskFn;
+	btwCopyFn?: BtwCopyFn;
+	btwPromoteToForkFn?: BtwPromoteFn;
+	btwOnClear?: () => void;
 	orgKanbanOptions?: OrgKanbanOptions;
+	workflowsOptions?: WorkflowsModalOptions;
+	onWorkflowsCommand?: (args: string) => void | Promise<void>;
 	quotaOptions?: QuotaModalOptions;
 	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
+	remoteCallbacks?: RemoteHerdrModalCallbacks;
+	getRemoteSnapshots?: () => RemoteHostSnapshot[];
 	presetApplyManager?: InPlacePresetManager;
 	onPresetPrefixMutated?: (reason: string) => void;
 	getPresetAdapter?: () => PresetSessionAdapter | undefined;
@@ -76,7 +108,10 @@ export class TaskboardHub {
 	public readonly overlayHost: ViewOverlayHost;
 	public readonly diffReview: DiffReviewController;
 	public readonly orgKanban: OrgKanbanController;
+	public readonly btwOverlay: BtwOverlayController;
+	public readonly workflowsModal: WorkflowsModalController;
 	public quotaModal: QuotaModalController;
+	public readonly remoteModal: RemoteHerdrModalController;
 	public readonly presetApplyManager: InPlacePresetManager;
 
 	private readonly deps: TaskboardHubDeps;
@@ -84,6 +119,7 @@ export class TaskboardHub {
 	private closingModals = false;
 	private exitingDiffReview = false;
 	private lastViewSwitcherHitRegions: ViewSwitcherHitRegion[] = [];
+	private lastRemoteHitRegions: RemoteHitRegion[] = [];
 	private lastDiffReviewHitRegions: DiffReviewHitRegion[] = [];
 	private lastModalOffset = { x: 0, y: 0 };
 
@@ -93,7 +129,52 @@ export class TaskboardHub {
 		this.diffReview = new DiffReviewController(deps.getDiffFiles?.() ?? []);
 		this.orgKanban = new OrgKanbanController(deps.orgKanbanOptions);
 		this.orgKanban.closed = true;
+
+		this.btwOverlay = new BtwOverlayController({
+			askFn:
+				deps.btwAskFn ??
+				(async () => "No side-chat handler configured."),
+			copyFn: deps.btwCopyFn,
+			promoteToForkFn: deps.btwPromoteToForkFn,
+			getContextInput: deps.getBtwContext,
+			onClear: deps.btwOnClear,
+			onStateChange: () => {
+				if (!this.btwOverlay.isOpen() && this.activeModal === "btw") {
+					this.clearActiveModal();
+				}
+				this.deps.onRequestRender?.();
+			},
+		});
+
+		const wfCallbacks = deps.workflowsOptions?.callbacks ?? {};
+		this.workflowsModal = new WorkflowsModalController({
+			...deps.workflowsOptions,
+			callbacks: {
+				...wfCallbacks,
+				onClose: () => {
+					wfCallbacks.onClose?.();
+					if (this.activeModal === "workflows") {
+						this.clearActiveModal();
+					}
+					this.deps.onRequestRender?.();
+				},
+			},
+		});
+
 		this.quotaModal = this.createQuotaModal();
+
+		const remCallbacks = deps.remoteCallbacks ?? {};
+		this.remoteModal = new RemoteHerdrModalController({
+			...remCallbacks,
+			onClose: () => {
+				remCallbacks.onClose?.();
+				if (this.activeModal === "remote") {
+					this.clearActiveModal();
+				}
+				this.deps.onRequestRender?.();
+			},
+		});
+
 		this.presetApplyManager = deps.presetApplyManager ?? new InPlacePresetManager();
 
 		this.viewSwitcherRegistry = new ViewSwitcherRegistry();
@@ -105,17 +186,31 @@ export class TaskboardHub {
 				kanban: () => {
 					this.openOrgKanban();
 				},
+				btw: (args) => {
+					this.openBtw(args);
+				},
 				handoff: this.deps.onHandoff
 					? async (args) => {
 							await this.deps.onHandoff?.(args);
 						}
 					: undefined,
+				workflows: (args) => {
+					this.openWorkflows(args);
+				},
 				quota: () => {
 					this.openQuota();
 				},
 				applyPreset: async (args) => {
 					await this.applyPresetByCommand(args);
 				},
+				remote: () => {
+					this.openRemote();
+				},
+				emacs: this.deps.onEmacs
+					? async (args) => {
+							await this.deps.onEmacs?.(args);
+						}
+					: undefined,
 				presets: this.deps.onPresets
 					? async (args) => {
 							await this.deps.onPresets?.(args);
@@ -124,7 +219,10 @@ export class TaskboardHub {
 				isActive: (id) => {
 					if (id === "review") return this.isDiffReviewActive();
 					if (id === "kanban") return this.activeModal === "org-kanban";
+					if (id === "btw") return this.activeModal === "btw";
+					if (id === "workflows") return this.activeModal === "workflows";
 					if (id === "quota") return this.activeModal === "quota";
+					if (id === "remote") return this.activeModal === "remote";
 					if (id === "apply-preset") return this.presetApplyManager.isActive();
 					return false;
 				},
@@ -169,9 +267,13 @@ export class TaskboardHub {
 	private syncModalOpenState(): void {
 		if (this.activeModal === "view-switcher" && !this.viewSwitcherModal.isOpen) {
 			this.clearActiveModal();
+		} else if (this.activeModal === "btw" && !this.btwOverlay.isOpen()) {
+			this.clearActiveModal();
 		} else if (this.activeModal === "org-kanban" && this.orgKanban.closed) {
 			this.clearActiveModal();
 		} else if (this.activeModal === "quota" && this.quotaModal.isClosed()) {
+			this.clearActiveModal();
+		} else if (this.activeModal === "remote" && !this.remoteModal.open) {
 			this.clearActiveModal();
 		}
 	}
@@ -202,6 +304,31 @@ export class TaskboardHub {
 		this.setActiveModal("org-kanban", "Kanban");
 	}
 
+	public openBtw(question?: string): void {
+		this.closeAllModals();
+		const ctx = this.deps.getBtwContext?.();
+		this.setActiveModal("btw", "BTW");
+		void this.btwOverlay.open(question, ctx);
+	}
+
+	public openWorkflows(args?: string): void {
+		this.closeAllModals();
+		const trimmed = (args ?? "").trim();
+		const lower = trimmed.toLowerCase();
+		if (lower === "templates" || lower === "tpl") {
+			this.workflowsModal.setActiveTab("templates");
+		} else if (lower === "runs") {
+			this.workflowsModal.setActiveTab("runs");
+		} else if (lower === "loops") {
+			this.workflowsModal.setActiveTab("loops");
+		} else if (trimmed.length > 0 && this.deps.onWorkflowsCommand) {
+			void this.deps.onWorkflowsCommand(trimmed);
+		} else if (this.workflowsModal.getRunsCount() === 0) {
+			this.workflowsModal.setActiveTab("templates");
+		}
+		this.setActiveModal("workflows", "Workflows");
+	}
+
 	public openQuota(): void {
 		this.closeAllModals();
 		if (this.quotaModal.isClosed()) {
@@ -212,6 +339,13 @@ export class TaskboardHub {
 			this.quotaModal.setSnapshots(snapshots);
 		}
 		this.setActiveModal("quota", "Quota");
+	}
+
+	public openRemote(): void {
+		this.closeAllModals();
+		const snapshots = this.deps.getRemoteSnapshots?.() ?? [];
+		this.remoteModal.openModal(snapshots);
+		this.setActiveModal("remote", "Remote");
 	}
 
 	public openDiffReview(files?: FileDiffRecord[], selectedFile?: number | string): boolean {
@@ -317,8 +451,14 @@ export class TaskboardHub {
 			if (this.viewSwitcherModal.isOpen) {
 				this.viewSwitcherModal.close();
 			}
+			if (this.btwOverlay.isOpen()) {
+				this.btwOverlay.closeImmediate();
+			}
 			if (!this.quotaModal.isClosed()) {
 				this.quotaModal.handleKey("\x1b");
+			}
+			if (this.remoteModal.open) {
+				this.remoteModal.closeModal();
 			}
 			this.orgKanban.closed = true;
 			this.clearActiveModal();
@@ -392,9 +532,30 @@ export class TaskboardHub {
 					this.deps.onRequestRender?.();
 					return true;
 				}
+				case "btw": {
+					this.btwOverlay.handleKey(data);
+					if (!this.btwOverlay.isOpen()) {
+						this.clearActiveModal();
+					}
+					this.deps.onRequestRender?.();
+					return true;
+				}
+				case "workflows": {
+					this.workflowsModal.handleKey(data);
+					this.deps.onRequestRender?.();
+					return true;
+				}
 				case "quota": {
 					this.quotaModal.handleKey(data);
 					if (this.quotaModal.isClosed()) {
+						this.clearActiveModal();
+					}
+					this.deps.onRequestRender?.();
+					return true;
+				}
+				case "remote": {
+					this.remoteModal.handleKey(data);
+					if (!this.remoteModal.open) {
 						this.clearActiveModal();
 					}
 					this.deps.onRequestRender?.();
@@ -471,11 +632,41 @@ export class TaskboardHub {
 					}
 					return true;
 				}
+				case "btw": {
+					let button: BtwMouseEvent["button"] | null = null;
+					if (isLeftClick) button = "left";
+					else if (event.type === "wheel") {
+						const delta = event.wheelDelta ?? 0;
+						if (delta < 0) button = "wheel_up";
+						else if (delta > 0) button = "wheel_down";
+					}
+					if (!button) return true;
+					const handled = this.btwOverlay.handleMouse({
+						x: event.x,
+						y: event.y,
+						button,
+					});
+					if (!this.btwOverlay.isOpen()) {
+						this.clearActiveModal();
+					}
+					if (handled) {
+						this.deps.onRequestRender?.();
+					}
+					return true;
+				}
 				case "org-kanban": {
 					if (!isLeftClick) return true;
 					const localX = event.x - this.lastModalOffset.x;
 					const localY = event.y - this.lastModalOffset.y;
 					const handled = this.orgKanban.handleClick(localX, localY);
+					if (handled) {
+						this.deps.onRequestRender?.();
+					}
+					return true;
+				}
+				case "workflows": {
+					if (!isLeftClick) return true;
+					const handled = this.workflowsModal.handleClick(event.x, event.y);
 					if (handled) {
 						this.deps.onRequestRender?.();
 					}
@@ -489,6 +680,30 @@ export class TaskboardHub {
 					}
 					if (handled) {
 						this.deps.onRequestRender?.();
+					}
+					return true;
+				}
+				case "remote": {
+					if (!isLeftClick) return true;
+					const localX = event.x - this.lastModalOffset.x;
+					const localY = event.y - this.lastModalOffset.y;
+					for (let i = this.lastRemoteHitRegions.length - 1; i >= 0; i--) {
+						const r = this.lastRemoteHitRegions[i]!;
+						if (
+							localX >= r.x &&
+							localX < r.x + r.width &&
+							localY >= r.y &&
+							localY < r.y + r.height
+						) {
+							const handled = this.remoteModal.handleHitAction(r.action);
+							if (!this.remoteModal.open) {
+								this.clearActiveModal();
+							}
+							if (handled) {
+								this.deps.onRequestRender?.();
+							}
+							return true;
+						}
 					}
 					return true;
 				}
@@ -574,8 +789,22 @@ export class TaskboardHub {
 				lines = res.lines;
 				break;
 			}
+			case "btw": {
+				lines = this.btwOverlay.render(boxW, boxH, { xOffset, yOffset });
+				break;
+			}
+			case "workflows": {
+				lines = this.workflowsModal.render(boxW, boxH, { xOffset, yOffset });
+				break;
+			}
 			case "quota": {
 				lines = this.quotaModal.render(boxW, boxH, { xOffset, yOffset });
+				break;
+			}
+			case "remote": {
+				const res = this.remoteModal.render(boxW, boxH);
+				lines = res.lines;
+				this.lastRemoteHitRegions = res.hitRegions;
 				break;
 			}
 		}

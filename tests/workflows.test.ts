@@ -17,6 +17,8 @@ import {
 	type WorkflowRunState,
 } from "../extensions/lazypi/workflows.ts";
 import { WorkflowsModalController } from "../extensions/lazypi/workflows-view.ts";
+import { parseVerdictFromOutput, WorkflowRuntimeManager } from "../extensions/lazypi/workflows-runtime.ts";
+import { TaskboardHub } from "../extensions/lazypi/taskboard-hub.ts";
 
 // ============================================================================
 // 1. Ralph-Style Iteration Loop Tests
@@ -848,4 +850,134 @@ test("WorkflowsModalController handles raw terminal keys, unknown-key consumptio
 	// Final Escape closes modal
 	assert.equal(modal.handleKey("\x1b"), true);
 	assert.equal(closed, true);
+});
+
+test("WorkflowsModalController supports inline goal composer, new-loop composer, and row clicks", () => {
+	let launchedGoal: { id: string; goal?: string } | undefined;
+	let launchedLoop: { goal: string; verifyCommand?: string; maxIterations?: number } | undefined;
+
+	const modal = new WorkflowsModalController({
+		initialTab: "templates",
+		callbacks: {
+			onStartTemplate: (tpl, goal) => {
+				launchedGoal = { id: tpl.id, goal };
+			},
+			onStartLoop: (input) => {
+				launchedLoop = input;
+			},
+		},
+	});
+
+	// Render Templates tab with offset and click second template row to select it, then click again to launch
+	modal.render(80, 20, { xOffset: 4, yOffset: 2 });
+	// contentStartY = yOffset + 3 = 5; row 0 is y=5, row 1 is y=6
+	assert.equal(modal.handleClick(10, 6), true);
+	assert.equal(modal.getSelectedTemplate()?.topology, "hub-and-spoke");
+	assert.equal(launchedGoal, undefined);
+	assert.equal(modal.handleClick(10, 6), true);
+	assert.equal(launchedGoal?.id, "tpl-hub-and-spoke");
+
+	// Press 'g' to enter inline goal composer, type a goal, submit with Enter
+	launchedGoal = undefined;
+	modal.handleKey("g");
+	assert.equal(modal.getInputMode(), "template-goal");
+	for (const ch of "Refactor auth") modal.handleKey(ch);
+	const inputLines = modal.render(80, 20);
+	assert.ok(inputLines.some((l) => l.includes("Refactor auth")));
+	modal.handleKey("Enter");
+	assert.equal(modal.getInputMode(), "none");
+	assert.deepEqual(launchedGoal, { id: "tpl-hub-and-spoke", goal: "Refactor auth" });
+
+	// Switch to Loops tab (empty), press 'n' (or Enter), type "Fix tests | npm test", submit
+	modal.setActiveTab("loops");
+	modal.handleKey("Enter");
+	assert.equal(modal.getInputMode(), "new-loop");
+	for (const ch of "Fix tests | npm test") modal.handleKey(ch);
+	modal.handleKey("Enter");
+	assert.equal(modal.getInputMode(), "none");
+	assert.deepEqual(launchedLoop, {
+		goal: "Fix tests",
+		verifyCommand: "npm test",
+		maxIterations: 5,
+	});
+});
+
+test("WorkflowRuntimeManager executes workflows, pause/resume/retry, Ralph loops, and parses verdicts", async () => {
+	assert.equal(parseVerdictFromOutput("Looks great! VERDICT: APPROVED", "reviewer"), "approved");
+	assert.equal(parseVerdictFromOutput("VERDICT: CHANGES_REQUESTED fix edge case", "reviewer"), "changes_requested");
+	assert.equal(parseVerdictFromOutput("VERDICT: FAILED", "verifier"), "failed");
+
+	let updateCount = 0;
+	const prompts: string[] = [];
+	const manager = new WorkflowRuntimeManager({
+		getCwd: () => process.cwd(),
+		definitionsPath: join(tmpdir(), `nonexistent-wf-${Date.now()}.json`),
+		runAgentPrompt: async ({ prompt }) => {
+			prompts.push(prompt);
+			if (prompt.includes("VERDICT: APPROVED")) {
+				return { output: "All checks solid. VERDICT: APPROVED", costUsd: 0.01 };
+			}
+			return { output: "Stage done. VERDICT: PASSED", costUsd: 0.01 };
+		},
+		runShellCommand: async ({ command }) => {
+			if (command === "git status --porcelain") {
+				return { stdout: " M extensions/lazypi/workflows.ts\n", stderr: "", exitCode: 0 };
+			}
+			return { stdout: "all tests passed", stderr: "", exitCode: 0 };
+		},
+		onUpdate: () => {
+			updateCount += 1;
+		},
+	});
+
+	assert.equal(manager.getTemplates().length, 6);
+	const tpl = manager.findTemplateByQuery("builder-reviewer")!;
+	assert.equal(tpl.topology, "builder-reviewer");
+
+	const initialRun = manager.startTemplate(tpl, "Add input validation");
+	assert.ok(initialRun.runId);
+
+	// Wait for completion
+	for (let i = 0; i < 40; i++) {
+		const latest = manager.getRuns()[0];
+		if (latest && latest.status === "completed") break;
+		await new Promise((r) => setTimeout(r, 15));
+	}
+	const completedRun = manager.getRuns()[0]!;
+	assert.equal(completedRun.status, "completed");
+	assert.ok(prompts.some((p) => p.includes("Add input validation")));
+	assert.ok(updateCount >= 2);
+
+	// Launch a Ralph loop with a verify command
+	manager.startLoop({ goal: "Make tests green", verifyCommand: "echo ok", maxIterations: 3 });
+	for (let i = 0; i < 40; i++) {
+		const latest = manager.getLoops()[0];
+		if (latest && latest.status === "completed") break;
+		await new Promise((r) => setTimeout(r, 15));
+	}
+	const completedLoop = manager.getLoops()[0]!;
+	assert.equal(completedLoop.status, "completed");
+	assert.equal(completedLoop.currentIteration, 1);
+
+	manager.dispose();
+});
+
+test("TaskboardHub.openWorkflows lands on Templates when no runs exist and forwards slash args", () => {
+	const receivedArgs: string[] = [];
+	const hub = new TaskboardHub({
+		onWorkflowsCommand: (args) => {
+			receivedArgs.push(args);
+		},
+	});
+
+	hub.openWorkflows();
+	assert.equal(hub.isAnyModalOpen(), true);
+	assert.ok(hub.getStatusBarExtras(80).includes("Workflows"));
+	assert.equal(hub.workflowsModal.getActiveTab(), "templates");
+
+	hub.openWorkflows("loops");
+	assert.equal(hub.workflowsModal.getActiveTab(), "loops");
+
+	hub.openWorkflows("start pipeline Ship release");
+	assert.deepEqual(receivedArgs, ["start pipeline Ship release"]);
 });

@@ -2788,12 +2788,15 @@ test("TaskboardHub integration: Enter on a file in [4] Diff enters full-screen s
 	}
 });
 
-test("TaskboardHub integration: Org Kanban and Quota overlays render cleanly and consume keys until Esc", () => {
+test("TaskboardHub integration: Org Kanban, /btw, Workflows, Quota, and Remote overlays render cleanly and consume keys until Esc", () => {
 	const { view } = makeHarness(120, 32);
 	try {
 		const openers: Array<[string, () => void]> = [
 			["org-kanban", () => view.openOrgKanban()],
+			["btw", () => view.openBtwOverlay("Quick question")],
+			["workflows", () => view.openWorkflowsModal()],
 			["quota", () => view.openQuotaModal()],
+			["remote", () => view.openRemoteModal()],
 		];
 
 		for (const [label, openFn] of openers) {
@@ -2806,7 +2809,7 @@ test("TaskboardHub integration: Org Kanban and Quota overlays render cleanly and
 			view.handleInput("i");
 			assert.notEqual(view.getActiveFocus(), "prompt", `${label} should consume keys while open`);
 
-			// Esc closes modal cleanly
+			// Esc closes modal cleanly (btw may need two Esc if input focused, or one Esc)
 			view.handleInput("\x1b");
 			if (view.taskboardHub.isAnyModalOpen()) {
 				view.handleInput("\x1b");
@@ -2898,6 +2901,102 @@ test("TaskboardHub integration: [4] Context shows quota section when getQuotaSna
 		assert.ok(frame.includes("Provider Quota"), "[4] Context should display Provider Quota heading");
 		assert.ok(frame.includes("Anthropic") && frame.includes("58%"), "[4] Context should display Anthropic 58% quota");
 	} finally {
+		view.dispose();
+	}
+});
+
+test("TaskboardHub integration: Ctrl+C inside /btw cancels/dismisses /btw without aborting main agent or exiting Pi", async () => {
+	let mainAborts = 0;
+	let exitRequests = 0;
+	let btwAborted = false;
+	let resolveAsk: (() => void) | undefined;
+
+	const checkpoints = new CheckpointStore();
+	const fakeTui = {
+		terminal: { columns: 120, rows: 32 },
+		requestRender() {},
+	} as any;
+	const fakeExtensions = {
+		getSkills: () => [],
+		getPlugins: () => [],
+		getMcpServers: () => [],
+		getSkillGroups: () => [],
+		getPendingChangeCount: () => 0,
+		getCounts: () => ({
+			skills: 0,
+			plugins: 0,
+			mcp: 0,
+			total: 0,
+			enabledSkills: 0,
+			enabledPlugins: 0,
+			enabledMcp: 0,
+		}),
+	} as any;
+
+	const view = new LazyPiWorkspaceView({
+		tui: fakeTui,
+		checkpoints,
+		extensions: fakeExtensions,
+		fuzzy: new FuzzyCommandEngine([]),
+		callbacks: {
+			onSubmitPrompt() {},
+			onToggleZen() {},
+			onToggleExtCollapse() {},
+			onExtensionsTabChange() {},
+			onPinCheckpoint() {},
+			onRefreshAll() {},
+			onReloadSession() {},
+			getSessionMeta: () => ({
+				cwd: "/tmp",
+				cwdLabel: "/tmp",
+				modelLabel: "claude-sonnet-4",
+				thinkingLevel: "low",
+				contextLabel: "10k/200k",
+				contextTokens: 10_000,
+				contextWindow: 200_000,
+				contextPercent: 5,
+				costLabel: "$0.01",
+				streaming: true,
+				agentStreaming: true,
+				git: { branch: "main", dirty: false, ahead: 0, behind: 0, modifiedFiles: [] },
+			}),
+			onAbortStreaming: () => {
+				mainAborts++;
+			},
+			onRequestExit: () => {
+				exitRequests++;
+			},
+			onBtwAsk: ({ signal }) =>
+				new Promise<string>((resolve) => {
+					resolveAsk = () => resolve("");
+					signal.addEventListener("abort", () => {
+						btwAborted = true;
+						resolve("");
+					});
+				}),
+		},
+	});
+
+	try {
+		view.openBtwOverlay("long side question");
+		assert.equal(view.taskboardHub.isAnyModalOpen(), true);
+		assert.equal(view.taskboardHub.btwOverlay.isOpen(), true);
+		assert.equal(view.taskboardHub.btwOverlay.isStreaming(), true);
+
+		// First Ctrl+C cancels /btw stream without aborting main agent
+		view.handleInput("\x03");
+		assert.equal(btwAborted, true);
+		assert.equal(mainAborts, 0, "Ctrl+C in /btw must not abort main agent");
+		assert.equal(exitRequests, 0);
+		assert.equal(view.taskboardHub.btwOverlay.isOpen(), true);
+
+		// Second Ctrl+C dismisses idle /btw without exiting Pi
+		view.handleInput("\x03");
+		assert.equal(view.taskboardHub.isAnyModalOpen(), false);
+		assert.equal(mainAborts, 0);
+		assert.equal(exitRequests, 0);
+	} finally {
+		resolveAsk?.();
 		view.dispose();
 	}
 });

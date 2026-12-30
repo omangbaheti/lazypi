@@ -9,6 +9,7 @@ import {
 	stripForcedBg,
 	wrapPlain,
 } from "./ansi.ts";
+import { extractPrintableInput } from "./prompt-input.ts";
 import { getGlyphs } from "./terminal.ts";
 import {
 	createTopologyTemplate,
@@ -38,8 +39,15 @@ export const BUILTIN_TOPOLOGY_KINDS: TopologyKind[] = [
 	"org-kanban-dispatch",
 ];
 
+export interface WorkflowsStartLoopInput {
+	goal: string;
+	verifyCommand?: string;
+	maxIterations?: number;
+}
+
 export interface WorkflowsModalCallbacks {
-	onStartTemplate?: (template: WorkflowDefinition) => void;
+	onStartTemplate?: (template: WorkflowDefinition, goal?: string) => void;
+	onStartLoop?: (input: WorkflowsStartLoopInput) => void;
 	onPauseResumeRun?: (run: WorkflowRunState) => void;
 	onCancelRun?: (run: WorkflowRunState) => void;
 	onRetryRun?: (run: WorkflowRunState) => void;
@@ -73,6 +81,16 @@ interface RunHitBox {
 	xEnd: number;
 	y: number;
 }
+
+interface RowHitBox {
+	kind: "template" | "node" | "loop";
+	index: number;
+	xStart: number;
+	xEnd: number;
+	y: number;
+}
+
+export type WorkflowsInputMode = "none" | "template-goal" | "new-loop";
 
 function cleanText(text: string): string {
 	return stripForcedBg(sanitizeTerminalLine(text));
@@ -122,8 +140,11 @@ export class WorkflowsModalController {
 	private selectedTemplateIdx = 0;
 	private selectedLoopIdx = 0;
 	private inspectingNode = false;
+	private inputMode: WorkflowsInputMode = "none";
+	private inputBuffer = "";
 	private tabHitBoxes: TabHitBox[] = [];
 	private runHitBoxes: RunHitBox[] = [];
+	private rowHitBoxes: RowHitBox[] = [];
 
 	constructor(options: WorkflowsModalOptions = {}) {
 		this.activeTab = options.initialTab ?? "runs";
@@ -143,6 +164,16 @@ export class WorkflowsModalController {
 	setActiveTab(tab: WorkflowsTab): void {
 		this.activeTab = tab;
 		this.inspectingNode = false;
+		this.inputMode = "none";
+		this.inputBuffer = "";
+	}
+
+	getRunsCount(): number {
+		return this.runs.length;
+	}
+
+	getInputMode(): WorkflowsInputMode {
+		return this.inputMode;
 	}
 
 	setRuns(runs: WorkflowRunState[]): void {
@@ -195,8 +226,61 @@ export class WorkflowsModalController {
 		this.inspectingNode = false;
 	}
 
+	private submitInlineInput(): void {
+		const raw = this.inputBuffer.trim();
+		const mode = this.inputMode;
+		this.inputMode = "none";
+		this.inputBuffer = "";
+		if (mode === "template-goal") {
+			const tpl = this.getSelectedTemplate();
+			if (tpl) {
+				this.callbacks.onStartTemplate?.(tpl, raw || undefined);
+			}
+			return;
+		}
+		if (mode === "new-loop") {
+			if (!raw) return;
+			const pipeIdx = raw.indexOf("|");
+			const goal = (pipeIdx >= 0 ? raw.slice(0, pipeIdx) : raw).trim();
+			const verifyCommand = pipeIdx >= 0 ? raw.slice(pipeIdx + 1).trim() || undefined : undefined;
+			if (!goal) return;
+			this.callbacks.onStartLoop?.({
+				goal,
+				verifyCommand,
+				maxIterations: 5,
+			});
+		}
+	}
+
 	handleKey(key: string): boolean {
 		if (isKeyRelease(key)) {
+			return true;
+		}
+
+		if (this.inputMode !== "none") {
+			if (matchesKey(key, "escape") || key === "Escape" || key === "escape") {
+				this.inputMode = "none";
+				this.inputBuffer = "";
+				return true;
+			}
+			if (matchesKey(key, "return") || matchesKey(key, "enter") || key === "Enter" || key === "\r" || key === "\n") {
+				this.submitInlineInput();
+				return true;
+			}
+			if (matchesKey(key, "backspace") || key === "Backspace" || key === "\x7f" || key === "\x08") {
+				if (this.inputBuffer.length > 0) {
+					this.inputBuffer = this.inputBuffer.slice(0, -1);
+				}
+				return true;
+			}
+			if (matchesKey(key, "ctrl+u")) {
+				this.inputBuffer = "";
+				return true;
+			}
+			const printable = extractPrintableInput(key);
+			if (printable) {
+				this.inputBuffer += printable;
+			}
 			return true;
 		}
 
@@ -268,8 +352,30 @@ export class WorkflowsModalController {
 				const loop = this.getSelectedLoop();
 				if (loop) {
 					this.inspectingNode = !this.inspectingNode;
+				} else {
+					this.inputMode = "new-loop";
+					this.inputBuffer = "";
 				}
 				return true;
+			}
+			return true;
+		}
+
+		if (key === "g" || matchesKey(key, "g")) {
+			if (this.activeTab === "templates" && this.getSelectedTemplate()) {
+				this.inputMode = "template-goal";
+				this.inputBuffer = "";
+			}
+			return true;
+		}
+
+		if (key === "n" || matchesKey(key, "n")) {
+			if (this.activeTab === "loops") {
+				this.inputMode = "new-loop";
+				this.inputBuffer = "";
+			} else if (this.activeTab === "templates" && this.getSelectedTemplate()) {
+				this.inputMode = "template-goal";
+				this.inputBuffer = "";
 			}
 			return true;
 		}
@@ -326,6 +432,34 @@ export class WorkflowsModalController {
 					this.selectedRunIdx = box.runIndex;
 					this.selectedNodeIdx = 0;
 					this.inspectingNode = false;
+					return true;
+				}
+			}
+		}
+		for (const box of this.rowHitBoxes) {
+			if (y === box.y && x >= box.xStart && x <= box.xEnd) {
+				if (box.kind === "template" && box.index >= 0 && box.index < this.templates.length) {
+					const alreadySelected = this.selectedTemplateIdx === box.index;
+					this.selectedTemplateIdx = box.index;
+					if (alreadySelected) {
+						const tpl = this.getSelectedTemplate();
+						if (tpl) this.callbacks.onStartTemplate?.(tpl);
+					}
+					return true;
+				}
+				if (box.kind === "node") {
+					const run = this.getSelectedRun();
+					if (run && box.index >= 0 && box.index < run.nodeOrder.length) {
+						const alreadySelected = this.selectedNodeIdx === box.index;
+						this.selectedNodeIdx = box.index;
+						if (alreadySelected) this.inspectingNode = !this.inspectingNode;
+						return true;
+					}
+				}
+				if (box.kind === "loop" && box.index >= 0 && box.index < this.loops.length) {
+					const alreadySelected = this.selectedLoopIdx === box.index;
+					this.selectedLoopIdx = box.index;
+					if (alreadySelected) this.inspectingNode = !this.inspectingNode;
 					return true;
 				}
 			}
@@ -395,6 +529,7 @@ export class WorkflowsModalController {
 	render(width: number, height: number, options?: WorkflowsModalRenderOptions): string[] {
 		this.clampSelections();
 		this.runHitBoxes = [];
+		this.rowHitBoxes = [];
 		const xOffset = options?.xOffset ?? 0;
 		const yOffset = options?.yOffset ?? 0;
 		const safeW = Math.max(0, Math.floor(width));
@@ -417,15 +552,16 @@ export class WorkflowsModalController {
 			bodyLines.push(paint(getGlyphs().dashRule.repeat(innerW), PALETTE.border));
 		}
 
-		const contentBudget = Math.max(0, innerH - 2);
+		const inputRows = this.inputMode !== "none" && innerH >= 5 ? 2 : 0;
+		const contentBudget = Math.max(0, innerH - 2 - inputRows);
 		if (contentBudget > 0) {
 			let tabContent: string[] = [];
 			if (this.activeTab === "runs") {
 				tabContent = this.renderRunsTab(innerW, contentBudget, xOffset, yOffset + 3);
 			} else if (this.activeTab === "templates") {
-				tabContent = this.renderTemplatesTab(innerW, contentBudget);
+				tabContent = this.renderTemplatesTab(innerW, contentBudget, xOffset, yOffset + 3);
 			} else {
-				tabContent = this.renderLoopsTab(innerW, contentBudget);
+				tabContent = this.renderLoopsTab(innerW, contentBudget, xOffset, yOffset + 3);
 			}
 
 			for (let i = 0; i < contentBudget; i++) {
@@ -434,7 +570,24 @@ export class WorkflowsModalController {
 			}
 		}
 
-		const footer = "Tab/h/l tabs  [/] run  j/k nav  Enter inspect  p pause  x cancel  r retry  Esc close";
+		if (inputRows === 2) {
+			bodyLines.push(paint(getGlyphs().dashRule.repeat(innerW), PALETTE.accent));
+			const label =
+				this.inputMode === "template-goal"
+					? `Goal (${cleanText(this.getSelectedTemplate()?.name ?? "Workflow")}): `
+					: "New Loop (goal | verify cmd): ";
+			const promptLine = `${paint(label, PALETTE.accent, PALETTE.bold)}${cleanText(this.inputBuffer)}${paint("█", PALETTE.accent)}`;
+			bodyLines.push(padRight(truncateToWidth(promptLine, innerW, ""), innerW));
+		}
+
+		const footer =
+			this.inputMode !== "none"
+				? "Type goal and press Enter to launch  Ctrl+U clear  Esc cancel"
+				: this.activeTab === "templates"
+					? "Tab/h/l tabs  j/k select  Enter launch  g launch w/ goal  Esc close"
+					: this.activeTab === "loops"
+						? "Tab/h/l tabs  j/k select  n new loop  Enter inspect  x cancel  Esc close"
+						: "Tab/h/l tabs  [/] run  j/k node  Enter inspect  p pause  x cancel  r retry  Esc close";
 		const footerBudget = Math.max(0, safeW - 6);
 		const rendered = renderBoxPane({
 			title: "Workflows & Topologies",
@@ -542,6 +695,14 @@ export class WorkflowsModalController {
 			const nodeId = visibleNodes[i];
 			const ns = run.nodes[nodeId];
 			if (!ns) continue;
+			const rowY = contentStartY + lines.length;
+			this.rowHitBoxes.push({
+				kind: "node",
+				index: startIdx + i,
+				xStart: xOffset + 1,
+				xEnd: xOffset + width,
+				y: rowY,
+			});
 			const isSelected = startIdx + i === this.selectedNodeIdx;
 			const glyph = nodeStatusGlyph(ns.status);
 			const deps = ns.dependsOn.length > 0 ? ` <- ${ns.dependsOn.map(cleanText).join(",")}` : "";
@@ -569,7 +730,7 @@ export class WorkflowsModalController {
 		return lines;
 	}
 
-	private renderTemplatesTab(width: number, height: number): string[] {
+	private renderTemplatesTab(width: number, height: number, xOffset: number, contentStartY: number): string[] {
 		const lines: string[] = [];
 		if (this.templates.length === 0) {
 			lines.push(paint("No workflow templates available.", PALETTE.inkMuted));
@@ -578,6 +739,13 @@ export class WorkflowsModalController {
 		for (let i = 0; i < this.templates.length && lines.length < height; i++) {
 			const tpl = this.templates[i];
 			const isSelected = i === this.selectedTemplateIdx;
+			this.rowHitBoxes.push({
+				kind: "template",
+				index: i,
+				xStart: xOffset + 1,
+				xEnd: xOffset + width,
+				y: contentStartY + lines.length,
+			});
 			const row = `${cleanText(tpl.name)} [${cleanText(tpl.topology)}] (${tpl.nodes.length} nodes, maxConc=${tpl.maxConcurrency ?? 4})`;
 			const fitted = padRight(truncateToWidth(row, width, ""), width);
 			lines.push(isSelected ? paintSelectedRow(fitted) : fitted);
@@ -585,18 +753,20 @@ export class WorkflowsModalController {
 		const sel = this.getSelectedTemplate();
 		if (sel && lines.length + 2 <= height) {
 			lines.push(paint(getGlyphs().dashRule.repeat(width), PALETTE.border));
+			const nodeFlow = sel.nodes.map((n) => cleanText(n.id)).join(" -> ");
 			const desc = cleanText(sel.description ?? "Press Enter to launch this topology.");
-			for (const w of wrapPlain(desc, width).slice(0, height - lines.length)) {
+			const detail = `${desc}  Nodes: ${nodeFlow}  (Enter: launch, g: launch with custom goal)`;
+			for (const w of wrapPlain(detail, width).slice(0, height - lines.length)) {
 				lines.push(paint(w, PALETTE.inkMuted));
 			}
 		}
 		return lines;
 	}
 
-	private renderLoopsTab(width: number, height: number): string[] {
+	private renderLoopsTab(width: number, height: number, xOffset: number, contentStartY: number): string[] {
 		const lines: string[] = [];
 		if (this.loops.length === 0) {
-			lines.push(paint("No iteration loops recorded.", PALETTE.inkMuted));
+			lines.push(paint("No iteration loops recorded. Press n (or Enter) to start a Ralph loop.", PALETTE.inkMuted));
 			return lines;
 		}
 		if (this.inspectingNode) {
@@ -625,6 +795,13 @@ export class WorkflowsModalController {
 		for (let i = 0; i < this.loops.length && lines.length < listBudget; i++) {
 			const loop = this.loops[i];
 			const isSelected = i === this.selectedLoopIdx;
+			this.rowHitBoxes.push({
+				kind: "loop",
+				index: i,
+				xStart: xOffset + 1,
+				xEnd: xOffset + width,
+				y: contentStartY + lines.length,
+			});
 			const budgetStr =
 				loop.config.budgetCapUsd !== undefined
 					? `${formatCost(loop.totalCostUsd)}/${formatCost(loop.config.budgetCapUsd)}`

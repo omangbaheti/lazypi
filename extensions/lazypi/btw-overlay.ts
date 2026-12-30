@@ -17,6 +17,7 @@ import {
 } from "./ansi.ts";
 import { extractPlainMessageText } from "./checkpoints.ts";
 import { TranscriptMarkdownRenderer } from "./markdown.ts";
+import { extractPrintableInput } from "./prompt-input.ts";
 import { getGlyphs } from "./terminal.ts";
 import type { Checkpoint } from "./types.ts";
 
@@ -302,6 +303,7 @@ export interface BtwAskParams {
 	history: readonly BtwTurn[];
 	signal: AbortSignal;
 	onDelta: (delta: string) => void;
+	onStatus?: (message: string | undefined) => void;
 }
 
 export type BtwAskFn = (params: BtwAskParams) => Promise<string | void>;
@@ -347,6 +349,7 @@ export interface BtwOverlayControllerOptions {
 	copyFn?: BtwCopyFn;
 	promoteToForkFn?: BtwPromoteFn;
 	getContextInput?: () => BtwContextSnapshotInput;
+	onClear?: () => void;
 	onStateChange?: () => void;
 	env?: NodeJS.ProcessEnv;
 }
@@ -357,6 +360,7 @@ export class BtwOverlayController {
 	private readonly copyFn?: BtwCopyFn;
 	private readonly promoteToForkFn?: BtwPromoteFn;
 	private readonly getContextInput?: () => BtwContextSnapshotInput;
+	private readonly onClear?: () => void;
 	private readonly onStateChange?: () => void;
 	private readonly env: NodeJS.ProcessEnv;
 	private readonly mdRenderer = new TranscriptMarkdownRenderer();
@@ -373,6 +377,7 @@ export class BtwOverlayController {
 		this.copyFn = options.copyFn;
 		this.promoteToForkFn = options.promoteToForkFn;
 		this.getContextInput = options.getContextInput;
+		this.onClear = options.onClear;
 		this.onStateChange = options.onStateChange;
 		this.env = options.env ?? process.env;
 		this.state = {
@@ -407,6 +412,7 @@ export class BtwOverlayController {
 		if (ctxInput.sessionId && ctxInput.sessionId !== this.state.sessionId) {
 			// Retain turns only for the current session; reset if switched to a new session
 			this.abortStream();
+			this.onClear?.();
 			this.state.sessionId = ctxInput.sessionId;
 			this.state.turns = [];
 			this.state.scrollOffset = 0;
@@ -504,6 +510,12 @@ export class BtwOverlayController {
 					this.waveTick = (this.waveTick + 1) % 6;
 					this.notify();
 				},
+				onStatus: (message: string | undefined) => {
+					if (abortController.signal.aborted) return;
+					this.state.statusMessage = message;
+					this.state.statusKind = message ? "info" : undefined;
+					this.notify();
+				},
 			});
 			if (!abortController.signal.aborted && typeof finalText === "string" && finalText.length > 0 && turn.answer.length === 0) {
 				turn.answer = finalText;
@@ -557,6 +569,7 @@ export class BtwOverlayController {
 
 	clear(): void {
 		this.abortStream();
+		this.onClear?.();
 		this.state.turns = [];
 		this.state.scrollOffset = 0;
 		this.state.statusMessage = "Side-chat cleared";
@@ -731,9 +744,12 @@ export class BtwOverlayController {
 			return true;
 		}
 
-		// Printable / bracketed-paste text insertion
-		if (data.length > 0 && (!data.startsWith("\x1b") || data.includes("\x1b[200~"))) {
-			const clean = sanitizeInputChunk(data);
+		// Printable (including Kitty CSI u & modifyOtherKeys) / bracketed-paste text insertion
+		const decoded = data.includes("\x1b[200~")
+			? sanitizeInputChunk(data)
+			: (extractPrintableInput(data) ?? (!data.startsWith("\x1b") ? sanitizeInputChunk(data) : ""));
+		if (decoded.length > 0) {
+			const clean = sanitizeInputChunk(decoded);
 			if (clean.length > 0) {
 				this.state.inputValue =
 					this.state.inputValue.slice(0, this.state.inputCursor) +

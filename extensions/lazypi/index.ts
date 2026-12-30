@@ -36,8 +36,19 @@ import {
 	sanitizePersistedDiffs,
 } from "./checkpoints.ts";
 import { getGlyphs } from "./terminal.ts";
+import { parseBtwCommand, type BtwContextSnapshotInput } from "./btw-overlay.ts";
+import { BtwEphemeralSessionManager } from "./btw-session.ts";
+import { EmacsIpcServer, type KanbanRpcHandler } from "./emacs-ipc.ts";
 import { parseHandoffTrigger, spawnHandoffSibling } from "./handoff.ts";
-import { createOrgKanbanToolDefinition } from "./org-kanban.ts";
+import {
+	commentCard,
+	createCard,
+	createOrgKanbanToolDefinition,
+	listCards,
+	loadKanbanBoard,
+	moveCard,
+	updateCard,
+} from "./org-kanban.ts";
 import {
 	formatApplyPresetFeedback,
 	InPlacePresetManager,
@@ -54,6 +65,14 @@ import {
 	createOpenCodeGoQuotaAdapter,
 	QuotaTracker,
 } from "./quota-tracker.ts";
+import { WorkflowRuntimeManager } from "./workflows-runtime.ts";
+import {
+	attachRemoteSession,
+	buildRemoteThreadNodes,
+	RemoteHerdrManager,
+	spawnRemoteSession,
+	steerRemoteSession,
+} from "./remote-herdr.ts";
 import { buildContextTreemapSnapshot } from "./context-treemap.ts";
 import { ExtensionsManager } from "./extensions-manager.ts";
 import { FuzzyCommandEngine, LAZYPI_SUBCOMMANDS, THINKING_LEVELS } from "./fuzzy-commands.ts";
@@ -399,8 +418,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let pendingSwitchSessionPath: string | undefined;
 	const herdrBridge = new HerdrBridge();
 
-	// ── Taskboard Feature Managers (Org Kanban, Handoff, In-Place Presets, Quota) ──
+	// ── Taskboard Feature Managers (Org Kanban, Handoff, BTW, In-Place Presets, Emacs IPC, Quota, Remote Herdr) ──
 	const inPlacePresetManager = new InPlacePresetManager();
+	const btwSessionManager = new BtwEphemeralSessionManager({
+		getThinkingLevel: () => pi.getThinkingLevel(),
+	});
 	let appliedSystemPrompt: string | undefined;
 	let appliedOnSkills: string[] | undefined;
 	let appliedVisibleSkills: string[] | undefined;
@@ -417,6 +439,87 @@ export default function lazypi(pi: ExtensionAPI): void {
 			overlayTui?.requestRender();
 		},
 	});
+
+	const remoteManager = new RemoteHerdrManager({
+		onUpdate: () => {
+			overlayTui?.requestRender();
+		},
+	});
+
+	const syncWorkflowsModal = () => {
+		const modal = view?.taskboardHub.workflowsModal;
+		if (!modal) return;
+		modal.setTemplates(workflowRuntime.getTemplates());
+		modal.setRuns(workflowRuntime.getRuns());
+		modal.setLoops(workflowRuntime.getLoops());
+		overlayTui?.requestRender();
+	};
+
+	const workflowRuntime = new WorkflowRuntimeManager({
+		getCwd: () => lastCtx?.cwd ?? process.cwd(),
+		getDefaultGoal: () => {
+			const all = checkpoints.getAll();
+			const latest = all[all.length - 1];
+			return latest?.promptText?.trim() || undefined;
+		},
+		getModel: () =>
+			lastCtx?.model
+				? { provider: lastCtx.model.provider, id: lastCtx.model.id }
+				: undefined,
+		onUpdate: () => {
+			syncWorkflowsModal();
+		},
+		onStatusMessage: (msg) => {
+			view?.showToast(msg);
+		},
+	});
+
+	const handleWorkflowsCommand = (args: string) => {
+		const trimmed = args.trim();
+		const startMatch = trimmed.match(/^start\s+(\S+)(?:\s+(.*))?$/i);
+		if (startMatch) {
+			const query = startMatch[1]!;
+			const goal = startMatch[2]?.trim() || undefined;
+			workflowRuntime.reloadTemplates();
+			const tpl = workflowRuntime.findTemplateByQuery(query);
+			if (!tpl) {
+				view?.showToast(`Unknown workflow template "${query}" — pick one from Templates`);
+				view?.taskboardHub.workflowsModal.setActiveTab("templates");
+				overlayTui?.requestRender();
+				return;
+			}
+			workflowRuntime.startTemplate(tpl, goal);
+			syncWorkflowsModal();
+			view?.taskboardHub.workflowsModal.setActiveTab("runs");
+			overlayTui?.requestRender();
+			return;
+		}
+		const loopMatch = trimmed.match(/^loop\s+(.+)$/i);
+		if (loopMatch) {
+			const raw = loopMatch[1]!.trim();
+			const pipeIdx = raw.indexOf("|");
+			const goal = (pipeIdx >= 0 ? raw.slice(0, pipeIdx) : raw).trim();
+			const verifyCommand = pipeIdx >= 0 ? raw.slice(pipeIdx + 1).trim() || undefined : undefined;
+			if (goal) {
+				workflowRuntime.startLoop({ goal, verifyCommand, maxIterations: 5 });
+				syncWorkflowsModal();
+				view?.taskboardHub.workflowsModal.setActiveTab("loops");
+				overlayTui?.requestRender();
+			}
+			return;
+		}
+		workflowRuntime.reloadTemplates();
+		syncWorkflowsModal();
+		const tpl = workflowRuntime.findTemplateByQuery(trimmed);
+		if (tpl) {
+			workflowRuntime.startTemplate(tpl);
+			syncWorkflowsModal();
+			view?.taskboardHub.workflowsModal.setActiveTab("runs");
+			overlayTui?.requestRender();
+		}
+	};
+
+	let emacsIpc: EmacsIpcServer | undefined;
 
 	const getCurrentPresetSessionState = (): PresetSessionState => {
 		const c = lastCtx;
@@ -586,6 +689,87 @@ export default function lazypi(pi: ExtensionAPI): void {
 		}
 	};
 
+	const buildBtwContextInput = (): BtwContextSnapshotInput => {
+		const c = lastCtx;
+		let branch: Array<Record<string, unknown>> = [];
+		try {
+			branch = (c?.sessionManager?.getBranch?.() ?? []) as unknown as Array<Record<string, unknown>>;
+		} catch {
+			// ignore
+		}
+		const messages = branch
+			.filter((e) => e?.type === "message" && e.message && typeof e.message === "object")
+			.map((e) => {
+				const m = e.message as { role?: string; content?: unknown };
+				return {
+					role: m.role ?? "user",
+					content: extractPlainMessageText(m.content),
+				};
+			});
+		const sm = c?.sessionManager as unknown as {
+			getSessionId?: () => string | undefined;
+			getSessionName?: () => string | undefined;
+		};
+		return {
+			sessionId: sm?.getSessionId?.(),
+			threadName: sm?.getSessionName?.(),
+			cwd: c?.cwd ?? process.cwd(),
+			messages,
+			checkpoints: checkpoints.getAll(),
+		};
+	};
+
+	const ensureEmacsIpc = async (ctx: ExtensionContext) => {
+		if (!ctx.hasUI) return;
+		if (emacsIpc) return;
+		const sm = ctx.sessionManager as unknown as {
+			getSessionId?: () => string | undefined;
+			getSessionName?: () => string | undefined;
+		};
+		const sessionId = sm?.getSessionId?.() ?? `lazypi-${process.pid}`;
+		const kanbanHandler: KanbanRpcHandler = async (method, params = {}) => {
+			const opts = { cwd: lastCtx?.cwd ?? process.cwd() };
+			const board = loadKanbanBoard(opts);
+			switch (method) {
+				case "kanban.list":
+					return { columns: board.columns, cards: listCards(board, params as Record<string, unknown>) };
+				case "kanban.create": {
+					const filePath = typeof params.filePath === "string" ? params.filePath : board.files[0] ?? join(opts.cwd, "tasks.org");
+					const card = createCard({ filePath, title: String(params.title ?? ""), status: typeof params.status === "string" ? params.status : undefined, priority: typeof params.priority === "string" ? params.priority as "A" | "B" | "C" : undefined, tags: Array.isArray(params.tags) ? params.tags.map(String) : undefined, body: typeof params.body === "string" ? params.body : undefined }, opts);
+					emacsIpc?.notifyKanbanChanged({ filePath: card.filePath, cardId: card.id });
+					return { card };
+				}
+				case "kanban.move": {
+					const cardId = String(params.cardId ?? params.id ?? "");
+					const status = String(params.status ?? params.column ?? "");
+					const card = moveCard(cardId, status, opts);
+					emacsIpc?.notifyKanbanChanged({ filePath: card.filePath, cardId: card.id });
+					return { card };
+				}
+				case "kanban.update": {
+					const cardId = String(params.cardId ?? params.id ?? "");
+					const card = updateCard(cardId, params as unknown as Parameters<typeof updateCard>[1], opts);
+					emacsIpc?.notifyKanbanChanged({ filePath: card.filePath, cardId: card.id });
+					return { card };
+				}
+			}
+		};
+		emacsIpc = new EmacsIpcServer({
+			sessionId,
+			cwd: ctx.cwd ?? process.cwd(),
+			threadName: sm?.getSessionName?.(),
+			onPromptPayload: async (ev) => {
+				await handlePromptSubmit({ text: ev.formattedText, images: [] });
+				return { ok: true };
+			},
+			kanbanHandler,
+		});
+		try {
+			await emacsIpc.start();
+		} catch {
+			emacsIpc = undefined;
+		}
+	};
 	const threadStorePath = resolveThreadsStorePath();
 	let threadStore: PersistedThreadStore = emptyThreadStore();
 	const subagentContext = detectSubagentContext();
@@ -2045,6 +2229,17 @@ export default function lazypi(pi: ExtensionAPI): void {
 		const text = event.text.trim();
 		if (!text) return;
 
+		// 0. Intercept /btw immediately (even while streaming) without queueing or interrupting main turn
+		const btwMatch = parseBtwCommand(text);
+		if (btwMatch.matched) {
+			if (view) {
+				await view.dispatchTaskboardSlash(text);
+			} else {
+				ctx.ui?.notify?.("BTW overlay requires LazyPi UI", "info");
+			}
+			return;
+		}
+
 		// 0a. Intercept @handoff / /handoff triggers
 		const handoffMatch = parseHandoffTrigger(text);
 		if (handoffMatch.matched) {
@@ -2317,7 +2512,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 								}
 								void executeCreateFreshThread(ctx, name, Boolean(opts?.worktree), opts?.cwd);
 							},
-							getThreadTree: () => threadTree,
+							getThreadTree: () => {
+								const remoteSnaps = remoteManager.getSnapshots();
+								if (remoteSnaps.length === 0) return threadTree;
+								return [...threadTree, ...buildRemoteThreadNodes(remoteSnaps)];
+							},
 							isThreadsDelegated: () => !sharedThreadsLeader.isLeader,
 							onFocusSharedThreads: (opts) => {
 								const leader = sharedThreadsLeader;
@@ -2427,9 +2626,123 @@ export default function lazypi(pi: ExtensionAPI): void {
 							onHandoffTrigger: async (args) => {
 								if (lastCtx) await executeHandoff(args ? `/handoff ${args}` : "/handoff", lastCtx);
 							},
+							onBtwAsk: async (params) => {
+								return await btwSessionManager.ask(lastCtx, params);
+							},
+							onBtwClear: () => {
+								btwSessionManager.reset();
+							},
+							onBtwCopy: async (text) => {
+								await copyToClipboard(text);
+							},
+							onBtwPromote: async ({ turns, seedPrompt }) => {
+								if (!lastCtx) return;
+								const sessionDir = lastCtx.sessionManager?.getSessionDir?.();
+								const firstQ = turns[0]?.question?.trim();
+								const preferredName = firstQ ? `BTW: ${firstQ.slice(0, 60)}` : "BTW Fork";
+								if (sessionDir && btwSessionManager.hasActiveSession()) {
+									const persisted = btwSessionManager.persistForkedSession(sessionDir, preferredName);
+									if (persisted) {
+										const msg = `Promoted /btw fork: ${persisted.name} (${persisted.sessionFile})`;
+										view?.showToast(msg);
+										lastCtx.ui?.notify?.(msg, "info");
+										void refreshThreads(lastCtx);
+										return;
+									}
+								}
+								await executeHandoff(`/handoff ${seedPrompt}`, lastCtx);
+							},
+							getBtwContext: () => buildBtwContextInput(),
+							onJumpToEmacs: async (locationOrArgs) => {
+								if (!emacsIpc && lastCtx) await ensureEmacsIpc(lastCtx);
+								let targetPath = "";
+								let targetLine = 1;
+								let targetCol: number | undefined;
+								if (typeof locationOrArgs === "string") {
+									const raw = locationOrArgs.trim();
+									const m = /^(.*?)(?::(\d+)(?::(\d+))?)?$/.exec(raw);
+									targetPath = (m?.[1] ?? raw).trim();
+									if (m?.[2]) targetLine = Math.max(1, Number.parseInt(m[2], 10));
+									if (m?.[3]) targetCol = Math.max(1, Number.parseInt(m[3], 10));
+								} else if (locationOrArgs && typeof locationOrArgs === "object") {
+									const loc = locationOrArgs as { path?: string; line?: number; col?: number };
+									targetPath = (loc.path ?? "").trim();
+									if (typeof loc.line === "number" && Number.isFinite(loc.line)) targetLine = Math.max(1, loc.line);
+									if (typeof loc.col === "number" && Number.isFinite(loc.col)) targetCol = Math.max(1, loc.col);
+								}
+								if (emacsIpc && targetPath) {
+									await emacsIpc.jumpToLocation({
+										path: targetPath,
+										line: targetLine,
+										col: targetCol,
+									});
+								} else {
+									view?.showToast(emacsIpc ? "Emacs IPC active" : "Emacs IPC not running");
+								}
+							},
+							onOpenEmacsStatus: async () => {
+								if (!emacsIpc && lastCtx) await ensureEmacsIpc(lastCtx);
+								view?.showToast(emacsIpc ? "Emacs IPC active" : "Emacs IPC inactive");
+							},
 							getQuotaSnapshots: () => quotaTracker.getSnapshots(),
 							onRefreshQuota: async () => {
 								await quotaTracker.refreshAll(true);
+								overlayTui?.requestRender();
+							},
+							workflowsOptions: {
+								templates: workflowRuntime.reloadTemplates(),
+								runs: workflowRuntime.getRuns(),
+								loops: workflowRuntime.getLoops(),
+								callbacks: {
+									onStartTemplate: (tpl, goal) => {
+										workflowRuntime.startTemplate(tpl, goal);
+										syncWorkflowsModal();
+										view?.taskboardHub.workflowsModal.setActiveTab("runs");
+										overlayTui?.requestRender();
+									},
+									onStartLoop: (input) => {
+										workflowRuntime.startLoop(input);
+										syncWorkflowsModal();
+										view?.taskboardHub.workflowsModal.setActiveTab("loops");
+										overlayTui?.requestRender();
+									},
+									onPauseResumeRun: (run) => {
+										workflowRuntime.pauseOrResumeRun(run.runId);
+									},
+									onCancelRun: (run) => {
+										workflowRuntime.cancelRun(run.runId);
+									},
+									onRetryRun: (run) => {
+										workflowRuntime.retryRun(run.runId);
+										syncWorkflowsModal();
+										view?.taskboardHub.workflowsModal.setActiveTab("runs");
+										overlayTui?.requestRender();
+									},
+									onCancelLoop: (loop) => {
+										workflowRuntime.cancelLoop(loop.config.id);
+									},
+								},
+							},
+							onWorkflowsCommand: (args) => {
+								handleWorkflowsCommand(args);
+							},
+							getRemoteSnapshots: () => remoteManager.getSnapshots(),
+							onRefreshRemote: async () => {
+								await remoteManager.refreshAll(true);
+								overlayTui?.requestRender();
+							},
+							onAttachRemote: async (host, session) => {
+								await attachRemoteSession(host, session, herdrBridge);
+							},
+							onSpawnRemote: async (host, label) => {
+								await spawnRemoteSession(host, { cwd: lastCtx?.cwd ?? process.cwd(), label: label?.trim() || host.label });
+								await remoteManager.refreshAll(true);
+							},
+							onSteerRemote: async (host, session, message) => {
+								await steerRemoteSession(host, session, message);
+							},
+							onToggleRemoteHost: (hostId) => {
+								remoteManager.toggleHostEnabled(hostId, true);
 								overlayTui?.requestRender();
 							},
 							getActiveSubmenu: () => getActiveSubmenu(),
@@ -2665,7 +2978,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			return;
 		}
 		const taskboardCmdMatch = trimmedRaw.match(
-			/^(review|kanban|handoff|quota|apply-preset|views)(?:\s+(.*))?$/i,
+			/^(review|kanban|btw|aside|handoff|workflows|quota|apply-preset|remote|emacs|views)(?:\s+(.*))?$/i,
 		);
 		if (taskboardCmdMatch) {
 			const subName = taskboardCmdMatch[1]!.toLowerCase();
@@ -2927,9 +3240,14 @@ export default function lazypi(pi: ExtensionAPI): void {
 	const taskboardCommands: Array<[string, string]> = [
 		["review", "Toggle LazyPi Diff Review mode"],
 		["kanban", "Open LazyPi Org-Mode Kanban board"],
+		["btw", "Open LazyPi /btw side-chat overlay"],
+		["aside", "Alias for /btw side-chat overlay"],
 		["handoff", "Distill context and spawn a clean sibling handoff session"],
+		["workflows", "Open LazyPi Workflows manager"],
 		["quota", "Open LazyPi Provider Quota tracker"],
 		["apply-preset", "Apply a preset in-place to the current session (--revert to undo)"],
+		["remote", "Open LazyPi Remote Herdr hosts manager"],
+		["emacs", "Emacs Companion IPC status & jump"],
 		["views", "Open LazyPi Taskboard View Switcher"],
 	];
 	for (const [cmdName, cmdDesc] of taskboardCommands) {
@@ -3012,6 +3330,9 @@ export default function lazypi(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		const nextSid = ctx.sessionManager?.getSessionId?.();
+		if (btwSessionManager.getParentSessionId() && nextSid && btwSessionManager.getParentSessionId() !== nextSid) {
+			btwSessionManager.reset();
+		}
 		resetObservedContextBaseline(false, nextSid);
 		const initialTokens = ctx.getContextUsage?.()?.tokens;
 		if (typeof initialTokens === "number" && Number.isFinite(initialTokens) && initialTokens > 0) {
@@ -3092,7 +3413,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 		//    Mount FIRST before kicking off background git/skills/thread refreshes so frame 1 paints
 		//    immediately with zero startup stall.
 		if (ctx.hasUI && ctx.mode === "tui" && !process.env.NODE_TEST_CONTEXT) {
+			void ensureEmacsIpc(ctx);
 			quotaTracker.startPolling();
+			if (remoteManager.getHosts().some((h) => h.enabled !== false)) {
+				remoteManager.startPolling();
+			}
 		}
 		if (ctx.hasUI && ctx.mode === "tui") {
 			if (mountTimer) clearTimeout(mountTimer);
@@ -3445,9 +3770,22 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
+		workflowRuntime.dispose();
+		btwSessionManager.dispose();
 		stopThreadPolling();
 		try {
+			await emacsIpc?.stop();
+		} catch {
+			// ignore
+		}
+		emacsIpc = undefined;
+		try {
 			quotaTracker.stopPolling();
+		} catch {
+			// ignore
+		}
+		try {
+			remoteManager.stopPolling();
 		} catch {
 			// ignore
 		}

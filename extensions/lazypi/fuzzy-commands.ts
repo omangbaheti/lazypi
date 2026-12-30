@@ -75,9 +75,13 @@ export const LAZYPI_SUBCOMMANDS: ReadonlyArray<{ name: string; description: stri
 	{ name: "reload", description: "Refresh skills, plugins, and checkpoints" },
 	{ name: "review", description: "Open Review view for diffs and PR inspection" },
 	{ name: "kanban", description: "Open Kanban taskboard view" },
+	{ name: "btw", description: "Open side-question (btw) view" },
 	{ name: "handoff", description: "Handoff current thread to a fresh sibling session" },
+	{ name: "workflows", description: "Open Workflows view" },
 	{ name: "quota", description: "Inspect model quota and usage limits" },
 	{ name: "apply-preset", description: "Apply a subagent preset to the active session" },
+	{ name: "remote", description: "Manage remote sessions and control" },
+	{ name: "emacs", description: "Open Emacs integration and keybindings" },
 	{ name: "views", description: "Switch or list LazyPi views" },
 ];
 

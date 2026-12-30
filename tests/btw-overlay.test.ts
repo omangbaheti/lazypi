@@ -384,3 +384,29 @@ test("BtwOverlayController renders within strict width/height bounds including n
 		}
 	}
 });
+
+test("BtwOverlayController accepts Kitty CSI-u printable input and invokes onClear on clear & session switch", async () => {
+	let clearCount = 0;
+	let currentSessionId = "sess-a";
+	const controller = new BtwOverlayController({
+		getContextInput: () => ({ sessionId: currentSessionId }),
+		askFn: async () => "ok",
+		onClear: () => {
+			clearCount++;
+		},
+	});
+
+	controller.open();
+	// Kitty CSI-u 'h', 'i', shifted '!' (33;2u)
+	controller.handleKey("\x1b[104u");
+	controller.handleKey("\x1b[105u");
+	controller.handleKey("\x1b[33;2u");
+	assert.equal(controller.getState().inputValue, "hi!");
+
+	controller.clear();
+	assert.equal(clearCount, 1);
+
+	currentSessionId = "sess-b";
+	controller.open();
+	assert.equal(clearCount, 2);
+});

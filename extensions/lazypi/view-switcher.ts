@@ -258,9 +258,13 @@ export class ViewSwitcherRegistry {
 export interface DefaultViewHandlers {
 	review?: (args?: string) => void | Promise<void>;
 	kanban?: (args?: string) => void | Promise<void>;
+	btw?: (args?: string) => void | Promise<void>;
 	handoff?: (args?: string) => void | Promise<void>;
+	workflows?: (args?: string) => void | Promise<void>;
 	quota?: (args?: string) => void | Promise<void>;
 	applyPreset?: (args?: string) => void | Promise<void>;
+	remote?: (args?: string) => void | Promise<void>;
+	emacs?: (args?: string) => void | Promise<void>;
 	presets?: (args?: string) => void | Promise<void>;
 	isActive?: (id: string) => boolean;
 }
@@ -299,6 +303,19 @@ export function createDefaultViewEntries(handlers: DefaultViewHandlers = {}): Vi
 			run: handlers.kanban ?? noop,
 		},
 		{
+			id: "btw",
+			title: "Side-Question Overlay",
+			slashCommand: "/btw",
+			aliases: ["aside", "side"],
+			category: "command",
+			description: "Ask a transient side question without polluting main thread",
+			shortcut: "g b",
+			modeTarget: "overlay",
+			enabled: Boolean(handlers.btw),
+			isActive: checkActive("btw"),
+			run: handlers.btw ?? noop,
+		},
+		{
 			id: "handoff",
 			title: "Sibling Handoff",
 			slashCommand: "/handoff",
@@ -309,6 +326,19 @@ export function createDefaultViewEntries(handlers: DefaultViewHandlers = {}): Vi
 			enabled: Boolean(handlers.handoff),
 			isActive: checkActive("handoff"),
 			run: handlers.handoff ?? noop,
+		},
+		{
+			id: "workflows",
+			title: "Loops & Topologies",
+			slashCommand: "/workflows",
+			aliases: ["wf", "loops"],
+			category: "mode",
+			description: "Inspect and control active agent loops and topologies",
+			shortcut: "g w",
+			modeTarget: "output-mode",
+			enabled: Boolean(handlers.workflows),
+			isActive: checkActive("workflows"),
+			run: handlers.workflows ?? noop,
 		},
 		{
 			id: "quota",
@@ -334,6 +364,30 @@ export function createDefaultViewEntries(handlers: DefaultViewHandlers = {}): Vi
 			enabled: Boolean(handlers.applyPreset),
 			isActive: checkActive("apply-preset"),
 			run: handlers.applyPreset ?? noop,
+		},
+		{
+			id: "remote",
+			title: "Remote Herdr",
+			slashCommand: "/remote",
+			aliases: ["herdr", "ssh"],
+			category: "tool",
+			description: "Connect and manage remote Herdr workspaces",
+			modeTarget: "overlay",
+			enabled: Boolean(handlers.remote),
+			isActive: checkActive("remote"),
+			run: handlers.remote ?? noop,
+		},
+		{
+			id: "emacs",
+			title: "Emacs Companion",
+			slashCommand: "/emacs",
+			aliases: ["vterm", "elisp"],
+			category: "tool",
+			description: "Sync buffers, jump to definitions, and drive Emacs companion",
+			modeTarget: "overlay",
+			enabled: Boolean(handlers.emacs),
+			isActive: checkActive("emacs"),
+			run: handlers.emacs ?? noop,
 		},
 		{
 			id: "presets",

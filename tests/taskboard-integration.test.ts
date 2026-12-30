@@ -164,13 +164,17 @@ test("taskboard integration: registers org_kanban tool, 10 slash commands, in-pl
 			tempSessionDir,
 		);
 
-		// 1. Verify all 6 new slash commands are registered
+		// 1. Verify all 10 new slash commands are registered
 		const expectedCommands = [
 			"review",
 			"kanban",
+			"btw",
 			"handoff",
+			"workflows",
 			"quota",
 			"apply-preset",
+			"remote",
+			"emacs",
 			"views",
 		];
 		for (const cmd of expectedCommands) {

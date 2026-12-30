@@ -509,9 +509,13 @@ test("all new LAZYPI_SUBCOMMANDS appear when typing /lazypi <subcmd>", () => {
 	const newSubcommands = [
 		"review",
 		"kanban",
+		"btw",
 		"handoff",
+		"workflows",
 		"quota",
 		"apply-preset",
+		"remote",
+		"emacs",
 		"views",
 	];
 	for (const sub of newSubcommands) {
@@ -527,9 +531,13 @@ test("top-level taskboard slash commands are discoverable when registered in sou
 	const topLevelCommands = [
 		"review",
 		"kanban",
+		"btw",
 		"handoff",
+		"workflows",
 		"quota",
 		"apply-preset",
+		"remote",
+		"emacs",
 		"views",
 	];
 	const engine = new FuzzyCommandEngine({

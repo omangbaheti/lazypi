@@ -4,6 +4,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { TaskboardHub } from "../extensions/lazypi/taskboard-hub.ts";
 import type { ApplicablePreset, PresetSessionAdapter, PresetSessionState } from "../extensions/lazypi/preset-apply.ts";
 import type { ProviderQuotaSnapshot } from "../extensions/lazypi/quota-tracker.ts";
+import type { RemoteHostSnapshot } from "../extensions/lazypi/remote-herdr.ts";
 import type { FileDiffRecord } from "../extensions/lazypi/types.ts";
 
 const FORCED_RGB_BG_RE = /\x1b\[48;2;/;
@@ -44,6 +45,31 @@ function makeSampleQuotaSnapshots(): ProviderQuotaSnapshot[] {
 					remainingPercent: 42,
 					severity: "ok",
 					resetsAt: Date.now() + 3600_000,
+				},
+			],
+		},
+	];
+}
+
+function makeSampleRemoteSnapshots(): RemoteHostSnapshot[] {
+	return [
+		{
+			host: {
+				id: "devbox",
+				label: "DevBox",
+				sshTarget: "dev@example.com",
+				enabled: true,
+			},
+			state: "online",
+			fetchedAt: Date.now(),
+			sessions: [
+				{
+					id: "sess-1",
+					hostId: "devbox",
+					name: "worker-1",
+					status: "working",
+					cwd: "/srv/app",
+					updatedAt: Date.now(),
 				},
 			],
 		},
@@ -124,7 +150,11 @@ test("dispatchSlashCommand handles all Taskboard commands and does NOT swallow u
 		onHandoff: (args) => {
 			called.push(`handoff:${args ?? ""}`);
 		},
+		onEmacs: (args) => {
+			called.push(`emacs:${args ?? ""}`);
+		},
 		getQuotaSnapshots: makeSampleQuotaSnapshots,
+		getRemoteSnapshots: makeSampleRemoteSnapshots,
 	});
 
 	assert.equal(await hub.dispatchSlashCommand("/views"), true);
@@ -135,7 +165,15 @@ test("dispatchSlashCommand handles all Taskboard commands and does NOT swallow u
 	assert.equal(hub.isAnyModalOpen(), true);
 	hub.closeAllModals();
 
+	assert.equal(await hub.dispatchSlashCommand("/workflows"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	hub.closeAllModals();
+
 	assert.equal(await hub.dispatchSlashCommand("/quota"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	hub.closeAllModals();
+
+	assert.equal(await hub.dispatchSlashCommand("/remote"), true);
 	assert.equal(hub.isAnyModalOpen(), true);
 	hub.closeAllModals();
 
@@ -145,7 +183,8 @@ test("dispatchSlashCommand handles all Taskboard commands and does NOT swallow u
 	assert.equal(hub.isDiffReviewActive(), false);
 
 	assert.equal(await hub.dispatchSlashCommand("/handoff focus on tests"), true);
-	assert.deepEqual(called, ["handoff:focus on tests"]);
+	assert.equal(await hub.dispatchSlashCommand("/emacs status"), true);
+	assert.deepEqual(called, ["handoff:focus on tests", "emacs:status"]);
 
 	// Unknown Pi commands must NOT be swallowed
 	assert.equal(await hub.dispatchSlashCommand("/foo bar"), false);
@@ -200,6 +239,34 @@ test("Diff Review toggle, comment, and batch submit invokes onSubmitPrompt", asy
 	assert.equal(hub.isDiffReviewActive(), false);
 });
 
+test("/btw opens side chat, streams answer, and dismisses cleanly", async () => {
+	let receivedCtx = false;
+	const hub = new TaskboardHub({
+		getBtwContext: () => ({
+			cwd: "/tmp/proj",
+			messages: [{ role: "user", content: "Hello" }],
+		}),
+		btwAskFn: async ({ question, contextSnapshot, onDelta }) => {
+			receivedCtx = contextSnapshot.cwd === "/tmp/proj";
+			onDelta?.(`Answer to: ${question}`);
+			return `Answer to: ${question}`;
+		},
+	});
+
+	assert.equal(await hub.dispatchSlashCommand("/btw what is x?"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	assert.equal(hub.btwOverlay.isOpen(), true);
+
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(receivedCtx, true);
+	assert.equal(hub.btwOverlay.getState().turns.length, 1);
+	assert.match(hub.btwOverlay.getState().turns[0]!.answer, /Answer to: what is x?/);
+
+	// Esc dismisses
+	assert.equal(hub.handleKey("\x1b"), true);
+	assert.equal(hub.isAnyModalOpen(), false);
+});
+
 test("/apply-preset applies and reverts preset and updates status bar badge", async () => {
 	const { adapter, state } = makeMockPresetAdapter();
 	const presets: ApplicablePreset[] = [
@@ -238,12 +305,16 @@ test("/apply-preset applies and reverts preset and updates status bar badge", as
 test("compositeActiveModal stays within bounds, strips forced RGB backgrounds, and supports mouse hit-testing", () => {
 	const hub = new TaskboardHub({
 		getQuotaSnapshots: makeSampleQuotaSnapshots,
+		getRemoteSnapshots: makeSampleRemoteSnapshots,
 	});
 
 	const openers: Array<[string, () => void]> = [
 		["view-switcher", () => hub.openViewSwitcher()],
 		["org-kanban", () => hub.openOrgKanban()],
+		["btw", () => hub.openBtw()],
+		["workflows", () => hub.openWorkflows()],
 		["quota", () => hub.openQuota()],
+		["remote", () => hub.openRemote()],
 	];
 
 	for (const [name, open] of openers) {
@@ -307,6 +378,48 @@ test("ViewOverlayHost badges render non-empty titles and handleEscape closes act
 	assert.equal(hub.isDiffReviewActive(), false);
 });
 
+test("/btw handles wheel scrolling via TuiMouseEvent wheelDelta", async () => {
+	const hub = new TaskboardHub({
+		btwAskFn: async () => Array.from({ length: 40 }, (_, i) => `Line ${i + 1}`).join("\n"),
+	});
+
+	hub.openBtw("scroll test");
+	await new Promise((r) => setTimeout(r, 20));
+	hub.btwOverlay.render(80, 14);
+
+	assert.equal(
+		hub.handleMouse({
+			type: "wheel",
+			button: "none",
+			wheelDelta: 1,
+			x: 10,
+			y: 5,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		}),
+		true,
+	);
+	const afterDown = hub.btwOverlay.getState().scrollOffset;
+	assert.ok(afterDown > 0, `expected scrollOffset > 0 after wheelDelta > 0, got ${afterDown}`);
+
+	assert.equal(
+		hub.handleMouse({
+			type: "wheel",
+			button: "none",
+			wheelDelta: -1,
+			x: 10,
+			y: 5,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		}),
+		true,
+	);
+	assert.ok(hub.btwOverlay.getState().scrollOffset < afterDown);
+	hub.closeAllModals();
+});
+
 test("Diff Review S marks comments sent so pressing S twice does not double-submit", async () => {
 	const submitted: string[] = [];
 	const files = makeSampleDiffFiles();
@@ -361,6 +474,14 @@ test("dispatchSlashCommand supports viewSwitcherRegistry aliases and does not sw
 	assert.equal(hub.isAnyModalOpen(), true);
 	hub.closeAllModals();
 	assert.equal(hub.quotaModal.isClosed(), true);
+
+	assert.equal(await hub.dispatchSlashCommand("/aside hello"), true);
+	assert.equal(hub.btwOverlay.isOpen(), true);
+	hub.closeAllModals();
+
+	assert.equal(await hub.dispatchSlashCommand("/wf"), true);
+	assert.equal(hub.isAnyModalOpen(), true);
+	hub.closeAllModals();
 
 	assert.equal(await hub.dispatchSlashCommand("/preset-apply fast"), true);
 	assert.equal(hub.presetApplyManager.isActive(), true);
