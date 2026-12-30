@@ -1,32 +1,27 @@
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { formatCacheBreakLabel, formatCacheReadWriteCompact, formatSavingsUsd } from "./cache-telemetry.ts";
 import { PALETTE, fillRow, formatRelativeAge, padRight, paint, sanitizeTerminalLine, stripForcedBg, wrapPlain } from "./ansi.ts";
 import { isAskUserQuestionTool } from "./ask-user-question.ts";
+import { formatCacheBreakLabel, formatCacheReadWriteCompact, formatSavingsUsd } from "./cache-telemetry.ts";
 import { formatDurationCompact, formatUserBashSummary } from "./checkpoints.ts";
+import { LruCache } from "./fs-utils.ts";
 import type { TranscriptMarkdownRenderer } from "./markdown.ts";
 import {
 	type DiffHighlightBg,
 	applyDiffRowBg,
+	applyToolOutputBg,
 	highlightRawToolArgs,
 	highlightRawToolOutput,
 	resolveDiffHighlightBg,
+	resolveToolOutputBg,
 } from "./raw-highlight.ts";
 import { formatPromptForDisplay } from "./skill-tags.ts";
 import { getGlyphs } from "./terminal.ts";
-import type {
-	Checkpoint,
-	DiffHunkLine,
-	FileDiffRecord,
-	RawTimelineEntry,
-	ToolCallRecord,
-	UserBashRecord,
-} from "./types.ts";
+import type { Checkpoint, DiffHunkLine, FileDiffRecord, ToolCallRecord } from "./types.ts";
 
 export interface TranscriptLine {
 	line: string;
 	checkpointId?: string;
 	toolIndex?: number;
-	/** True on clickable toggle rows (header/footer) of a tool call; false on expanded body rows. */
 	toolToggleRow?: boolean;
 }
 
@@ -54,448 +49,318 @@ function wrapPlainTextChunks(text: string, maxWidth: number): string[] {
 			chunks.push(rest);
 			break;
 		}
-		// Advance by code points until adding the next code point would exceed safeW display columns
 		let end = pos;
 		let cols = 0;
 		let lastBreak = -1;
 		const minBreakCols = Math.max(1, Math.floor(safeW * 0.35));
 		while (end < text.length) {
-			const cp = text.codePointAt(end)!;
-			const charLen = cp > 0xffff ? 2 : 1;
+			const charLen = text.codePointAt(end)! > 0xffff ? 2 : 1;
 			const ch = text.slice(end, end + charLen);
 			const cw = Math.max(0, visibleWidth(ch));
 			if (cols + cw > safeW && end > pos) break;
 			cols += cw;
 			end += charLen;
-			if (
-				cols >= minBreakCols &&
-				(ch === " " || ch === "," || ch === "/" || ch === "(" || ch === ";")
-			) {
-				lastBreak = end;
-			}
+			if (cols >= minBreakCols && (ch === " " || ch === "," || ch === "/" || ch === "(" || ch === ";")) lastBreak = end;
 		}
-		if (end === pos) end = Math.min(text.length, pos + 1);
-		const splitAt = lastBreak > pos ? lastBreak : end;
+		const splitAt = lastBreak > pos ? lastBreak : end === pos ? Math.min(text.length, pos + 1) : end;
 		chunks.push(text.slice(pos, splitAt));
 		pos = splitAt;
 	}
 	return chunks;
 }
 
-export function wrapDiffLine(
-	dl: DiffHunkLine,
-	width: number,
-	gutterWidth = 4,
-	highlightedBody?: string,
-	diffBg?: DiffHighlightBg,
-): string[] {
+export function wrapDiffLine(dl: DiffHunkLine, width: number, gutterWidth = 4, highlightedBody?: string, diffBg?: DiffHighlightBg): string[] {
 	const expanded = dl.text.replace(/\r/g, "").replace(/\t/g, "  ");
 	if (dl.kind === "hunk") {
-		const chunks = wrapPlainTextChunks(expanded, Math.max(6, width - 2));
-		return chunks.map((chunk) => padRight(`  ${paint(chunk, PALETTE.info)}`, width));
+		return wrapPlainTextChunks(expanded, Math.max(6, width - 2)).map((chunk) => padRight(`  ${paint(chunk, PALETTE.info)}`, width));
 	}
-
 	const gw = Math.max(4, gutterWidth);
 	const ln = dl.lineNo !== undefined ? String(dl.lineNo).padStart(gw, " ") : " ".repeat(gw);
 	const blankLn = " ".repeat(gw);
-	const color =
-		dl.kind === "add"
-			? PALETTE.success
-			: dl.kind === "del"
-				? PALETTE.danger
-				: PALETTE.inkMuted;
-
-	// Separate the 1-char diff sign (+/-/space) so wrapped continuation rows align directly under code
-	const hasSign =
-		expanded.startsWith("+") || expanded.startsWith("-") || expanded.startsWith(" ");
+	const color = dl.kind === "add" ? PALETTE.success : dl.kind === "del" ? PALETTE.danger : PALETTE.inkMuted;
+	const hasSign = expanded.startsWith("+") || expanded.startsWith("-") || expanded.startsWith(" ");
 	const sign = hasSign ? expanded[0]! : dl.kind === "add" ? "+" : dl.kind === "del" ? "-" : " ";
 	const body = hasSign ? expanded.slice(1) : expanded;
-
-	// Prefix layout: " " + ln(gw) + " " + sign(1)  =>  gw + 3 chars
 	const bodyWidth = Math.max(6, width - (gw + 3));
 
 	if (highlightedBody !== undefined) {
 		const safeHl = stripForcedBg(sanitizeTerminalLine(highlightedBody));
 		const wrapped = safeHl.length > 0 ? wrapTextWithAnsi(safeHl, bodyWidth) : [""];
 		const chunks = wrapped.length > 0 ? wrapped : [""];
-		const lnStyled = paint(
-			ln,
-			dl.kind === "add" ? PALETTE.success : dl.kind === "del" ? PALETTE.danger : PALETTE.inkMuted,
-		);
-		const signStyled =
-			dl.kind === "add"
-				? paint("+", PALETTE.success, PALETTE.bold)
-				: dl.kind === "del"
-					? paint("-", PALETTE.danger, PALETTE.bold)
-					: " ";
+		const lnStyled = paint(ln, color);
+		const signStyled = dl.kind === "add" ? paint("+", PALETTE.success, PALETTE.bold) : dl.kind === "del" ? paint("-", PALETTE.danger, PALETTE.bold) : " ";
 		const bg = diffBg ?? resolveDiffHighlightBg();
 		const rowBg = dl.kind === "add" ? bg.addBg : dl.kind === "del" ? bg.delBg : "";
 		return chunks.map((chunk, idx) => {
 			const safeChunk = `${truncateToWidth(chunk, bodyWidth, "")}\x1b[0m`;
-			const padded =
-				idx === 0
-					? padRight(` ${lnStyled} ${signStyled}${safeChunk}`, width)
-					: padRight(` ${blankLn}  ${safeChunk}`, width);
+			const padded = idx === 0 ? padRight(` ${lnStyled} ${signStyled}${safeChunk}`, width) : padRight(` ${blankLn}  ${safeChunk}`, width);
 			return rowBg ? applyDiffRowBg(padded, rowBg) : padded;
 		});
 	}
-
-	const chunks = wrapPlainTextChunks(body, bodyWidth);
-	return chunks.map((chunk, idx) => {
-		if (idx === 0) {
-			return padRight(` ${paint(ln, PALETTE.inkMuted)} ${paint(`${sign}${chunk}`, color)}`, width);
-		}
-		return padRight(` ${blankLn} ${paint(` ${chunk}`, color)}`, width);
-	});
+	return wrapPlainTextChunks(body, bodyWidth).map((chunk, idx) =>
+		idx === 0 ? padRight(` ${paint(ln, PALETTE.inkMuted)} ${paint(`${sign}${chunk}`, color)}`, width) : padRight(` ${blankLn} ${paint(` ${chunk}`, color)}`, width),
+	);
 }
 
 export function formatDiffLine(dl: DiffHunkLine, width: number, gutterWidth = 4): string {
 	return wrapDiffLine(dl, width, gutterWidth)[0] ?? padRight("", width);
 }
 
-function getToolStatusColor(status: ToolCallRecord["status"]): string {
-	if (status === "error") return PALETTE.danger;
-	if (status === "cancelled") return PALETTE.inkMuted;
-	if (status === "running") return PALETTE.accent;
-	return PALETTE.success;
-}
+const getToolStatusColor = (status: ToolCallRecord["status"]) =>
+	status === "error" ? PALETTE.danger : status === "cancelled" ? PALETTE.inkMuted : status === "running" ? PALETTE.accent : PALETTE.success;
+
+const getToolRailColor = (status: ToolCallRecord["status"]) =>
+	status === "error" ? PALETTE.danger : status === "running" ? PALETTE.accent : PALETTE.border;
 
 function getActiveRunningTool(ckpt: Checkpoint): ToolCallRecord | undefined {
 	if (!ckpt.streaming) return undefined;
-	for (let i = ckpt.tools.length - 1; i >= 0; i--) {
-		const t = ckpt.tools[i]!;
-		if (t.status === "running") return t;
-	}
+	for (let i = ckpt.tools.length - 1; i >= 0; i--) if (ckpt.tools[i]!.status === "running") return ckpt.tools[i]!;
 	return undefined;
-}
-
-interface BodyToolSnapshot {
-	id: string;
-	name: string;
-	target: string;
-	status: ToolCallRecord["status"];
-	summary: string;
-	durationMs: number | undefined;
-	expanded: boolean;
-	output: string | undefined;
-	argsJson: string | undefined;
-}
-
-interface CachedBody {
-	width: number;
-	glyphSig: string;
-	streaming: boolean;
-	livePhase: Checkpoint["livePhase"];
-	userPrompt: string;
-	summary: string | undefined;
-	assistantText: string;
-	thinkingText: string;
-	activeToolName: string | undefined;
-	activeToolTarget: string | undefined;
-	activeToolSummary: string | undefined;
-	userBashStatus: UserBashRecord["status"] | undefined;
-	userBashOutput: string | undefined;
-	userBashExitCode: number | undefined;
-	userBashCancelled: boolean | undefined;
-	userBashTruncated: boolean | undefined;
-	userBashFullOutputPath: string | undefined;
-	userBashFullOutputError: string | undefined;
-	userBashDurationMs: number | undefined;
-	userBashExcluded: boolean | undefined;
-	tools: BodyToolSnapshot[];
-	timeline: RawTimelineEntry[];
-	lines: TranscriptLine[];
-}
-
-function snapshotBodyTools(tools: readonly ToolCallRecord[]): BodyToolSnapshot[] {
-	return tools.map((t) => ({
-		id: t.id,
-		name: t.name,
-		target: t.target,
-		status: t.status,
-		summary: t.summary,
-		durationMs: t.durationMs,
-		expanded: t.expanded,
-		output: t.expanded ? t.output : undefined,
-		argsJson: t.expanded ? serializeToolArgs(t.args) : undefined,
-	}));
-}
-
-interface RawToolSnapshot {
-	id: string;
-	name: string;
-	status: ToolCallRecord["status"];
-	target: string;
-	summary: string;
-	durationMs: number | undefined;
-	output: string;
-	argsJson: string;
-}
-
-interface CachedRawBody {
-	width: number;
-	glyphSig: string;
-	streaming: boolean;
-	livePhase: Checkpoint["livePhase"];
-	userPrompt: string;
-	summary: string | undefined;
-	assistantText: string;
-	thinkingText: string;
-	tokensUsed: number | undefined;
-	costUsd: number | undefined;
-	cacheReadTokens: number | undefined;
-	cacheWriteTokens: number | undefined;
-	cacheMiss: boolean | undefined;
-	tools: RawToolSnapshot[];
-	timeline: RawTimelineEntry[];
-	lines: TranscriptLine[];
 }
 
 function serializeToolArgs(args: Record<string, unknown> | undefined): string {
 	if (!args) return "";
 	try {
-		const keys = Object.keys(args);
-		if (keys.length === 0) return "";
-		return JSON.stringify(args, null, 2);
+		return Object.keys(args).length === 0 ? "" : JSON.stringify(args, null, 2);
 	} catch {
 		return String(args);
 	}
 }
 
-function snapshotRawTools(tools: readonly ToolCallRecord[]): RawToolSnapshot[] {
-	return tools.map((t) => ({
-		id: t.id,
-		name: t.name,
-		status: t.status,
-		target: t.target,
-		summary: t.summary,
-		durationMs: t.durationMs,
-		output: t.output,
-		argsJson: serializeToolArgs(t.args),
-	}));
-}
+function fingerprintCheckpoint(ckpt: Checkpoint, width: number, glyphSig: string, raw: boolean, activeTool: ToolCallRecord | undefined): string {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x9e3779b9;
+	let n = 0;
+	const mixN = (v: number | undefined) => {
+		const k = v === undefined ? -1 : Number.isFinite(v) ? Math.trunc(v * 1000) : 0;
+		h1 = Math.imul(h1 ^ k, 0x01000193);
+		h2 = Math.imul(h2 ^ (k + ++n), 0x01000193);
+	};
+	const mixS = (s: string | undefined) => {
+		if (s === undefined) return mixN(-2);
+		mixN(s.length);
+		for (let i = 0; i < s.length; i++) {
+			const c = s.charCodeAt(i);
+			h1 = Math.imul(h1 ^ c, 0x01000193);
+			h2 = Math.imul(h2 ^ ((c << 5) ^ i), 0x01000193);
+		}
+	};
+	const mixAny = (val: unknown, depth = 0): void => {
+		if (val === undefined || val === null) return mixN(val === null ? -3 : -2);
+		if (typeof val === "string") return mixS(val);
+		if (typeof val === "number") return mixN(val);
+		if (typeof val === "boolean") return mixN(val ? 1 : 0);
+		if (depth >= 4) return mixN(-4);
+		if (Array.isArray(val)) {
+			mixN(val.length);
+			for (let i = 0; i < val.length; i++) mixAny(val[i], depth + 1);
+			return;
+		}
+		if (typeof val === "object") {
+			const rec = val as Record<string, unknown>;
+			const keys = Object.keys(rec);
+			mixN(keys.length);
+			for (let i = 0; i < keys.length; i++) {
+				mixS(keys[i]!);
+				mixAny(rec[keys[i]!], depth + 1);
+			}
+			return;
+		}
+		mixS(String(val));
+	};
+	const mixAll = (...vals: unknown[]) => {
+		for (const v of vals) mixAny(v, 0);
+	};
 
-function snapshotTimeline(timeline: readonly RawTimelineEntry[] | undefined): RawTimelineEntry[] {
-	if (!timeline || timeline.length === 0) return [];
-	return timeline.map((e) => ({ ...e }));
-}
-
-function matchesCachedRawBody(
-	cached: CachedRawBody,
-	ckpt: Checkpoint,
-	width: number,
-	glyphSig: string,
-	toolSnaps: readonly RawToolSnapshot[],
-	timelineSnaps: readonly RawTimelineEntry[],
-): boolean {
-	if (
-		cached.width !== width ||
-		cached.glyphSig !== glyphSig ||
-		cached.streaming !== ckpt.streaming ||
-		cached.livePhase !== ckpt.livePhase ||
-		cached.userPrompt !== ckpt.userPrompt ||
-		cached.summary !== ckpt.summary ||
-		cached.assistantText !== ckpt.assistantText ||
-		cached.thinkingText !== ckpt.thinkingText ||
-		cached.tokensUsed !== ckpt.tokensUsed ||
-		cached.costUsd !== ckpt.costUsd ||
-		cached.cacheReadTokens !== ckpt.cacheReadTokens ||
-		cached.cacheWriteTokens !== ckpt.cacheWriteTokens ||
-		cached.cacheMiss !== ckpt.cacheMiss ||
-		cached.tools.length !== toolSnaps.length ||
-		cached.timeline.length !== timelineSnaps.length
-	) {
-		return false;
+	mixAll(raw, width, glyphSig, ckpt.streaming, ckpt.livePhase, ckpt.userPrompt, ckpt.summary, ckpt.assistantText, ckpt.thinkingText);
+	if (raw) {
+		mixAll(ckpt.tokensUsed, ckpt.costUsd, ckpt.inputTokens, ckpt.cacheReadTokens, ckpt.cacheWriteTokens, ckpt.cacheSavingsUsd, ckpt.cacheMiss, ckpt.cacheBreakDetail);
+	} else {
+		const ub = ckpt.userBash;
+		mixAll(activeTool?.name, activeTool?.target, activeTool?.summary, ub?.status, ub?.output, ub?.exitCode, ub?.cancelled, ub?.truncated, ub?.fullOutputPath, ub?.fullOutputError, ub?.durationMs, ub?.excludeFromContext);
 	}
-	for (let i = 0; i < timelineSnaps.length; i++) {
-		const a = cached.timeline[i]!;
-		const b = timelineSnaps[i]!;
-		if (a.kind !== b.kind) return false;
-		if (a.kind === "tool" && b.kind === "tool") {
-			if (a.toolId !== b.toolId) return false;
-		} else if (a.kind !== "tool" && b.kind !== "tool") {
-			if (a.text !== b.text) return false;
-			if (a.kind === "error" && b.kind === "error" && a.aborted !== b.aborted) return false;
+	const tl = ckpt.timeline;
+	mixN(tl?.length ?? 0);
+	if (tl) {
+		for (const e of tl) {
+			mixS(e.kind);
+			if (e.kind === "tool") mixS(e.toolId);
+			else {
+				mixS(e.text);
+				if (e.kind === "error") mixAny(e.aborted);
+			}
 		}
 	}
-	for (let i = 0; i < toolSnaps.length; i++) {
-		const a = cached.tools[i]!;
-		const b = toolSnaps[i]!;
-		if (
-			a.id !== b.id ||
-			a.name !== b.name ||
-			a.status !== b.status ||
-			a.target !== b.target ||
-			a.summary !== b.summary ||
-			a.durationMs !== b.durationMs ||
-			a.output !== b.output ||
-			a.argsJson !== b.argsJson
-		) {
-			return false;
+	mixN(ckpt.tools.length);
+	for (const t of ckpt.tools) {
+		mixAll(t.id, t.name, t.target, t.status, t.summary, t.durationMs, raw ? true : t.expanded);
+		if (raw || t.expanded) {
+			mixS(t.output);
+			mixAny(t.args);
 		}
 	}
-	return true;
+	return `${n}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
-
-function matchesCachedBody(
-	cached: CachedBody,
-	ckpt: Checkpoint,
-	width: number,
-	glyphSig: string,
-	activeTool: ToolCallRecord | undefined,
-	toolSnaps: readonly BodyToolSnapshot[],
-	timelineSnaps: readonly RawTimelineEntry[],
-): boolean {
-	const ub = ckpt.userBash;
-	if (
-		cached.width !== width ||
-		cached.glyphSig !== glyphSig ||
-		cached.streaming !== ckpt.streaming ||
-		cached.livePhase !== ckpt.livePhase ||
-		cached.userPrompt !== ckpt.userPrompt ||
-		cached.summary !== ckpt.summary ||
-		cached.assistantText !== ckpt.assistantText ||
-		cached.thinkingText !== ckpt.thinkingText ||
-		cached.activeToolName !== activeTool?.name ||
-		cached.activeToolTarget !== activeTool?.target ||
-		cached.activeToolSummary !== activeTool?.summary ||
-		cached.userBashStatus !== ub?.status ||
-		cached.userBashOutput !== ub?.output ||
-		cached.userBashExitCode !== ub?.exitCode ||
-		cached.userBashCancelled !== ub?.cancelled ||
-		cached.userBashTruncated !== ub?.truncated ||
-		cached.userBashFullOutputPath !== ub?.fullOutputPath ||
-		cached.userBashFullOutputError !== ub?.fullOutputError ||
-		cached.userBashDurationMs !== ub?.durationMs ||
-		cached.userBashExcluded !== ub?.excludeFromContext ||
-		cached.tools.length !== toolSnaps.length ||
-		cached.timeline.length !== timelineSnaps.length
-	) {
-		return false;
-	}
-	for (let i = 0; i < timelineSnaps.length; i++) {
-		const a = cached.timeline[i]!;
-		const b = timelineSnaps[i]!;
-		if (a.kind !== b.kind) return false;
-		if (a.kind === "tool" && b.kind === "tool") {
-			if (a.toolId !== b.toolId) return false;
-		} else if (a.kind !== "tool" && b.kind !== "tool") {
-			if (a.text !== b.text) return false;
-			if (a.kind === "error" && b.kind === "error" && a.aborted !== b.aborted) return false;
-		}
-	}
-	for (let i = 0; i < toolSnaps.length; i++) {
-		const a = cached.tools[i]!;
-		const b = toolSnaps[i]!;
-		if (
-			a.id !== b.id ||
-			a.name !== b.name ||
-			a.target !== b.target ||
-			a.status !== b.status ||
-			a.summary !== b.summary ||
-			a.durationMs !== b.durationMs ||
-			a.expanded !== b.expanded ||
-			a.output !== b.output ||
-			a.argsJson !== b.argsJson
-		) {
-			return false;
-		}
-	}
-	return true;
-}
-
-const COMPACT_TOOL_MAX_ARGS_LINES = 120;
-const COMPACT_TOOL_MAX_OUTPUT_LINES = 160;
 
 function formatCompactToolRightMeta(tool: ToolCallRecord, maxSummaryChars = 26): string {
 	const durCompact = formatDurationCompact(tool.durationMs);
 	const rawSummary = (tool.summary ?? "").replace(/\s+/g, " ").trim();
-
-	// Highlight diff stat summaries (`+18 -6` or `+18 -6 · 12ms`) with semantic green/red colors
 	const diffMatch = /^\+(\d+)\s+-(\d+)(?:\s*·\s*(.+))?$/.exec(rawSummary);
 	if (diffMatch) {
-		const addPart = paint(`+${diffMatch[1]}`, PALETTE.success);
-		const delPart = paint(`-${diffMatch[2]}`, PALETTE.danger);
-		const durPart = durCompact
-			? paint(` · ${durCompact}`, PALETTE.inkMuted)
-			: diffMatch[3]
-				? paint(` · ${diffMatch[3].trim()}`, PALETTE.inkMuted)
-				: "";
-		return `${addPart} ${delPart}${durPart}`;
+		const durPart = durCompact ? paint(` · ${durCompact}`, PALETTE.inkMuted) : diffMatch[3] ? paint(` · ${diffMatch[3].trim()}`, PALETTE.inkMuted) : "";
+		return `${paint(`+${diffMatch[1]}`, PALETTE.success)} ${paint(`-${diffMatch[2]}`, PALETTE.danger)}${durPart}`;
 	}
-
 	if (tool.status === "running") {
 		const label = rawSummary || "running…";
-		const clipped =
-			label.length > maxSummaryChars ? `${label.slice(0, maxSummaryChars - 1)}…` : label;
-		return paint(clipped, PALETTE.accent);
+		return paint(label.length > maxSummaryChars ? `${label.slice(0, maxSummaryChars - 1)}…` : label, PALETTE.accent);
 	}
-
-	if (tool.status === "cancelled") {
-		return paint(durCompact ? `cancelled · ${durCompact}` : "cancelled", PALETTE.inkMuted);
-	}
-
-	// Strip trailing ` · 123ms` since we format duration cleanly ourselves
+	if (tool.status === "cancelled") return paint(durCompact ? `cancelled · ${durCompact}` : "cancelled", PALETTE.inkMuted);
 	const cleaned = rawSummary.replace(/\s*·\s*\d+(?:\.\d+)?m?s$/i, "").trim();
 	const color = tool.status === "error" ? PALETTE.danger : PALETTE.inkMuted;
-
-	// For read tools, show clean line count instead of a chopped line of source code
 	const lowerName = tool.name.toLowerCase();
-	if (
-		tool.status === "ok" &&
-		(lowerName === "read" || lowerName === "read_file") &&
-		tool.output &&
-		!cleaned.startsWith("[")
-	) {
+	if (tool.status === "ok" && (lowerName === "read" || lowerName === "read_file") && tool.output && !cleaned.startsWith("[")) {
 		const trimmedOut = tool.output.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
-		const lineCount = trimmedOut ? trimmedOut.split("\n").length : 0;
-		const linesLabel = `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
-		return durCompact
-			? `${paint(linesLabel, PALETTE.inkMuted)}${paint(` · ${durCompact}`, PALETTE.inkMuted)}`
-			: paint(linesLabel, PALETTE.inkMuted);
+		const lc = trimmedOut ? trimmedOut.split("\n").length : 0;
+		const lbl = `${lc} ${lc === 1 ? "line" : "lines"}`;
+		return durCompact ? `${paint(lbl, PALETTE.inkMuted)}${paint(` · ${durCompact}`, PALETTE.inkMuted)}` : paint(lbl, PALETTE.inkMuted);
 	}
-
-	if (!cleaned || cleaned.toLowerCase() === "done") {
-		if (durCompact) return paint(durCompact, color);
-		return paint(tool.status === "error" ? "error" : "ok", color);
-	}
-
-	const clipped =
-		cleaned.length > maxSummaryChars ? `${cleaned.slice(0, maxSummaryChars - 1)}…` : cleaned;
-	if (durCompact) {
-		return `${paint(clipped, color)}${paint(` · ${durCompact}`, PALETTE.inkMuted)}`;
-	}
-	return paint(clipped, color);
+	if (!cleaned || cleaned.toLowerCase() === "done") return paint(durCompact || (tool.status === "error" ? "error" : "ok"), color);
+	const clipped = cleaned.length > maxSummaryChars ? `${cleaned.slice(0, maxSummaryChars - 1)}…` : cleaned;
+	return durCompact ? `${paint(clipped, color)}${paint(` · ${durCompact}`, PALETTE.inkMuted)}` : paint(clipped, color);
 }
 
-function getToolDisplayMeta(tool: ToolCallRecord): {
-	displayName: string;
-	nameColor: string;
-	cleanTarget: string;
-} {
+function getToolDisplayMeta(tool: ToolCallRecord, highlightSubagent = true) {
 	const isAsk = isAskUserQuestionTool(tool.name);
-	const isSub = tool.name === "subagent" || tool.name === "subagent_resume";
-	const displayName = isAsk ? "Ask" : tool.name;
-	const nameColor = isAsk ? PALETTE.accent : isSub ? PALETTE.magenta : PALETTE.info;
+	const isSub = highlightSubagent && (tool.name === "subagent" || tool.name === "subagent_resume");
 	const rawTarget = (tool.target ?? "").replace(/\s+/g, " ").trim();
-	const cleanTarget =
-		rawTarget && rawTarget.toLowerCase() !== tool.name.toLowerCase() ? rawTarget : "";
-	return { displayName, nameColor, cleanTarget };
+	return {
+		displayName: isAsk ? "Ask" : tool.name,
+		nameColor: isAsk ? PALETTE.accent : isSub ? PALETTE.magenta : PALETTE.info,
+		cleanTarget: rawTarget && rawTarget.toLowerCase() !== tool.name.toLowerCase() ? rawTarget : "",
+	};
 }
 
-/**
- * Caches rendered transcript bodies per checkpoint so scrolling and live streaming only
- * render changed/active checkpoints instead of rebuilding all checkpoints every frame.
- */
-export class TranscriptSectionCache {
-	private bodyCache = new Map<string, CachedBody>();
-	private rawBodyCache = new Map<string, CachedRawBody>();
-	private readonly maxEntries = 128;
+function wrapHighlightedLines(highlighted: readonly string[], wrapWidth: number): string[] {
+	const out: string[] = [];
+	for (const hl of highlighted) for (const wl of wrapPlain(hl, wrapWidth)) out.push(wl);
+	return out;
+}
 
-	clear(): void {
-		this.bodyCache.clear();
-		this.rawBodyCache.clear();
+function appendCappedLines(
+	lines: TranscriptLine[],
+	wrapped: readonly string[],
+	prefix: string,
+	formatLine: (s: string) => string,
+	maxLines: number | undefined,
+	truncSuffix: string,
+	meta: Omit<TranscriptLine, "line">,
+): void {
+	const shown = maxLines !== undefined ? Math.min(maxLines, wrapped.length) : wrapped.length;
+	for (let j = 0; j < shown; j++) lines.push({ line: `${prefix}${formatLine(wrapped[j]!)}`, ...meta });
+	if (wrapped.length > shown) {
+		const rem = wrapped.length - shown;
+		lines.push({ line: `${prefix}${paint(`… +${rem} more ${rem === 1 ? "line" : "lines"}${truncSuffix}`, PALETTE.inkMuted, PALETTE.italic)}`, ...meta });
 	}
+}
+
+function appendPromptLines(lines: TranscriptLine[], prompt: string, width: number, checkpointId: string, maxLines?: number): void {
+	const wrapped = wrapPlain(prompt, Math.max(10, width - 4));
+	const chevron = paint(`${getGlyphs().promptChevron} `, PALETTE.accent, PALETTE.bold);
+	const limit = maxLines !== undefined ? Math.min(maxLines, wrapped.length) : wrapped.length;
+	for (let i = 0; i < limit; i++) {
+		lines.push({ line: `  ${i === 0 ? chevron : "  "}${paint(wrapped[i] ?? "", PALETTE.info, PALETTE.bold)}`, checkpointId });
+	}
+}
+
+interface TimelineWalkHandlers {
+	onThinking?: (text: string) => void;
+	onTool: (tool: ToolCallRecord, index: number) => void;
+	onAssistant: (text: string, isTrailing: boolean) => void;
+	onError: (text: string, aborted?: boolean) => void;
+}
+
+function walkCheckpointTimeline(ckpt: Checkpoint, includeToolsOnlyTimeline: boolean, h: TimelineWalkHandlers): void {
+	const tl = ckpt.timeline;
+	if (!tl || tl.length === 0 || (includeToolsOnlyTimeline && ckpt.tools.length === 0)) {
+		if (h.onThinking && ckpt.thinkingText) h.onThinking(ckpt.thinkingText);
+		for (let idx = 0; idx < ckpt.tools.length; idx++) h.onTool(ckpt.tools[idx]!, idx);
+		if (ckpt.assistantText) h.onAssistant(ckpt.assistantText, true);
+		return;
+	}
+	const toolIdxById = new Map(ckpt.tools.map((t, idx) => [t.id, idx]));
+	const renderedToolIds = new Set<string>();
+	let renderedAssistantOrError = false;
+	let lastAssistantIdx = -1;
+	for (let i = 0; i < tl.length; i++) if (tl[i]!.kind === "assistant") lastAssistantIdx = i;
+
+	for (let i = 0; i < tl.length; i++) {
+		const entry = tl[i]!;
+		if (entry.kind === "thinking") {
+			if (h.onThinking && entry.text) h.onThinking(entry.text);
+		} else if (entry.kind === "tool") {
+			const idx = toolIdxById.get(entry.toolId);
+			if (idx !== undefined && !renderedToolIds.has(entry.toolId)) {
+				renderedToolIds.add(entry.toolId);
+				h.onTool(ckpt.tools[idx]!, idx);
+			}
+		} else if (entry.kind === "assistant") {
+			renderedAssistantOrError = true;
+			h.onAssistant(entry.text, includeToolsOnlyTimeline ? i === lastAssistantIdx : i === tl.length - 1);
+		} else if (entry.kind === "error") {
+			renderedAssistantOrError = true;
+			h.onError(entry.text, entry.aborted);
+		}
+	}
+	for (let idx = 0; idx < ckpt.tools.length; idx++) if (!renderedToolIds.has(ckpt.tools[idx]!.id)) h.onTool(ckpt.tools[idx]!, idx);
+	if (includeToolsOnlyTimeline && !renderedAssistantOrError && ckpt.assistantText) h.onAssistant(ckpt.assistantText, true);
+}
+
+function appendStreamingStatus(lines: TranscriptLine[], ckpt: Checkpoint, width: number, activeTool: ToolCallRecord | undefined, prevHasContent: boolean, raw: boolean): void {
+	if (!ckpt.streaming) return;
+	const g = getGlyphs();
+	const phase = ckpt.livePhase ?? (ckpt.assistantText ? "text" : "thinking");
+	const push = (line: string) => lines.push({ line, checkpointId: ckpt.id });
+	if (!raw && phase === "bash") {
+		const cmd = ckpt.userBash?.command ?? activeTool?.target ?? "";
+		return push(`  ${paint(cmd ? `${g.diamond} Running ${ckpt.userBash?.excludeFromContext ? "!!" : "!"}${cmd}…` : `${g.diamond} Running bash command…`, PALETTE.info, PALETTE.bold)}`);
+	}
+	if (phase === "thinking" && (raw || Boolean(ckpt.thinkingText))) {
+		if (!raw && prevHasContent) push("");
+		push(`  ${paint(`${g.diamond} Thinking…`, PALETTE.accent, PALETTE.bold)}`);
+		if (!raw && ckpt.thinkingText) {
+			for (const tl of wrapPlain(ckpt.thinkingText, Math.max(10, width - 6)).slice(-3)) {
+				push(`  ${paint("│", PALETTE.border)} ${paint(tl, PALETTE.inkMuted, PALETTE.italic)}`);
+			}
+		}
+		return;
+	}
+	if (phase === "waiting_user") {
+		if (!raw && prevHasContent) push("");
+		push(`  ${paint(`${g.diamond} Waiting for your answer…`, PALETTE.accent, PALETTE.bold)}`);
+		if (!raw && activeTool && isAskUserQuestionTool(activeTool.name)) {
+			push(fillRow(`  ${paint("Ask", PALETTE.accent, PALETTE.bold)} ${paint(activeTool.target, PALETTE.ink)}`, `${paint(activeTool.summary, PALETTE.accent)}  `, width));
+		}
+		return;
+	}
+	if (phase === "tool") {
+		const label = activeTool
+			? `${g.diamond} Running ${activeTool.name}${activeTool.target && activeTool.target !== activeTool.name ? ` ${activeTool.target}` : ""}…`
+			: `${g.diamond} Running tool…`;
+		return push(`  ${paint(label, PALETTE.info, PALETTE.bold)}`);
+	}
+	push(ckpt.assistantText ? `  ${paint(`${g.diamond} Streaming…`, PALETTE.success)}` : `  ${paint(`${g.diamond} Generating response…`, PALETTE.success, PALETTE.bold)}`);
+}
+
+interface CachedSection {
+	fp: string;
+	lines: TranscriptLine[];
+	bytes: number;
+}
+
+export class TranscriptSectionCache {
+	private sectionCache = new LruCache<string, CachedSection>(64, 6 * 1024 * 1024, (e) => e.bytes);
+
+	clear(): void { this.sectionCache.clear(); }
 
 	buildRawTranscriptLines(
 		allCheckpoints: readonly Checkpoint[],
@@ -503,27 +368,9 @@ export class TranscriptSectionCache {
 		width: number,
 		markdown: TranscriptMarkdownRenderer,
 		out: TranscriptLine[],
+		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
 	): TranscriptAnchor[] {
-		const now = Date.now();
-		const anchors: TranscriptAnchor[] = [];
-
-		for (let i = 0; i < allCheckpoints.length; i++) {
-			const ckpt = allCheckpoints[i]!;
-			if (i > 0) {
-				out.push({ line: "" });
-			}
-			const startLine = out.length;
-			const isCurrent = ckpt.id === selectedCheckpointId;
-			this.appendHeaderLines(ckpt, isCurrent, width, now, out);
-			const bodyLines = this.getOrBuildRawBodyLines(ckpt, width, markdown);
-			for (let j = 0; j < bodyLines.length; j++) {
-				out.push(bodyLines[j]!);
-			}
-			const endLine = Math.max(startLine, out.length - 1);
-			anchors.push({ checkpointId: ckpt.id, startLine, endLine });
-		}
-
-		return anchors;
+		return this.buildTranscript(allCheckpoints, selectedCheckpointId, width, markdown, out, true, theme);
 	}
 
 	buildFullTranscriptLines(
@@ -532,811 +379,260 @@ export class TranscriptSectionCache {
 		width: number,
 		markdown: TranscriptMarkdownRenderer,
 		out: TranscriptLine[],
+		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
+	): TranscriptAnchor[] {
+		return this.buildTranscript(allCheckpoints, selectedCheckpointId, width, markdown, out, false, theme);
+	}
+
+	private buildTranscript(
+		allCheckpoints: readonly Checkpoint[],
+		selectedCheckpointId: string | undefined,
+		width: number,
+		markdown: TranscriptMarkdownRenderer,
+		out: TranscriptLine[],
+		raw: boolean,
+		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
 	): TranscriptAnchor[] {
 		const now = Date.now();
 		const anchors: TranscriptAnchor[] = [];
-
+		const toolOutputBg = resolveToolOutputBg(theme);
+		const sepLine = `  ${paint("─".repeat(Math.max(4, width - 4)), PALETTE.border)}`;
 		for (let i = 0; i < allCheckpoints.length; i++) {
 			const ckpt = allCheckpoints[i]!;
-			if (i > 0) {
-				out.push({ line: "" });
-			}
+			if (i > 0) out.push({ line: "" }, { line: sepLine, checkpointId: ckpt.id });
 			const startLine = out.length;
-			const isCurrent = ckpt.id === selectedCheckpointId;
-			this.appendHeaderLines(ckpt, isCurrent, width, now, out);
-			const bodyLines = this.getOrBuildBodyLines(ckpt, width, markdown);
-			for (let j = 0; j < bodyLines.length; j++) {
-				out.push(bodyLines[j]!);
-			}
-			const endLine = Math.max(startLine, out.length - 1);
-			anchors.push({ checkpointId: ckpt.id, startLine, endLine });
+			this.appendHeaderLines(ckpt, ckpt.id === selectedCheckpointId, width, now, out);
+			for (const line of this.getOrBuildSection(ckpt, width, markdown, toolOutputBg, raw)) out.push(line);
+			anchors.push({ checkpointId: ckpt.id, startLine, endLine: Math.max(startLine, out.length - 1) });
 		}
-
 		return anchors;
 	}
 
-	private appendHeaderLines(
-		ckpt: Checkpoint,
-		isCurrent: boolean,
-		width: number,
-		now: number,
-		out: TranscriptLine[],
-	): void {
+	private appendHeaderLines(ckpt: Checkpoint, isCurrent: boolean, width: number, now: number, out: TranscriptLine[]): void {
 		let dAdd = 0;
 		let dDel = 0;
-		for (let i = 0; i < ckpt.diffs.length; i++) {
-			dAdd += ckpt.diffs[i]!.added;
-			dDel += ckpt.diffs[i]!.removed;
+		for (const d of ckpt.diffs) {
+			dAdd += d.added;
+			dDel += d.removed;
 		}
 		const g = getGlyphs();
 		const glyph = ckpt.pinned ? `${g.star} ` : ckpt.streaming ? `${g.diamond} ` : "";
-
-		const idPaint = isCurrent
-			? paint(`${glyph}${ckpt.id}`, PALETTE.accent, PALETTE.bold)
-			: paint(`${glyph}${ckpt.id}`, PALETTE.info, PALETTE.bold);
+		const idPaint = paint(`${glyph}${ckpt.id}`, isCurrent ? PALETTE.accent : PALETTE.info, PALETTE.bold);
 		const metaParts: string[] = [];
-		if (dAdd > 0 || dDel > 0) {
-			metaParts.push(`${paint(`+${dAdd}`, PALETTE.success)} ${paint(`-${dDel}`, PALETTE.danger)}`);
-		}
-		if (ckpt.diffs.length > 0) {
-			metaParts.push(
-				paint(`${ckpt.diffs.length} ${ckpt.diffs.length === 1 ? "file" : "files"}`, PALETTE.inkMuted),
-			);
-		}
+		if (dAdd > 0 || dDel > 0) metaParts.push(`${paint(`+${dAdd}`, PALETTE.success)} ${paint(`-${dDel}`, PALETTE.danger)}`);
+		if (ckpt.diffs.length > 0) metaParts.push(paint(`${ckpt.diffs.length} ${ckpt.diffs.length === 1 ? "file" : "files"}`, PALETTE.inkMuted));
 		if (ckpt.userBash) {
 			const ub = ckpt.userBash;
-			const badgeColor =
-				ub.status === "running"
-					? PALETTE.info
-					: ub.status === "error"
-						? PALETTE.danger
-						: ub.status === "cancelled"
-							? PALETTE.inkMuted
-							: PALETTE.success;
-			const icon =
-				ub.status === "running"
-					? g.diamond
-					: ub.status === "error"
-						? g.cross
-						: ub.status === "cancelled"
-							? g.cross
-							: g.check;
+			const badgeColor = ub.status === "running" ? PALETTE.info : ub.status === "error" ? PALETTE.danger : ub.status === "cancelled" ? PALETTE.inkMuted : PALETTE.success;
+			const icon = ub.status === "running" ? g.diamond : ub.status === "error" || ub.status === "cancelled" ? g.cross : g.check;
 			metaParts.push(paint(`${icon} ${formatUserBashSummary(ub)}`, badgeColor, PALETTE.bold));
-			if (ub.excludeFromContext) {
-				metaParts.push(paint("excluded", PALETTE.inkMuted));
-			}
+			if (ub.excludeFromContext) metaParts.push(paint("excluded", PALETTE.inkMuted));
 		} else if (ckpt.tools.length > 0) {
-			metaParts.push(
-				paint(`${ckpt.tools.length} ${ckpt.tools.length === 1 ? "tool" : "tools"}`, PALETTE.inkMuted),
-			);
+			metaParts.push(paint(`${ckpt.tools.length} ${ckpt.tools.length === 1 ? "tool" : "tools"}`, PALETTE.inkMuted));
 		}
 		if (ckpt.cacheMiss) {
-			const reasonTag = ckpt.cacheBreakReason ? ` (${formatCacheBreakLabel(ckpt.cacheBreakReason)})` : "";
-			metaParts.push(paint(`!cache miss${reasonTag}`, PALETTE.danger, PALETTE.bold));
+			metaParts.push(paint(`!cache miss${ckpt.cacheBreakReason ? ` (${formatCacheBreakLabel(ckpt.cacheBreakReason)})` : ""}`, PALETTE.danger, PALETTE.bold));
 		}
 		metaParts.push(paint(formatRelativeAge(ckpt.createdAt, now), PALETTE.inkMuted));
 		const metaLine = metaParts.join(paint(" · ", PALETTE.border));
-		const hasPrompt = ckpt.userPrompt.trim().length > 0;
-		const showHeaderTitle = ckpt.explicitTitle || !hasPrompt;
-
-		if (showHeaderTitle) {
-			out.push({
-				line: `  ${idPaint}  ${paint(ckpt.title, isCurrent ? PALETTE.accent : PALETTE.ink, PALETTE.bold)}`,
-				checkpointId: ckpt.id,
-			});
-			out.push({ line: `  ${metaLine}`, checkpointId: ckpt.id });
+		if (ckpt.explicitTitle || ckpt.userPrompt.trim().length === 0) {
+			const titleLeft = `  ${idPaint}  ${paint(ckpt.title, isCurrent ? PALETTE.accent : PALETTE.ink, PALETTE.bold)}`;
+			const metaRight = `${metaLine}  `;
+			if (visibleWidth(titleLeft) + visibleWidth(metaRight) + 2 <= width) out.push({ line: fillRow(titleLeft, metaRight, width), checkpointId: ckpt.id });
+			else out.push({ line: titleLeft, checkpointId: ckpt.id }, { line: `  ${metaLine}`, checkpointId: ckpt.id });
 		} else {
-			out.push({
-				line: `  ${idPaint}  ${metaLine}`,
-				checkpointId: ckpt.id,
-			});
+			out.push({ line: `  ${idPaint}  ${metaLine}`, checkpointId: ckpt.id });
 		}
-		out.push({
-			line: `  ${paint("─".repeat(Math.max(4, width - 4)), isCurrent ? PALETTE.accent : PALETTE.border)}`,
-			checkpointId: ckpt.id,
-		});
 	}
 
-	private getOrBuildBodyLines(
-		ckpt: Checkpoint,
-		width: number,
-		markdown: TranscriptMarkdownRenderer,
-	): TranscriptLine[] {
+	private getOrBuildSection(ckpt: Checkpoint, width: number, markdown: TranscriptMarkdownRenderer, toolOutputBg: string, raw: boolean): TranscriptLine[] {
 		const g = getGlyphs();
-		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}${g.check}${g.cross}${g.caretRight}${g.caretDown}`;
+		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}${g.check}${g.cross}${g.caretRight}${g.caretDown}${toolOutputBg}`;
 		const activeTool = getActiveRunningTool(ckpt);
-		const toolSnaps = snapshotBodyTools(ckpt.tools);
-		const timelineSnaps = snapshotTimeline(ckpt.timeline);
-		const cached = this.bodyCache.get(ckpt.id);
-		if (cached && matchesCachedBody(cached, ckpt, width, glyphSig, activeTool, toolSnaps, timelineSnaps)) {
-			return cached.lines;
-		}
+		const fp = fingerprintCheckpoint(ckpt, width, glyphSig, raw, activeTool);
+		const cacheKey = `${raw ? "r" : "c"}:${ckpt.id}`;
+		const cached = this.sectionCache.get(cacheKey);
+		if (cached && cached.fp === fp) return cached.lines;
 
+		const lines = raw ? this.buildRawBodyLines(ckpt, width, markdown, toolOutputBg, activeTool) : this.buildCompactBodyLines(ckpt, width, markdown, toolOutputBg, activeTool);
+		let bytes = 64;
+		for (let i = 0; i < lines.length; i++) bytes += lines[i]!.line.length * 2 + 24;
+		this.sectionCache.set(cacheKey, { fp, lines, bytes });
+		return lines;
+	}
+
+	private buildCompactBodyLines(ckpt: Checkpoint, width: number, markdown: TranscriptMarkdownRenderer, toolOutputBg: string, activeTool: ToolCallRecord | undefined): TranscriptLine[] {
+		const g = getGlyphs();
 		const lines: TranscriptLine[] = [];
+		const push = (line: string) => lines.push({ line, checkpointId: ckpt.id });
 		const displayPrompt = formatPromptForDisplay(ckpt.userPrompt);
 		const hasPrompt = displayPrompt.trim().length > 0;
-
-		if (hasPrompt) {
-			const wrappedPrompt = wrapPlain(displayPrompt, Math.max(10, width - 4));
-			const promptChevron = paint(`${g.promptChevron} `, PALETTE.accent, PALETTE.bold);
-			for (let i = 0; i < Math.min(6, wrappedPrompt.length); i++) {
-				const lead = i === 0 ? promptChevron : "  ";
-				lines.push({
-					line: `  ${lead}${paint(wrappedPrompt[i] ?? "", PALETTE.info, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-			lines.push({ line: "", checkpointId: ckpt.id });
-		}
-
-		if (ckpt.summary) {
-			for (const l of wrapPlain(ckpt.summary, Math.max(10, width - 6))) {
-				lines.push({
-					line: `  ${paint("│", PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-			lines.push({ line: "", checkpointId: ckpt.id });
-		}
+		if (hasPrompt) appendPromptLines(lines, displayPrompt, width, ckpt.id, 6);
+		if (ckpt.summary) for (const l of wrapPlain(ckpt.summary, Math.max(10, width - 6))) push(`  ${paint("│", PALETTE.border)} ${paint(l, PALETTE.inkMuted, PALETTE.italic)}`);
+		if (hasPrompt || ckpt.summary) push("");
 
 		if (ckpt.userBash) {
 			const ub = ckpt.userBash;
-			const innerWrapW = Math.max(10, width - 6);
 			const cleanOut = ub.output.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
-
 			if (ub.status !== "running") {
 				const dur = formatDurationCompact(ub.durationMs);
 				const durPart = dur ? ` · ${dur}` : "";
-				let statusLabel: string;
-				let statusColor: string;
-				if (ub.status === "cancelled" || ub.cancelled) {
-					statusLabel = `${g.cross} Command cancelled${dur ? ` (${dur})` : ""}`;
-					statusColor = PALETTE.inkMuted;
-				} else if (ub.status === "error") {
-					const codePart = ub.exitCode !== undefined ? `exit ${ub.exitCode}${durPart}` : (dur || "failed");
-					statusLabel = `${g.cross} Command failed (${codePart})`;
-					statusColor = PALETTE.danger;
-				} else {
-					statusLabel = `${g.check} Ran command (exit ${ub.exitCode ?? 0}${durPart})`;
-					statusColor = PALETTE.success;
-				}
-				const exclSuffix = ub.excludeFromContext
-					? paint(" · not sent to model", PALETTE.inkMuted)
-					: "";
-				lines.push({
-					line: `  ${paint(statusLabel, statusColor, PALETTE.bold)}${exclSuffix}`,
-					checkpointId: ckpt.id,
-				});
+				const [label, col] =
+					ub.status === "cancelled" || ub.cancelled ? [`${g.cross} Command cancelled${dur ? ` (${dur})` : ""}`, PALETTE.inkMuted]
+					: ub.status === "error" ? [`${g.cross} Command failed (${ub.exitCode !== undefined ? `exit ${ub.exitCode}${durPart}` : dur || "failed"})`, PALETTE.danger]
+					: [`${g.check} Ran command (exit ${ub.exitCode ?? 0}${durPart})`, PALETTE.success];
+				push(`  ${paint(label, col, PALETTE.bold)}${ub.excludeFromContext ? paint(" · not sent to model", PALETTE.inkMuted) : ""}`);
 			}
-
-			if (cleanOut.length > 0) {
-				const wrappedOut = wrapPlain(cleanOut, innerWrapW);
+			if (cleanOut) {
+				const wrappedOut = wrapPlain(cleanOut, Math.max(10, width - 6));
 				const maxLines = ub.status === "running" ? 24 : 80;
-				const visibleOut =
-					wrappedOut.length > maxLines ? wrappedOut.slice(-maxLines) : wrappedOut;
-				if (wrappedOut.length > maxLines) {
-					lines.push({
-						line: `  ${paint("│", PALETTE.border)} ${paint(`… ${wrappedOut.length - maxLines} earlier lines (see Raw tab for full output)`, PALETTE.inkMuted, PALETTE.italic)}`,
-						checkpointId: ckpt.id,
-					});
-				}
-				for (const ol of visibleOut) {
-					lines.push({
-						line: `  ${paint("│", PALETTE.border)} ${paint(ol, PALETTE.inkSecondary)}`,
-						checkpointId: ckpt.id,
-					});
-				}
-			} else if (ub.status !== "running") {
-				lines.push({
-					line: `  ${paint("(no output)", PALETTE.inkMuted, PALETTE.italic)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-
+				if (wrappedOut.length > maxLines) push(`  ${paint("│", PALETTE.border)} ${paint(`… ${wrappedOut.length - maxLines} earlier lines (see Raw tab for full output)`, PALETTE.inkMuted, PALETTE.italic)}`);
+				for (const ol of wrappedOut.length > maxLines ? wrappedOut.slice(-maxLines) : wrappedOut) push(`  ${paint("│", PALETTE.border)} ${paint(ol, PALETTE.inkSecondary)}`);
+			} else if (ub.status !== "running") push(`  ${paint("(no output)", PALETTE.inkMuted, PALETTE.italic)}`);
 			if (ub.truncated) {
-				const note = ub.fullOutputPath
-					? `Output truncated · full log: ${ub.fullOutputPath}`
-					: ub.fullOutputError
-						? `Output truncated (${ub.fullOutputError})`
-						: "Output truncated";
-				lines.push({
-					line: `  ${paint(note, PALETTE.inkMuted, PALETTE.italic)}`,
-					checkpointId: ckpt.id,
-				});
+				push(`  ${paint(ub.fullOutputPath ? `Output truncated · full log: ${ub.fullOutputPath}` : ub.fullOutputError ? `Output truncated (${ub.fullOutputError})` : "Output truncated", PALETTE.inkMuted, PALETTE.italic)}`);
 			}
 		}
 
-		// Render compact collapsible tool calls interleaved chronologically with assistant prose
 		const toolWrapW = Math.max(10, width - 9);
+		const toolOutBoxW = Math.max(8, width - 9);
+		const toolOutWrapW = Math.max(6, toolOutBoxW - 2);
 		const maxRightSummaryChars = width < 72 ? 16 : width < 96 ? 22 : 28;
 		let prevBlockKind: "none" | "prose" | "tool-collapsed" | "tool-expanded" = "none";
 
-		const pushCompactTool = (tool: ToolCallRecord, toolIdx: number, snap: BodyToolSnapshot) => {
-			if (prevBlockKind === "prose" || prevBlockKind === "tool-expanded") {
-				lines.push({ line: "", checkpointId: ckpt.id });
-			}
-			const statusColor = getToolStatusColor(tool.status);
-			const statusGlyph =
-				tool.status === "error"
-					? g.cross
-					: tool.status === "cancelled"
-						? "○"
-						: tool.status === "running"
-							? g.diamond
-							: g.check;
-			const caret = tool.expanded
-				? paint(g.caretDown, PALETTE.accent, PALETTE.bold)
-				: paint(g.caretRight, PALETTE.inkMuted);
-			const { displayName, nameColor, cleanTarget } = getToolDisplayMeta(tool);
-			const targetPart = cleanTarget ? ` ${paint(cleanTarget, PALETTE.ink)}` : "";
-			const rightMeta = formatCompactToolRightMeta(tool, maxRightSummaryChars);
-
+		const pushCompactTool = (tool: ToolCallRecord, toolIdx: number) => {
+			if (prevBlockKind !== "none" && !(prevBlockKind === "tool-collapsed" && !tool.expanded)) push("");
+			const statusGlyph = tool.status === "error" ? g.cross : tool.status === "cancelled" ? "○" : tool.status === "running" ? g.diamond : "";
+			const statusPart = statusGlyph ? `${paint(statusGlyph, getToolStatusColor(tool.status), PALETTE.bold)} ` : "";
+			const caret = tool.expanded ? paint(g.caretDown, PALETTE.accent, PALETTE.bold) : paint(g.caretRight, PALETTE.inkMuted);
+			const { displayName, nameColor, cleanTarget } = getToolDisplayMeta(tool, true);
 			lines.push({
-				line: fillRow(
-					`  ${caret} ${paint(statusGlyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)}${targetPart}`,
-					`${rightMeta}  `,
-					width,
-				),
-				checkpointId: ckpt.id,
-				toolIndex: toolIdx,
-				toolToggleRow: true,
+				line: fillRow(`  ${caret} ${statusPart}${paint(displayName, nameColor, PALETTE.bold)}${cleanTarget ? ` ${paint(cleanTarget, PALETTE.ink)}` : ""}`, `${formatCompactToolRightMeta(tool, maxRightSummaryChars)}  `, width),
+				checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true,
 			});
-
 			if (!tool.expanded) {
 				prevBlockKind = "tool-collapsed";
 				return;
 			}
-
-			const railColor =
-				tool.status === "error"
-					? PALETTE.danger
-					: tool.status === "running"
-						? PALETTE.accent
-						: PALETTE.border;
-			const rail = paint("│", railColor);
-			const tee = paint("├─", railColor);
-			const elbow = paint("└─", railColor);
-
-			if (snap.argsJson) {
-				lines.push({
-					line: `    ${tee} ${paint("args", PALETTE.info, PALETTE.dim)}`,
-					checkpointId: ckpt.id,
-					toolIndex: toolIdx,
-					toolToggleRow: false,
-				});
-				const highlightedArgs = highlightRawToolArgs(snap.argsJson);
-				const wrappedArgs: string[] = [];
-				for (const hl of highlightedArgs) {
-					for (const al of wrapPlain(hl, toolWrapW)) {
-						wrappedArgs.push(al);
-					}
-				}
-				const argsShown = Math.min(COMPACT_TOOL_MAX_ARGS_LINES, wrappedArgs.length);
-				for (let j = 0; j < argsShown; j++) {
-					lines.push({
-						line: `    ${rail}  ${wrappedArgs[j]!}`,
-						checkpointId: ckpt.id,
-						toolIndex: toolIdx,
-						toolToggleRow: false,
-					});
-				}
-				if (wrappedArgs.length > argsShown) {
-					const rem = wrappedArgs.length - argsShown;
-					lines.push({
-						line: `    ${rail}  ${paint(`… +${rem} more ${rem === 1 ? "line" : "lines"} (r for Raw tab)`, PALETTE.inkMuted, PALETTE.italic)}`,
-						checkpointId: ckpt.id,
-						toolIndex: toolIdx,
-						toolToggleRow: false,
-					});
-				}
+			const rc = getToolRailColor(tool.status);
+			const rail = paint("│", rc);
+			const tee = paint("├─", rc);
+			const meta = { checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: false };
+			const argsJson = serializeToolArgs(tool.args);
+			if (argsJson) {
+				lines.push({ line: `    ${tee} ${paint("args", PALETTE.info, PALETTE.dim)}`, ...meta });
+				appendCappedLines(lines, wrapHighlightedLines(highlightRawToolArgs(argsJson), toolWrapW), `    ${rail}  `, (s) => s, 120, " (r for Raw tab)", meta);
+				lines.push({ line: `    ${rail}`, ...meta });
 			}
-
-			lines.push({
-				line: `    ${tee} ${paint("output", PALETTE.info, PALETTE.dim)}`,
-				checkpointId: ckpt.id,
-				toolIndex: toolIdx,
-				toolToggleRow: false,
-			});
+			lines.push({ line: `    ${tee} ${paint("output", PALETTE.info, PALETTE.dim)}`, ...meta });
 			if (tool.output) {
-				const highlightedOut = highlightRawToolOutput(tool, tool.output);
-				const wrappedOut: string[] = [];
-				for (const hl of highlightedOut) {
-					for (const ol of wrapPlain(hl, toolWrapW)) {
-						wrappedOut.push(ol);
-					}
-				}
-				const outShown = Math.min(COMPACT_TOOL_MAX_OUTPUT_LINES, wrappedOut.length);
-				for (let j = 0; j < outShown; j++) {
-					lines.push({
-						line: `    ${rail}  ${wrappedOut[j]!}`,
-						checkpointId: ckpt.id,
-						toolIndex: toolIdx,
-						toolToggleRow: false,
-					});
-				}
-				if (wrappedOut.length > outShown) {
-					const rem = wrappedOut.length - outShown;
-					lines.push({
-						line: `    ${rail}  ${paint(`… +${rem} more ${rem === 1 ? "line" : "lines"} (r for Raw tab)`, PALETTE.inkMuted, PALETTE.italic)}`,
-						checkpointId: ckpt.id,
-						toolIndex: toolIdx,
-						toolToggleRow: false,
-					});
-				}
+				appendCappedLines(lines, wrapHighlightedLines(highlightRawToolOutput(tool, tool.output), toolOutWrapW), `    ${rail}  `, (s) => applyToolOutputBg(s, toolOutBoxW, toolOutputBg), 160, " (r for Raw tab)", meta);
 			} else {
-				lines.push({
-					line: `    ${rail}  ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`,
-					checkpointId: ckpt.id,
-					toolIndex: toolIdx,
-					toolToggleRow: false,
-				});
+				lines.push({ line: `    ${rail}  ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`, ...meta });
 			}
-
-			lines.push({
-				line: `    ${elbow} ${paint("Space / Enter to collapse", PALETTE.inkMuted, PALETTE.italic)}`,
-				checkpointId: ckpt.id,
-				toolIndex: toolIdx,
-				toolToggleRow: true,
-			});
+			lines.push({ line: `    ${paint("└─", rc)} ${paint("Space / Enter to collapse", PALETTE.inkMuted, PALETTE.italic)}`, checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true });
 			prevBlockKind = "tool-expanded";
 		};
 
 		const pushAssistantProse = (text: string, isTrailing: boolean) => {
 			if (!text) return;
-			if (prevBlockKind !== "none") {
-				lines.push({ line: "", checkpointId: ckpt.id });
-			}
-			const mdLines = markdown.render(text, width, 2, ckpt.streaming && isTrailing);
-			for (const ml of mdLines) {
-				lines.push({ line: ml, checkpointId: ckpt.id });
-			}
+			if (prevBlockKind !== "none") push("");
+			for (const ml of markdown.render(text, width, 2, ckpt.streaming && isTrailing)) push(ml);
 			prevBlockKind = "prose";
 		};
 
 		const pushErrorNotice = (text: string, aborted?: boolean) => {
 			if (!text) return;
-			if (prevBlockKind !== "none") {
-				lines.push({ line: "", checkpointId: ckpt.id });
-			}
+			if (prevBlockKind !== "none") push("");
 			const color = aborted ? PALETTE.inkMuted : PALETTE.danger;
-			const prefix = aborted ? "Aborted: " : "Error: ";
-			const wrapped = wrapPlain(`${prefix}${text}`, Math.max(10, width - 4));
-			for (const el of wrapped) {
-				lines.push({
-					line: `  ${paint(el, color, aborted ? PALETTE.italic : PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			}
+			for (const el of wrapPlain(`${aborted ? "Aborted: " : "Error: "}${text}`, Math.max(10, width - 4))) push(`  ${paint(el, color, aborted ? PALETTE.italic : PALETTE.bold)}`);
 			prevBlockKind = "prose";
 		};
 
 		if (ckpt.userBash) {
-			if (ckpt.assistantText) {
-				pushAssistantProse(ckpt.assistantText, true);
-			}
-		} else if (ckpt.tools.length > 0 && timelineSnaps.length > 0) {
-			const toolIdxById = new Map<string, number>();
-			for (let idx = 0; idx < ckpt.tools.length; idx++) {
-				toolIdxById.set(ckpt.tools[idx]!.id, idx);
-			}
-			const renderedToolIds = new Set<string>();
-			let renderedAssistantOrError = false;
-			let lastAssistantTimelineIdx = -1;
-			for (let i = 0; i < timelineSnaps.length; i++) {
-				if (timelineSnaps[i]!.kind === "assistant") lastAssistantTimelineIdx = i;
-			}
-			for (let i = 0; i < timelineSnaps.length; i++) {
-				const entry = timelineSnaps[i]!;
-				if (entry.kind === "tool") {
-					const idx = toolIdxById.get(entry.toolId);
-					if (idx !== undefined && !renderedToolIds.has(entry.toolId)) {
-						renderedToolIds.add(entry.toolId);
-						pushCompactTool(ckpt.tools[idx]!, idx, toolSnaps[idx]!);
-					}
-				} else if (entry.kind === "assistant") {
-					renderedAssistantOrError = true;
-					pushAssistantProse(entry.text, i === lastAssistantTimelineIdx);
-				} else if (entry.kind === "error") {
-					renderedAssistantOrError = true;
-					pushErrorNotice(entry.text, entry.aborted);
-				}
-			}
-			for (let idx = 0; idx < ckpt.tools.length; idx++) {
-				const tool = ckpt.tools[idx]!;
-				if (!renderedToolIds.has(tool.id)) {
-					pushCompactTool(tool, idx, toolSnaps[idx]!);
-				}
-			}
-			if (!renderedAssistantOrError && ckpt.assistantText) {
-				pushAssistantProse(ckpt.assistantText, true);
-			}
+			if (ckpt.assistantText) pushAssistantProse(ckpt.assistantText, true);
 		} else {
-			for (let idx = 0; idx < ckpt.tools.length; idx++) {
-				pushCompactTool(ckpt.tools[idx]!, idx, toolSnaps[idx]!);
-			}
-			if (ckpt.assistantText) {
-				pushAssistantProse(ckpt.assistantText, true);
-			}
+			walkCheckpointTimeline(ckpt, true, { onTool: pushCompactTool, onAssistant: pushAssistantProse, onError: pushErrorNotice });
 		}
-
-		if (ckpt.streaming) {
-			const phase = ckpt.livePhase ?? (ckpt.assistantText ? "text" : "thinking");
-			if (phase === "bash") {
-				const cmd = ckpt.userBash?.command ?? activeTool?.target ?? "";
-				const prefix = ckpt.userBash?.excludeFromContext ? "!!" : "!";
-				const liveLabel = cmd
-					? `${g.diamond} Running ${prefix}${cmd}…`
-					: `${g.diamond} Running bash command…`;
-				lines.push({
-					line: `  ${paint(liveLabel, PALETTE.info, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			} else if (phase === "thinking" && ckpt.thinkingText) {
-				if (prevBlockKind !== "none") lines.push({ line: "", checkpointId: ckpt.id });
-				lines.push({
-					line: `  ${paint(`${g.diamond} Thinking…`, PALETTE.accent, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-				const thoughtLines = wrapPlain(ckpt.thinkingText, Math.max(10, width - 6)).slice(-3);
-				for (const tl of thoughtLines) {
-					lines.push({
-						line: `  ${paint("│", PALETTE.border)} ${paint(tl, PALETTE.inkMuted, PALETTE.italic)}`,
-						checkpointId: ckpt.id,
-					});
-				}
-			} else if (phase === "waiting_user") {
-				if (prevBlockKind !== "none") lines.push({ line: "", checkpointId: ckpt.id });
-				lines.push({
-					line: `  ${paint(`${g.diamond} Waiting for your answer…`, PALETTE.accent, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-				if (activeTool && isAskUserQuestionTool(activeTool.name)) {
-					lines.push({
-						line: fillRow(
-							`  ${paint("Ask", PALETTE.accent, PALETTE.bold)} ${paint(activeTool.target, PALETTE.ink)}`,
-							`${paint(activeTool.summary, PALETTE.accent)}  `,
-							width,
-						),
-						checkpointId: ckpt.id,
-					});
-				}
-			} else if (phase === "tool") {
-				const liveLabel = activeTool
-					? `${g.diamond} Running ${activeTool.name}${activeTool.target && activeTool.target !== activeTool.name ? ` ${activeTool.target}` : ""}…`
-					: `${g.diamond} Running tool…`;
-				lines.push({
-					line: `  ${paint(liveLabel, PALETTE.info, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			} else if (ckpt.assistantText) {
-				lines.push({
-					line: `  ${paint(`${g.diamond} Streaming…`, PALETTE.success)}`,
-					checkpointId: ckpt.id,
-				});
-			} else {
-				lines.push({
-					line: `  ${paint(`${g.diamond} Generating response…`, PALETTE.success, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-		}
-
-		if (!this.bodyCache.has(ckpt.id) && this.bodyCache.size >= this.maxEntries) {
-			const oldest = this.bodyCache.keys().next().value;
-			if (oldest !== undefined) this.bodyCache.delete(oldest);
-		}
-		this.bodyCache.set(ckpt.id, {
-			width,
-			glyphSig,
-			streaming: ckpt.streaming,
-			livePhase: ckpt.livePhase,
-			userPrompt: ckpt.userPrompt,
-			summary: ckpt.summary,
-			assistantText: ckpt.assistantText,
-			thinkingText: ckpt.thinkingText,
-			activeToolName: activeTool?.name,
-			activeToolTarget: activeTool?.target,
-			activeToolSummary: activeTool?.summary,
-			userBashStatus: ckpt.userBash?.status,
-			userBashOutput: ckpt.userBash?.output,
-			userBashExitCode: ckpt.userBash?.exitCode,
-			userBashCancelled: ckpt.userBash?.cancelled,
-			userBashTruncated: ckpt.userBash?.truncated,
-			userBashFullOutputPath: ckpt.userBash?.fullOutputPath,
-			userBashFullOutputError: ckpt.userBash?.fullOutputError,
-			userBashDurationMs: ckpt.userBash?.durationMs,
-			userBashExcluded: ckpt.userBash?.excludeFromContext,
-			tools: toolSnaps,
-			timeline: timelineSnaps,
-			lines,
-		});
+		appendStreamingStatus(lines, ckpt, width, activeTool, prevBlockKind !== "none", false);
 		return lines;
 	}
 
-	private getOrBuildRawBodyLines(
-		ckpt: Checkpoint,
-		width: number,
-		markdown: TranscriptMarkdownRenderer,
-	): TranscriptLine[] {
+	private buildRawBodyLines(ckpt: Checkpoint, width: number, markdown: TranscriptMarkdownRenderer, toolOutputBg: string, activeTool: ToolCallRecord | undefined): TranscriptLine[] {
 		const g = getGlyphs();
-		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}${g.check}${g.cross}`;
-		const toolSnaps = snapshotRawTools(ckpt.tools);
-		const timelineSnaps = snapshotTimeline(ckpt.timeline);
-		const cached = this.rawBodyCache.get(ckpt.id);
-		if (cached && matchesCachedRawBody(cached, ckpt, width, glyphSig, toolSnaps, timelineSnaps)) {
-			return cached.lines;
-		}
-
 		const lines: TranscriptLine[] = [];
+		const push = (line: string) => lines.push({ line, checkpointId: ckpt.id });
 		const innerWrapW = Math.max(10, width - 6);
-		const toolWrapW = Math.max(10, width - 8);
+		const rawOutBoxW = Math.max(8, width - 6);
+		const rawOutWrapW = Math.max(6, rawOutBoxW - 2);
 
-		if (
-			ckpt.tokensUsed !== undefined ||
-			ckpt.costUsd !== undefined ||
-			ckpt.cacheReadTokens !== undefined ||
-			ckpt.cacheWriteTokens !== undefined
-		) {
+		if (ckpt.tokensUsed !== undefined || ckpt.costUsd !== undefined || ckpt.cacheReadTokens !== undefined || ckpt.cacheWriteTokens !== undefined) {
 			const usageParts: string[] = [];
 			if (ckpt.tokensUsed !== undefined) usageParts.push(paint(`tokens: ${ckpt.tokensUsed.toLocaleString()}`, PALETTE.inkMuted));
 			if (ckpt.costUsd !== undefined) usageParts.push(paint(`cost: $${ckpt.costUsd.toFixed(4)}`, PALETTE.inkMuted));
 			const cr = ckpt.cacheReadTokens ?? 0;
 			const cw = ckpt.cacheWriteTokens ?? 0;
-			const ci = ckpt.inputTokens ?? 0;
 			if (cr > 0 || cw > 0) {
-				const denom = ci + cr + cw;
+				const denom = (ckpt.inputTokens ?? 0) + cr + cw;
 				const hitPct = denom > 0 ? Math.round((cr / denom) * 100) : 0;
 				const hitCol = ckpt.cacheMiss || hitPct < 40 ? PALETTE.danger : hitPct < 75 ? PALETTE.accent : PALETTE.success;
-				const savingsTag =
-					ckpt.cacheSavingsUsd && ckpt.cacheSavingsUsd > 0
-						? `, saved ${formatSavingsUsd(ckpt.cacheSavingsUsd)}`
-						: "";
-				usageParts.push(
-					`${paint(`cache: ${hitPct}% hit`, hitCol)}${paint(` (${formatCacheReadWriteCompact(cr, cw)}${savingsTag})`, PALETTE.inkMuted)}`,
-				);
+				const savingsTag = ckpt.cacheSavingsUsd && ckpt.cacheSavingsUsd > 0 ? `, saved ${formatSavingsUsd(ckpt.cacheSavingsUsd)}` : "";
+				usageParts.push(`${paint(`cache: ${hitPct}% hit`, hitCol)}${paint(` (${formatCacheReadWriteCompact(cr, cw)}${savingsTag})`, PALETTE.inkMuted)}`);
 			}
-			if (ckpt.cacheMiss) {
-				usageParts.push(
-					paint(
-						`!cache miss${ckpt.cacheBreakDetail ? ` · ${ckpt.cacheBreakDetail}` : ""}`,
-						PALETTE.danger,
-						PALETTE.bold,
-					),
-				);
-			}
-			lines.push({
-				line: `  ${usageParts.join(paint(" · ", PALETTE.border))}`,
-				checkpointId: ckpt.id,
-			});
+			if (ckpt.cacheMiss) usageParts.push(paint(`!cache miss${ckpt.cacheBreakDetail ? ` · ${ckpt.cacheBreakDetail}` : ""}`, PALETTE.danger, PALETTE.bold));
+			push(`  ${usageParts.join(paint(" · ", PALETTE.border))}`);
 		}
 
 		if (ckpt.userPrompt.trim().length > 0) {
-			const wrappedPrompt = wrapPlain(ckpt.userPrompt, Math.max(10, width - 4));
-			const promptChevron = paint(`${g.promptChevron} `, PALETTE.accent, PALETTE.bold);
-			for (let i = 0; i < wrappedPrompt.length; i++) {
-				const lead = i === 0 ? promptChevron : "  ";
-				lines.push({
-					line: `  ${lead}${paint(wrappedPrompt[i] ?? "", PALETTE.info, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-			lines.push({ line: "", checkpointId: ckpt.id });
+			appendPromptLines(lines, ckpt.userPrompt, width, ckpt.id);
+			push("");
 		}
-
 		if (ckpt.summary) {
-			for (const l of wrapPlain(ckpt.summary, innerWrapW)) {
-				lines.push({
-					line: `  ${paint("│", PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-			lines.push({ line: "", checkpointId: ckpt.id });
+			for (const l of wrapPlain(ckpt.summary, innerWrapW)) push(`  ${paint("│", PALETTE.info)} ${paint(l, PALETTE.accent, PALETTE.italic)}`);
+			push("");
 		}
 
-		const pushThinkingBlock = (text: string) => {
-			if (!text) return;
-			lines.push({
-				line: `  ${paint(`${g.diamond} Thinking`, PALETTE.accent, PALETTE.bold)}`,
-				checkpointId: ckpt.id,
-			});
-			for (const tl of wrapPlain(text, innerWrapW)) {
-				lines.push({
-					line: `  ${paint("│", PALETTE.border)} ${paint(tl, PALETTE.inkMuted, PALETTE.italic)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-			lines.push({ line: "", checkpointId: ckpt.id });
-		};
-
-		const pushToolBlock = (tool: ToolCallRecord, snap: RawToolSnapshot) => {
-			const statusColor = getToolStatusColor(tool.status);
-			const isAsk = isAskUserQuestionTool(tool.name);
-			const displayName = isAsk ? "Ask" : tool.name;
-			const nameColor = isAsk ? PALETTE.accent : PALETTE.info;
-			const glyph =
-				tool.status === "error"
-					? g.cross
-					: tool.status === "cancelled"
-						? "○"
-						: tool.status === "running"
-							? g.diamond
-							: g.check;
-			const durCompact = formatDurationCompact(tool.durationMs);
-			const dur = durCompact ? ` · ${durCompact}` : "";
-			const railColor =
-				tool.status === "error"
-					? PALETTE.danger
-					: tool.status === "running"
-						? PALETTE.accent
-						: PALETTE.border;
-			const rail = paint("│", railColor);
-			lines.push({
-				line: fillRow(
-					`  ${paint(glyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.accent)}`,
-					`${paint(`${tool.status}${dur}`, statusColor)}  `,
-					width,
-				),
-				checkpointId: ckpt.id,
-			});
-			if (snap.argsJson) {
-				lines.push({
-					line: `    ${paint("args:", PALETTE.info, PALETTE.dim)}`,
-					checkpointId: ckpt.id,
-				});
-				for (const hl of highlightRawToolArgs(snap.argsJson)) {
-					for (const al of wrapPlain(hl, toolWrapW)) {
-						lines.push({
-							line: `    ${rail} ${al}`,
-							checkpointId: ckpt.id,
-						});
-					}
+		const meta = { checkpointId: ckpt.id };
+		walkCheckpointTimeline(ckpt, false, {
+			onThinking: (text) => {
+				push(`  ${paint(`${g.diamond} Thinking`, PALETTE.accent, PALETTE.bold)}`);
+				for (const tl of wrapPlain(text, innerWrapW)) push(`  ${paint("│", PALETTE.border)} ${paint(tl, PALETTE.inkMuted, PALETTE.italic)}`);
+				push("");
+			},
+			onTool: (tool) => {
+				const statusColor = getToolStatusColor(tool.status);
+				const { displayName, nameColor } = getToolDisplayMeta(tool, false);
+				const glyph = tool.status === "error" ? g.cross : tool.status === "cancelled" ? "○" : tool.status === "running" ? g.diamond : g.check;
+				const durCompact = formatDurationCompact(tool.durationMs);
+				const rail = paint("│", getToolRailColor(tool.status));
+				push(fillRow(`  ${paint(glyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.accent)}`, `${paint(`${tool.status}${durCompact ? ` · ${durCompact}` : ""}`, statusColor)}  `, width));
+				const argsJson = serializeToolArgs(tool.args);
+				if (argsJson) {
+					push(`  ${rail} ${paint("args:", PALETTE.info, PALETTE.dim)}`);
+					appendCappedLines(lines, wrapHighlightedLines(highlightRawToolArgs(argsJson), innerWrapW), `  ${rail} `, (s) => s, undefined, "", meta);
 				}
-			}
-			lines.push({
-				line: `    ${paint("output:", PALETTE.info, PALETTE.dim)}`,
-				checkpointId: ckpt.id,
-			});
-			if (tool.output) {
-				for (const hl of highlightRawToolOutput(tool, tool.output)) {
-					for (const ol of wrapPlain(hl, toolWrapW)) {
-						lines.push({
-							line: `    ${rail} ${ol}`,
-							checkpointId: ckpt.id,
-						});
-					}
-				}
-			} else {
-				lines.push({
-					line: `    ${rail} ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-			lines.push({ line: "", checkpointId: ckpt.id });
-		};
-
-		const pushAssistantBlock = (text: string, isTrailing: boolean) => {
-			if (!text) return;
-			lines.push({
-				line: `  ${paint(`${g.diamond} Assistant`, PALETTE.success, PALETTE.bold)}`,
-				checkpointId: ckpt.id,
-			});
-			const mdLines = markdown.render(text, width, 2, ckpt.streaming && isTrailing);
-			for (const ml of mdLines) {
-				lines.push({ line: ml, checkpointId: ckpt.id });
-			}
-			if (!isTrailing) lines.push({ line: "", checkpointId: ckpt.id });
-		};
-
-		const pushErrorBlock = (text: string, aborted?: boolean) => {
-			if (!text) return;
-			const title = aborted ? `${g.diamond} Aborted` : `${g.diamond} Error`;
-			const color = aborted ? PALETTE.inkMuted : PALETTE.danger;
-			lines.push({
-				line: `  ${paint(title, color, PALETTE.bold)}`,
-				checkpointId: ckpt.id,
-			});
-			for (const el of wrapPlain(text, innerWrapW)) {
-				lines.push({
-					line: `  ${paint("│", color)} ${paint(el, color)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-			lines.push({ line: "", checkpointId: ckpt.id });
-		};
-
-		if (timelineSnaps.length > 0) {
-			const toolById = new Map<string, { tool: ToolCallRecord; snap: RawToolSnapshot }>();
-			for (let idx = 0; idx < ckpt.tools.length; idx++) {
-				const tool = ckpt.tools[idx]!;
-				toolById.set(tool.id, { tool, snap: toolSnaps[idx]! });
-			}
-			const renderedToolIds = new Set<string>();
-			for (let i = 0; i < timelineSnaps.length; i++) {
-				const entry = timelineSnaps[i]!;
-				if (entry.kind === "thinking") {
-					pushThinkingBlock(entry.text);
-				} else if (entry.kind === "tool") {
-					const pair = toolById.get(entry.toolId);
-					if (pair && !renderedToolIds.has(entry.toolId)) {
-						renderedToolIds.add(entry.toolId);
-						pushToolBlock(pair.tool, pair.snap);
-					}
-				} else if (entry.kind === "assistant") {
-					pushAssistantBlock(entry.text, i === timelineSnaps.length - 1);
-				} else if (entry.kind === "error") {
-					pushErrorBlock(entry.text, entry.aborted);
-				}
-			}
-			for (let idx = 0; idx < ckpt.tools.length; idx++) {
-				const tool = ckpt.tools[idx]!;
-				if (!renderedToolIds.has(tool.id)) {
-					pushToolBlock(tool, toolSnaps[idx]!);
-				}
-			}
-		} else {
-			pushThinkingBlock(ckpt.thinkingText);
-			for (let idx = 0; idx < ckpt.tools.length; idx++) {
-				pushToolBlock(ckpt.tools[idx]!, toolSnaps[idx]!);
-			}
-			pushAssistantBlock(ckpt.assistantText, true);
-		}
-
-		if (ckpt.streaming) {
-			const phase = ckpt.livePhase ?? (ckpt.assistantText ? "text" : "thinking");
-			const activeTool = getActiveRunningTool(ckpt);
-			if (phase === "waiting_user") {
-				lines.push({
-					line: `  ${paint(`${g.diamond} Waiting for your answer…`, PALETTE.accent, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			} else if (phase === "tool") {
-				const liveLabel = activeTool
-					? `${g.diamond} Running ${activeTool.name}${activeTool.target && activeTool.target !== activeTool.name ? ` ${activeTool.target}` : ""}…`
-					: `${g.diamond} Running tool…`;
-				lines.push({
-					line: `  ${paint(liveLabel, PALETTE.info, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			} else if (phase === "thinking") {
-				lines.push({
-					line: `  ${paint(`${g.diamond} Thinking…`, PALETTE.accent, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			} else if (ckpt.assistantText) {
-				lines.push({
-					line: `  ${paint(`${g.diamond} Streaming…`, PALETTE.success)}`,
-					checkpointId: ckpt.id,
-				});
-			} else {
-				lines.push({
-					line: `  ${paint(`${g.diamond} Generating response…`, PALETTE.success, PALETTE.bold)}`,
-					checkpointId: ckpt.id,
-				});
-			}
-		}
-
-		if (!this.rawBodyCache.has(ckpt.id) && this.rawBodyCache.size >= this.maxEntries) {
-			const oldest = this.rawBodyCache.keys().next().value;
-			if (oldest !== undefined) this.rawBodyCache.delete(oldest);
-		}
-		this.rawBodyCache.set(ckpt.id, {
-			width,
-			glyphSig,
-			streaming: ckpt.streaming,
-			livePhase: ckpt.livePhase,
-			userPrompt: ckpt.userPrompt,
-			summary: ckpt.summary,
-			assistantText: ckpt.assistantText,
-			thinkingText: ckpt.thinkingText,
-			tokensUsed: ckpt.tokensUsed,
-			costUsd: ckpt.costUsd,
-			cacheReadTokens: ckpt.cacheReadTokens,
-			cacheWriteTokens: ckpt.cacheWriteTokens,
-			cacheMiss: ckpt.cacheMiss,
-			tools: toolSnaps,
-			timeline: timelineSnaps,
-			lines,
+				push(`  ${rail} ${paint("output:", PALETTE.info, PALETTE.dim)}`);
+				if (tool.output) {
+					appendCappedLines(lines, wrapHighlightedLines(highlightRawToolOutput(tool, tool.output), rawOutWrapW), `  ${rail} `, (s) => applyToolOutputBg(s, rawOutBoxW, toolOutputBg), undefined, "", meta);
+				} else push(`  ${rail} ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}`);
+				push("");
+			},
+			onAssistant: (text, isTrailing) => {
+				if (!text) return;
+				push(`  ${paint(`${g.diamond} Assistant`, PALETTE.success, PALETTE.bold)}`);
+				for (const ml of markdown.render(text, width, 2, ckpt.streaming && isTrailing)) push(ml);
+				if (!isTrailing) push("");
+			},
+			onError: (text, aborted) => {
+				if (!text) return;
+				const color = aborted ? PALETTE.inkMuted : PALETTE.danger;
+				push(`  ${paint(`${g.diamond} ${aborted ? "Aborted" : "Error"}`, color, PALETTE.bold)}`);
+				for (const el of wrapPlain(text, innerWrapW)) push(`  ${paint("│", color)} ${paint(el, color)}`);
+				push("");
+			},
 		});
+
+		appendStreamingStatus(lines, ckpt, width, activeTool, false, true);
 		return lines;
 	}
 }
@@ -1345,109 +641,45 @@ export function formatRawCheckpointText(ckpt: Checkpoint): string {
 	const parts: string[] = [`${ckpt.id} · ${ckpt.title}`];
 	if (ckpt.userPrompt.trim()) parts.push(`USER:\n${ckpt.userPrompt}`);
 	if (ckpt.summary) parts.push(`SUMMARY:\n${ckpt.summary}`);
-	const formatTool = (tool: ToolCallRecord) => {
-		const argsJson = serializeToolArgs(tool.args);
-		const lines = [`TOOL: ${tool.name} (${tool.status}) ${tool.target}`];
-		if (argsJson) lines.push(`ARGS:\n${argsJson}`);
-		lines.push(`OUTPUT:\n${tool.output || "(no text output)"}`);
-		return lines.join("\n");
-	};
-	if (ckpt.timeline && ckpt.timeline.length > 0) {
-		const toolMap = new Map(ckpt.tools.map((t) => [t.id, t]));
-		const seenTools = new Set<string>();
-		for (const entry of ckpt.timeline) {
-			if (entry.kind === "thinking" && entry.text) {
-				parts.push(`THINKING:\n${entry.text}`);
-			} else if (entry.kind === "tool") {
-				const t = toolMap.get(entry.toolId);
-				if (t && !seenTools.has(t.id)) {
-					seenTools.add(t.id);
-					parts.push(formatTool(t));
-				}
-			} else if (entry.kind === "assistant" && entry.text) {
-				parts.push(`ASSISTANT:\n${entry.text}`);
-			} else if (entry.kind === "error" && entry.text) {
-				parts.push(`${entry.aborted ? "ABORTED" : "ERROR"}:\n${entry.text}`);
-			}
-		}
-		for (const tool of ckpt.tools) {
-			if (!seenTools.has(tool.id)) parts.push(formatTool(tool));
-		}
-	} else {
-		if (ckpt.thinkingText) parts.push(`THINKING:\n${ckpt.thinkingText}`);
-		for (const tool of ckpt.tools) parts.push(formatTool(tool));
-		if (ckpt.assistantText) parts.push(`ASSISTANT:\n${ckpt.assistantText}`);
-	}
+	walkCheckpointTimeline(ckpt, false, {
+		onThinking: (text) => parts.push(`THINKING:\n${text}`),
+		onTool: (tool) => {
+			const argsJson = serializeToolArgs(tool.args);
+			parts.push([`TOOL: ${tool.name} (${tool.status}) ${tool.target}`, ...(argsJson ? [`ARGS:\n${argsJson}`] : []), `OUTPUT:\n${tool.output || "(no text output)"}`].join("\n"));
+		},
+		onAssistant: (text) => { if (text) parts.push(`ASSISTANT:\n${text}`); },
+		onError: (text, aborted) => { if (text) parts.push(`${aborted ? "ABORTED" : "ERROR"}:\n${text}`); },
+	});
 	return parts.join("\n\n");
 }
 
-export function buildToolsLines(
-	ckpt: Checkpoint,
-	width: number,
-	out: TranscriptLine[],
-): void {
+export function buildToolsLines(ckpt: Checkpoint, width: number, out: TranscriptLine[], theme?: { getBgAnsi?: (color: "toolPendingBg") => string }): void {
+	const toolOutputBg = resolveToolOutputBg(theme);
+	const toolsOutBoxW = Math.max(8, width - 6);
+	const toolsOutWrapW = Math.max(6, toolsOutBoxW - 2);
 	if (ckpt.tools.length === 0) {
-		out.push({ line: "" });
-		out.push({
-			line: paint(`  No tool calls in ${ckpt.id}.`, PALETTE.inkMuted),
-		});
+		out.push({ line: "" }, { line: paint(`  No tool calls in ${ckpt.id}.`, PALETTE.inkMuted) });
 		return;
 	}
 	for (let idx = 0; idx < ckpt.tools.length; idx++) {
 		const tool = ckpt.tools[idx]!;
-		const statusColor = getToolStatusColor(tool.status);
-		const isAsk = isAskUserQuestionTool(tool.name);
-		const displayName = isAsk ? "Ask" : tool.name;
-		const nameColor = isAsk ? PALETTE.accent : PALETTE.info;
+		const { displayName, nameColor } = getToolDisplayMeta(tool, false);
 		out.push({
-			line: fillRow(
-				`  ${paint(tool.expanded ? getGlyphs().caretDown : getGlyphs().caretRight, PALETTE.inkMuted)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`,
-				`${paint(tool.summary, statusColor)}  `,
-				width,
-			),
+			line: fillRow(`  ${paint(tool.expanded ? getGlyphs().caretDown : getGlyphs().caretRight, PALETTE.inkMuted)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`, `${paint(tool.summary, getToolStatusColor(tool.status))}  `, width),
 			toolIndex: idx,
 		});
-		const maxLines = tool.expanded ? 40 : 4;
 		if (tool.output) {
-			const highlighted = highlightRawToolOutput(tool, tool.output);
-			const wrappedAll: string[] = [];
-			for (const hl of highlighted) {
-				for (const l of wrapPlain(hl, Math.max(10, width - 6))) {
-					wrappedAll.push(l);
-				}
-			}
-			const shown = Math.min(maxLines, wrappedAll.length);
-			for (let j = 0; j < shown; j++) {
-				out.push({ line: `    ${wrappedAll[j]!}` });
-			}
-			if (wrappedAll.length > maxLines) {
-				const rem = wrappedAll.length - maxLines;
-				const cue = tool.expanded
-					? `… +${rem} more ${rem === 1 ? "line" : "lines"}`
-					: `… +${rem} more ${rem === 1 ? "line" : "lines"} (Space expand)`;
-				out.push({ line: `    ${paint(cue, PALETTE.inkMuted, PALETTE.italic)}` });
-			}
-		} else {
-			out.push({ line: `    ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}` });
-		}
+			appendCappedLines(out, wrapHighlightedLines(highlightRawToolOutput(tool, tool.output), toolsOutWrapW), "    ", (s) => applyToolOutputBg(s, toolsOutBoxW, toolOutputBg), tool.expanded ? 40 : 4, tool.expanded ? "" : " (Space expand)", {});
+		} else out.push({ line: `    ${paint("(no text output)", PALETTE.inkMuted, PALETTE.italic)}` });
 		out.push({ line: "" });
 	}
 }
 
-export function buildThinkingLines(
-	ckpt: Checkpoint,
-	width: number,
-	out: TranscriptLine[],
-): void {
+export function buildThinkingLines(ckpt: Checkpoint, width: number, out: TranscriptLine[]): void {
+	out.push({ line: "" });
 	if (!ckpt.thinkingText) {
-		out.push({ line: "" });
-		out.push({
-			line: paint(`  No thinking trace in ${ckpt.id}.`, PALETTE.inkMuted),
-		});
+		out.push({ line: paint(`  No thinking trace in ${ckpt.id}.`, PALETTE.inkMuted) });
 		return;
 	}
-	out.push({ line: "" });
-	for (const l of wrapPlain(ckpt.thinkingText, Math.max(10, width - 4))) {
-		out.push({ line: `  ${paint(l, PALETTE.inkMuted)}` });
-	}
+	for (const l of wrapPlain(ckpt.thinkingText, Math.max(10, width - 4))) out.push({ line: `  ${paint(l, PALETTE.inkMuted)}` });
 }
