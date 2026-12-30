@@ -1,344 +1,133 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import lazypi, {
-	detectHarnessCompactionDrop,
-	formatAutoCompactionWarning,
-} from "../extensions/lazypi/index.ts";
+import lazypi, { detectHarnessCompactionDrop, formatAutoCompactionWarning } from "../extensions/lazypi/index.ts";
+import { withAgentDir, withTempDir } from "./test-helpers.ts";
 
 function createMockHarness(cwd: string, sessionDir: string) {
 	const handlers = new Map<string, Array<(...args: any[]) => any>>();
 	const tools = new Map<string, any>();
 	const commands = new Map<string, any>();
 	const notifications: Array<{ msg: string; level?: string }> = [];
+	const models = [{ provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" }];
 	let activeTools = ["read", "bash", "edit", "write", "checkpoint", "org_kanban"];
 	let thinkingLevel = "high";
-	let currentModel: any = { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" };
-
-	const mockPi: any = {
-		on(event: string, fn: (...args: any[]) => any) {
-			const list = handlers.get(event) ?? [];
-			list.push(fn);
-			handlers.set(event, list);
-			return () => {};
-		},
-		registerTool(def: any) {
-			tools.set(def.name, def);
-		},
-		registerCommand(name: string, opts: any) {
-			commands.set(name, opts);
-		},
-		registerShortcut() {},
-		appendEntry() {},
-		getCommands() {
-			return [];
-		},
-		getAllTools() {
-			return Array.from(tools.values());
-		},
-		getActiveTools() {
-			return activeTools;
-		},
-		setActiveTools(next: string[]) {
-			activeTools = next;
-		},
-		getThinkingLevel() {
-			return thinkingLevel;
-		},
-		setThinkingLevel(lvl: string) {
-			thinkingLevel = lvl;
-		},
-		async setModel(m: any) {
-			currentModel = m;
-			return true;
-		},
-		sendUserMessage() {},
+	let currentModel: any = models[0];
+	const emit = async (event: string, ...args: any[]) => {
+		const out: any[] = [];
+		for (const fn of handlers.get(event) ?? []) out.push(await fn(...args));
+		return out;
 	};
-
 	const sessionFile = join(sessionDir, "source-session.jsonl");
-	writeFileSync(
-		sessionFile,
-		JSON.stringify({
-			type: "session",
-			id: "sess-src-1",
-			timestamp: new Date().toISOString(),
-			cwd,
-		}) + "\n",
-		"utf8",
-	);
-
+	writeFileSync(sessionFile, JSON.stringify({ type: "session", id: "sess-src-1", timestamp: new Date().toISOString(), cwd }) + "\n", "utf8");
+	lazypi({
+		on: (e: string, fn: (...a: any[]) => any) => { handlers.set(e, [...(handlers.get(e) ?? []), fn]); return () => {}; },
+		registerTool: (d: any) => tools.set(d.name, d),
+		registerCommand: (n: string, o: any) => commands.set(n, o),
+		registerShortcut() {}, appendEntry() {}, sendUserMessage() {},
+		getCommands: () => [], getAllTools: () => Array.from(tools.values()),
+		getActiveTools: () => activeTools, setActiveTools: (n: string[]) => { activeTools = n; },
+		getThinkingLevel: () => thinkingLevel, setThinkingLevel: (l: string) => { thinkingLevel = l; },
+		setModel: async (m: any) => { currentModel = m; return true; },
+	} as any);
 	const mockCtx: any = {
-		hasUI: false,
-		mode: "headless",
-		cwd,
-		get model() {
-			return currentModel;
-		},
+		hasUI: false, mode: "headless", cwd, get model() { return currentModel; },
 		getContextUsage: () => ({ tokens: 10000, contextWindow: 200000, percent: 5 }),
-		modelRegistry: {
-			getAvailable: () => [
-				{ provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" },
-			],
-			getAll: () => [
-				{ provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" },
-			],
-		},
+		modelRegistry: { getAvailable: () => models, getAll: () => models },
 		sessionManager: {
-			getSessionFile: () => sessionFile,
-			getSessionId: () => "sess-src-1",
-			getSessionName: () => "Main Thread",
-			getSessionDir: () => sessionDir,
-			getBranch: () => [
-				{
-					id: "u1",
-					type: "message",
-					timestamp: Date.now() - 5000,
-					message: { role: "user", content: "Let's refactor the parser" },
-				},
-			],
+			getSessionFile: () => sessionFile, getSessionId: () => "sess-src-1",
+			getSessionName: () => "Main Thread", getSessionDir: () => sessionDir,
+			getBranch: () => [{ id: "u1", type: "message", timestamp: Date.now() - 5000, message: { role: "user", content: "Let's refactor the parser" } }],
 		},
-		ui: {
-			notify(msg: string, level?: string) {
-				notifications.push({ msg, level });
-			},
-			setStatus() {},
-		},
+		ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }), setStatus() {} },
 	};
-
-	lazypi(mockPi);
-	return { handlers, tools, commands, notifications, mockPi, mockCtx };
+	return { handlers, tools, commands, notifications, mockCtx, emit };
 }
 
 test("taskboard integration: registers org_kanban tool, 10 slash commands, in-place preset, @handoff, and clean shutdown", async () => {
-	const tempRoot = mkdtempSync(join(tmpdir(), "lazypi-tbint-"));
-	const tempAgentDir = join(tempRoot, "agent");
-	const tempProjectDir = join(tempRoot, "project");
-	const tempSessionDir = join(tempRoot, "sessions");
-	mkdirSync(tempAgentDir, { recursive: true });
-	mkdirSync(tempProjectDir, { recursive: true });
-	mkdirSync(tempSessionDir, { recursive: true });
+	await withTempDir("lazypi-tbint-", async (tempRoot) => {
+		const [tempAgentDir, tempProjectDir, tempSessionDir] = ["agent", "project", "sessions"].map((d) => join(tempRoot, d));
+		for (const d of [tempAgentDir, tempProjectDir, tempSessionDir]) mkdirSync(d, { recursive: true });
+		await withAgentDir(tempAgentDir, async () => {
+			const piDir = join(tempProjectDir, ".pi", "lazypi");
+			mkdirSync(piDir, { recursive: true });
+			writeFileSync(join(piDir, "presets.json"), JSON.stringify({
+				version: 1,
+				presets: [{ name: "strict-reviewer", model: "", thinking: "high", systemPrompt: "STRICT_REVIEW_SYSTEM_PROMPT_MARKER", skills: ["code-review"], visibleSkills: ["find-skills"], tools: [], mcpServers: [] }],
+			}, null, 2), "utf8");
+			const orgFile = join(tempProjectDir, "tasks.org");
+			writeFileSync(orgFile, "#+TODO: TODO IN-PROGRESS | DONE\n\n* TODO Existing task\n", "utf8");
 
-	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = tempAgentDir;
+			const { handlers, tools, commands, notifications, mockCtx, emit } = createMockHarness(tempProjectDir, tempSessionDir);
+			for (const cmd of ["review", "kanban", "btw", "handoff", "workflows", "quota", "apply-preset", "remote", "emacs", "views"]) {
+				assert.ok(commands.has(cmd), `slash command /${cmd} must be registered`);
+			}
+			await emit("session_start", {}, mockCtx);
 
-	try {
-		// Seed a project preset for /apply-preset testing
-		const piDir = join(tempProjectDir, ".pi", "lazypi");
-		mkdirSync(piDir, { recursive: true });
-		writeFileSync(
-			join(piDir, "presets.json"),
-			JSON.stringify(
-				{
-					version: 1,
-					presets: [
-						{
-							name: "strict-reviewer",
-							model: "",
-							thinking: "high",
-							systemPrompt: "STRICT_REVIEW_SYSTEM_PROMPT_MARKER",
-							skills: ["code-review"],
-							visibleSkills: ["find-skills"],
-							tools: [],
-							mcpServers: [],
-						},
-					],
-				},
-				null,
-				2,
-			),
-			"utf8",
-		);
+			const kanbanTool = tools.get("org_kanban");
+			assert.ok(kanbanTool);
+			const textOf = (res: any) => res?.content?.[0]?.text ?? JSON.stringify(res);
+			const exec = (id: string, args: Record<string, unknown>) => kanbanTool.execute(id, args, undefined, undefined, mockCtx);
+			assert.ok(JSON.stringify(await exec("call-1", { action: "columns", file: orgFile })).includes("IN-PROGRESS"));
+			const createRes = await exec("call-2", { action: "create", file: orgFile, title: "Wire taskboard", column: "TODO" });
+			const createdText = textOf(createRes);
+			const listText = textOf(await exec("call-3", { action: "list", file: orgFile }));
+			assert.ok(createdText.includes("Wire taskboard") && listText.includes("Wire taskboard"));
+			const cardId = createRes?.details?.card?.id ?? (listText.match(/\bid["']?\s*[:=]\s*["']?([^"',\s}]+)/i) ?? createdText.match(/\bid["']?\s*[:=]\s*["']?([^"',\s}]+)/i))?.[1];
+			assert.ok(cardId);
+			await exec("call-4", { action: "move", cardId, status: "IN-PROGRESS" });
+			assert.ok(readFileSync(orgFile, "utf8").includes("* IN-PROGRESS Wire taskboard"));
 
-		// Seed a temp .org file for org_kanban tool testing
-		const orgFile = join(tempProjectDir, "tasks.org");
-		writeFileSync(
-			orgFile,
-			"#+TODO: TODO IN-PROGRESS | DONE\n\n* TODO Existing task\n",
-			"utf8",
-		);
+			assert.ok((handlers.get("before_agent_start")?.length ?? 0) > 0);
+			const injected = async () => (await emit("before_agent_start", { prompt: "Review this PR", systemPrompt: "BASE_PROMPT" }, mockCtx)).findLast((r) => r?.systemPrompt)?.systemPrompt;
+			await commands.get("apply-preset").handler("strict-reviewer", mockCtx);
+			assert.ok((await injected())?.includes("STRICT_REVIEW_SYSTEM_PROMPT_MARKER"));
+			await commands.get("apply-preset").handler("--revert", mockCtx);
+			assert.equal(await injected(), undefined);
 
-		const { handlers, tools, commands, notifications, mockCtx } = createMockHarness(
-			tempProjectDir,
-			tempSessionDir,
-		);
+			assert.ok((handlers.get("input")?.length ?? 0) > 0);
+			const beforeFiles = new Set(readdirSync(tempSessionDir));
+			assert.equal((await emit("input", { text: "@handoff focus on parser tests" }, mockCtx)).at(-1)?.action, "handled");
+			const afterFiles = readdirSync(tempSessionDir).filter((f) => !beforeFiles.has(f) && f.endsWith(".jsonl"));
+			assert.ok(afterFiles.length >= 1 && existsSync(join(tempSessionDir, afterFiles[0]!)));
 
-		// 1. Verify all 10 new slash commands are registered
-		const expectedCommands = [
-			"review",
-			"kanban",
-			"btw",
-			"handoff",
-			"workflows",
-			"quota",
-			"apply-preset",
-			"remote",
-			"emacs",
-			"views",
-		];
-		for (const cmd of expectedCommands) {
-			assert.ok(commands.has(cmd), `slash command /${cmd} must be registered`);
-		}
+			assert.equal(formatAutoCompactionWarning("done", { reason: "manual", tokensBefore: 50_000 }), null);
+			assert.equal(formatAutoCompactionWarning("failed", { reason: "threshold", aborted: true }), null);
+			const assertNotice = async (ev: string, payload: Record<string, unknown>, level: string, ...parts: string[]) => {
+				const n = notifications.length;
+				await emit(ev, payload, mockCtx);
+				assert.equal(notifications.length, n + 1);
+				assert.equal(notifications.at(-1)!.level, level);
+				for (const p of parts) assert.ok(notifications.at(-1)!.msg.includes(p));
+			};
+			await assertNotice("session_before_compact", { reason: "threshold", preparation: { tokensBefore: 182_000 }, willRetry: false }, "warning", "Auto-compacting", "182k tok");
+			await assertNotice("session_compact", { reason: "overflow", compactionEntry: { tokensBefore: 195_000 }, willRetry: true }, "warning", "Auto-compaction occurred", "retrying turn");
+			const nManual = notifications.length;
+			await emit("session_compact", { reason: "manual", compactionEntry: { tokensBefore: 90_000 }, willRetry: false }, mockCtx);
+			assert.equal(notifications.length, nManual);
+			await assertNotice("session_compact_failed", { reason: "overflow", aborted: false, errorMessage: "network timeout", willRetry: false }, "error", "Auto-compaction failed", "network timeout");
 
-		// Start session (headless)
-		for (const fn of handlers.get("session_start") ?? []) {
-			await fn({}, mockCtx);
-		}
+			for (const [prev, next] of [[30_000, 10_000], [100_000, 85_000], [180_000, 0]] as const) assert.equal(detectHarnessCompactionDrop(prev, next), null);
+			assert.ok(detectHarnessCompactionDrop(185_000, 42_000, { provider: "antigravity" })?.message.includes("antigravity: 185k → 42k tok"));
 
-		// 2. Verify org_kanban tool is registered and executes columns/create/list/move
-		const kanbanTool = tools.get("org_kanban");
-		assert.ok(kanbanTool, "org_kanban tool must be registered");
+			let simulatedTokens = 180_000;
+			const prevGetUsage = mockCtx.getContextUsage;
+			mockCtx.getContextUsage = () => ({ tokens: simulatedTokens, contextWindow: 200_000, percent: Math.round((simulatedTokens / 200_000) * 100) });
+			const countBeforeDrop = notifications.length;
+			await emit("agent_end", {}, mockCtx);
+			assert.equal(notifications.length, countBeforeDrop);
+			simulatedTokens = 45_000;
+			await assertNotice("agent_end", {}, "warning", "Harness auto-compaction detected", "180k → 45k tok");
+			simulatedTokens = 170_000;
+			await emit("agent_end", {}, mockCtx);
+			await emit("session_tree", {}, mockCtx);
+			simulatedTokens = 40_000;
+			await emit("agent_end", {}, mockCtx);
+			assert.equal(notifications.length, countBeforeDrop + 1);
+			mockCtx.getContextUsage = prevGetUsage;
 
-		const colsRes = await kanbanTool.execute("call-1", { action: "columns", file: orgFile }, undefined, undefined, mockCtx);
-		assert.ok(JSON.stringify(colsRes).includes("IN-PROGRESS"), "columns should include IN-PROGRESS");
-
-		const createRes = await kanbanTool.execute(
-			"call-2",
-			{ action: "create", file: orgFile, title: "Wire taskboard", column: "TODO" },
-			undefined,
-			undefined,
-			mockCtx,
-		);
-		const createdText = createRes?.content?.[0]?.text ?? JSON.stringify(createRes);
-		assert.ok(createdText.includes("Wire taskboard"), "create should return created card");
-
-		const listRes = await kanbanTool.execute("call-3", { action: "list", file: orgFile }, undefined, undefined, mockCtx);
-		const listText = listRes?.content?.[0]?.text ?? JSON.stringify(listRes);
-		assert.ok(listText.includes("Wire taskboard"), "list should include newly created card");
-
-		const idMatch = listText.match(/\bid["']?\s*[:=]\s*["']?([^"',\s}]+)/i) ?? createdText.match(/\bid["']?\s*[:=]\s*["']?([^"',\s}]+)/i);
-		const cardId = createRes?.details?.card?.id ?? idMatch?.[1];
-		assert.ok(cardId, "should resolve created card id for move");
-
-		await kanbanTool.execute(
-			"call-4",
-			{ action: "move", cardId, status: "IN-PROGRESS" },
-			undefined,
-			undefined,
-			mockCtx,
-		);
-		const orgContentAfterMove = readFileSync(orgFile, "utf8");
-		assert.ok(
-			orgContentAfterMove.includes("* IN-PROGRESS Wire taskboard"),
-			"org file should reflect moved card",
-		);
-
-		// 3. Verify /apply-preset <name> injects systemPrompt in before_agent_start, and --revert removes it
-		const applyPresetCmd = commands.get("apply-preset");
-		await applyPresetCmd.handler("strict-reviewer", mockCtx);
-
-		const beforeStartHandlers = handlers.get("before_agent_start") ?? [];
-		assert.ok(beforeStartHandlers.length > 0, "before_agent_start handler must exist");
-
-		let injectedPrompt: string | undefined;
-		for (const fn of beforeStartHandlers) {
-			const res = await fn({ prompt: "Review this PR", systemPrompt: "BASE_PROMPT" }, mockCtx);
-			if (res?.systemPrompt) injectedPrompt = res.systemPrompt;
-		}
-		assert.ok(
-			injectedPrompt?.includes("STRICT_REVIEW_SYSTEM_PROMPT_MARKER"),
-			"before_agent_start must inject applied preset systemPrompt",
-		);
-
-		await applyPresetCmd.handler("--revert", mockCtx);
-		let postRevertPrompt: string | undefined;
-		for (const fn of beforeStartHandlers) {
-			const res = await fn({ prompt: "Review this PR", systemPrompt: "BASE_PROMPT" }, mockCtx);
-			if (res?.systemPrompt) postRevertPrompt = res.systemPrompt;
-		}
-		assert.equal(
-			postRevertPrompt,
-			undefined,
-			"before_agent_start must stop injecting systemPrompt after --revert",
-		);
-
-		// 4. Verify @handoff input interception creates a real sibling JSONL file without forwarding raw @handoff
-		const inputHandlers = handlers.get("input") ?? [];
-		assert.ok(inputHandlers.length > 0, "input handler must exist");
-		const beforeFiles = new Set(readdirSync(tempSessionDir));
-		let inputResult: any;
-		for (const fn of inputHandlers) {
-			inputResult = await fn({ text: "@handoff focus on parser tests" }, mockCtx);
-		}
-		assert.equal(inputResult?.action, "handled", "@handoff must be handled without forwarding raw prompt");
-		const afterFiles = readdirSync(tempSessionDir).filter((f) => !beforeFiles.has(f) && f.endsWith(".jsonl"));
-		assert.ok(afterFiles.length >= 1, "@handoff must create a real sibling JSONL file");
-		assert.ok(existsSync(join(tempSessionDir, afterFiles[0]!)));
-
-		// 5. Verify auto-compaction warnings fire for threshold/overflow (and stay quiet on manual /compact)
-		assert.equal(formatAutoCompactionWarning("done", { reason: "manual", tokensBefore: 50_000 }), null);
-		assert.equal(formatAutoCompactionWarning("failed", { reason: "threshold", aborted: true }), null);
-
-		const beforeNotifyCount = notifications.length;
-		for (const fn of handlers.get("session_before_compact") ?? []) {
-			await fn({ reason: "threshold", preparation: { tokensBefore: 182_000 }, willRetry: false }, mockCtx);
-		}
-		assert.equal(notifications.length, beforeNotifyCount + 1);
-		assert.equal(notifications[notifications.length - 1]!.level, "warning");
-		assert.ok(notifications[notifications.length - 1]!.msg.includes("Auto-compacting") && notifications[notifications.length - 1]!.msg.includes("182k tok"));
-
-		for (const fn of handlers.get("session_compact") ?? []) {
-			await fn({ reason: "overflow", compactionEntry: { tokensBefore: 195_000 }, willRetry: true }, mockCtx);
-		}
-		assert.equal(notifications.length, beforeNotifyCount + 2);
-		assert.equal(notifications[notifications.length - 1]!.level, "warning");
-		assert.ok(notifications[notifications.length - 1]!.msg.includes("Auto-compaction occurred") && notifications[notifications.length - 1]!.msg.includes("retrying turn"));
-
-		// Manual /compact must NOT emit an auto-compaction warning
-		for (const fn of handlers.get("session_compact") ?? []) {
-			await fn({ reason: "manual", compactionEntry: { tokensBefore: 90_000 }, willRetry: false }, mockCtx);
-		}
-		assert.equal(notifications.length, beforeNotifyCount + 2);
-
-		// Failed auto-compaction emits error notification
-		for (const fn of handlers.get("session_compact_failed") ?? []) {
-			await fn({ reason: "overflow", aborted: false, errorMessage: "network timeout", willRetry: false }, mockCtx);
-		}
-		assert.equal(notifications.length, beforeNotifyCount + 3);
-		assert.equal(notifications[notifications.length - 1]!.level, "error");
-		assert.ok(notifications[notifications.length - 1]!.msg.includes("Auto-compaction failed") && notifications[notifications.length - 1]!.msg.includes("network timeout"));
-
-		// 6. Verify silent harness compaction context-drop heuristic (e.g. agy ACP truncation)
-		assert.equal(detectHarnessCompactionDrop(30_000, 10_000), null, "Small sessions below 50k must not false-alarm");
-		assert.equal(detectHarnessCompactionDrop(100_000, 85_000), null, "Small <35% fluctuations must not false-alarm");
-		assert.equal(detectHarnessCompactionDrop(180_000, 0), null, "Zero/missing usage must not false-alarm");
-		const dropCheck = detectHarnessCompactionDrop(185_000, 42_000, { provider: "antigravity" });
-		assert.ok(dropCheck && dropCheck.message.includes("antigravity: 185k → 42k tok"));
-
-		let simulatedTokens = 180_000;
-		const prevGetUsage = mockCtx.getContextUsage;
-		mockCtx.getContextUsage = () => ({ tokens: simulatedTokens, contextWindow: 200_000, percent: Math.round((simulatedTokens / 200_000) * 100) });
-
-		// Establish baseline after prior session_compact suppression clears on turn 1
-		const countBeforeDrop = notifications.length;
-		for (const fn of handlers.get("agent_end") ?? []) await fn({}, mockCtx);
-		assert.equal(notifications.length, countBeforeDrop, "First turn after session_compact must not double-warn");
-
-		// Turn 2: silent harness compaction drops 180k -> 45k without session_compact!
-		simulatedTokens = 45_000;
-		for (const fn of handlers.get("agent_end") ?? []) await fn({}, mockCtx);
-		assert.equal(notifications.length, countBeforeDrop + 1, "Sharp unannounced context drop must emit warning");
-		assert.equal(notifications[notifications.length - 1]!.level, "warning");
-		assert.ok(notifications[notifications.length - 1]!.msg.includes("Harness auto-compaction detected"));
-		assert.ok(notifications[notifications.length - 1]!.msg.includes("180k → 45k tok"));
-
-		// Turn 3 grows to 170k, then session_tree (rewind/branch) resets baseline -> Turn 4 at 40k must NOT false-alarm
-		simulatedTokens = 170_000;
-		for (const fn of handlers.get("agent_end") ?? []) await fn({}, mockCtx);
-		for (const fn of handlers.get("session_tree") ?? []) await fn({}, mockCtx);
-		simulatedTokens = 40_000;
-		for (const fn of handlers.get("agent_end") ?? []) await fn({}, mockCtx);
-		assert.equal(notifications.length, countBeforeDrop + 1, "session_tree rewind must reset baseline without false alarm");
-		mockCtx.getContextUsage = prevGetUsage;
-
-		// 7. Verify session_shutdown cleanly tears down without errors
-		for (const fn of handlers.get("session_shutdown") ?? []) {
-			await fn({}, mockCtx);
-		}
-	} finally {
-		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-		rmSync(tempRoot, { recursive: true, force: true });
-	}
+			await emit("session_shutdown", {}, mockCtx);
+		});
+	});
 });
