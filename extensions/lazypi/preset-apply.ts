@@ -547,7 +547,7 @@ export function renderApplyPresetConfirmBox(
 			const noteStr = diff.note ? paint(` (${sanitizeInline(diff.note)})`, PALETTE.accent) : "";
 			lines.push(
 				fitCell(
-					`${paint(key, PALETTE.info, PALETTE.bold)}: ${paint(formatDiffValue(diff.from), PALETTE.inkMuted)} ${g.arrowRight} ${paint(formatDiffValue(diff.to), PALETTE.bold)}${noteStr}`,
+					`${paint(key, PALETTE.inkMuted)}: ${paint(formatDiffValue(diff.from), PALETTE.inkMuted)} ${g.arrowRight} ${paint(formatDiffValue(diff.to), PALETTE.ink)}${noteStr}`,
 					innerW,
 				),
 			);

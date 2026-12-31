@@ -248,6 +248,7 @@ export class ExtensionsManager {
 			}
 
 			const resolved = await pkgManager.resolve(async () => "skip"); let batchStart = Date.now(); for (const res of resolved.skills) {
+				if (!res.enabled && res.metadata.origin === "package") continue;
 				const loaded = loadSkillFileCached(res.path, cwd, agentDir); if (!loaded.cacheHit) {
 					skillsIndexDirty = true; if (Date.now() - batchStart >= 12) {
 						await new Promise<void>((r) => setImmediate(r)); batchStart = Date.now();

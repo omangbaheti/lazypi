@@ -184,6 +184,7 @@ function skillStatsTokens(onCount: number, visCount: number, modelOff: string) {
 export class PresetsModalController {
 	private readonly deps: PresetsModalDeps;
 	private openFlag = false;
+	private applyMode = false;
 	private view: ModalView = "list";
 	private returnCreateCallbacks?: { onSaved?: (preset: SubagentPreset) => void; onCancel?: () => void };
 	private listCursor = 0;
@@ -261,8 +262,15 @@ export class PresetsModalController {
 		this.deps.store.reload();
 		this.openFlag = true;
 		this.view = "list";
+		this.applyMode = false;
 		this.resetTransientState();
 		const arg = initialArg?.trim().toLowerCase() ?? "";
+		if (arg === "--apply" || arg === "apply") {
+			this.applyMode = true;
+			this.listCursor = clampIndex(this.listCursor, this.deps.store.getAll().length);
+			this.listScroll = 0;
+			return;
+		}
 		if (arg === "new" || arg === "add" || arg === "create") return this.startCreateForm();
 		if (arg) {
 			const existing = this.deps.store.getByName(arg);
@@ -628,7 +636,8 @@ export class PresetsModalController {
 		if (!presets.length) { if (isEnter(data)) this.startCreateForm(); return; }
 		if (isNext(data) || ch === "j") this.listCursor = (this.listCursor + 1) % presets.length;
 		else if (isPrev(data) || ch === "k") this.listCursor = (this.listCursor - 1 + presets.length) % presets.length;
-		else if (isEnter(data) || ch === "e") { const sel = presets[this.listCursor]; if (sel) this.startEditForm(sel); }
+		else if (isEnter(data)) { const sel = presets[this.listCursor]; if (sel) { if (this.applyMode && this.deps.onApplyPresetInPlace) this.openApplyConfirm(sel); else this.startEditForm(sel); } }
+		else if (ch === "e") { const sel = presets[this.listCursor]; if (sel) this.startEditForm(sel); }
 		else if (ch === "d" || matchesKey(data, "delete") || matchesKey(data, "backspace") || data === "\x7f") {
 			const sel = presets[this.listCursor];
 			if (sel) this.confirmDeleteName = sel.name;
@@ -917,7 +926,7 @@ export class PresetsModalController {
 		const bodyH = Math.max(4, modalH - 2);
 		const hasApplied = Boolean(this.deps.getAppliedPresetName?.());
 		const [title, rightLabel, lines] = this.view === "list"
-			? ["Subagent Presets", this.deps.onApplyPresetInPlace ? (hasApplied ? "a apply · R revert · n new · d del · Esc" : "a apply · n new · d del · Esc") : "n new · d del · Esc", this.renderListBody(innerW, bodyH, startCol + 1, startRow + 1)]
+			? [this.applyMode ? "Apply Preset" : "Subagent Presets", this.deps.onApplyPresetInPlace ? (this.applyMode ? (hasApplied ? "Enter apply · e edit · R revert · Esc" : "Enter apply · e edit · Esc") : (hasApplied ? "a apply · R revert · n new · d del · Esc" : "a apply · n new · d del · Esc")) : "n new · d del · Esc", this.renderListBody(innerW, bodyH, startCol + 1, startRow + 1)]
 			: this.view === "form"
 				? [this.editingOriginalName ? `Edit Preset · @${this.editingOriginalName}` : "New Preset", "Ctrl+S save · Esc", this.renderFormBody(innerW, bodyH, startCol + 1, startRow + 1)]
 				: [`Preset · ${PICKER_LABELS[this.pickerKind]}`, this.pickerKind === "model" ? "Enter · Esc" : "Space · Enter · Esc", this.renderPickerBody(innerW, bodyH, startCol + 1, startRow + 1, pickerItems, false)];
@@ -931,11 +940,18 @@ export class PresetsModalController {
 		const maxToolbarX = originX + innerW - (countInfo.length + 1);
 		const cur = () => presets[this.listCursor];
 		const btns: Array<[string, string, boolean, () => void]> = [
-			["+ New (n)", PALETTE.success, true, () => this.startCreateForm()],
+			["+ New (n)", PALETTE.ink, false, () => this.startCreateForm()],
 			...(presets.length ? [
-				["Edit (Enter)", PALETTE.info, true, () => { const p = cur(); if (p) this.startEditForm(p); }] as [string, string, boolean, () => void],
-				["Delete (d)", PALETTE.danger, false, () => { const p = cur(); if (p) this.confirmDeleteName = p.name; }] as [string, string, boolean, () => void],
-				...(this.deps.onApplyPresetInPlace ? [["[a] Apply in-place", PALETTE.accent, true, () => { const p = cur(); if (p) this.openApplyConfirm(p); }] as [string, string, boolean, () => void]] : []),
+				...(this.applyMode && this.deps.onApplyPresetInPlace
+					? [
+						["Apply (Enter)", PALETTE.focus, true, () => { const p = cur(); if (p) this.openApplyConfirm(p); }] as [string, string, boolean, () => void],
+						["Edit (e)", PALETTE.inkMuted, false, () => { const p = cur(); if (p) this.startEditForm(p); }] as [string, string, boolean, () => void],
+					]
+					: [
+						["Edit (Enter)", PALETTE.ink, false, () => { const p = cur(); if (p) this.startEditForm(p); }] as [string, string, boolean, () => void],
+					]),
+				["Delete (d)", PALETTE.inkMuted, false, () => { const p = cur(); if (p) this.confirmDeleteName = p.name; }] as [string, string, boolean, () => void],
+				...(!this.applyMode && this.deps.onApplyPresetInPlace ? [["[a] Apply in-place", PALETTE.focus, false, () => { const p = cur(); if (p) this.openApplyConfirm(p); }] as [string, string, boolean, () => void]] : []),
 			] : []),
 		];
 		let bx = originX + 1;
@@ -973,7 +989,7 @@ export class PresetsModalController {
 			const rightMeta = `${p.model || "inherit"} (${p.thinking})${counts.length ? ` · ${counts.join(" ")}` : ""} `;
 			const left = isSel
 				? `  @${p.name} · ${scopeTag}${isApplied ? " [active]" : ""}`
-				: `  ${paint(`@${p.name}`, PALETTE.magenta, PALETTE.bold)} ${paint(`· ${scopeTag}`, PALETTE.inkMuted)}${isApplied ? ` ${paint("[active]", PALETTE.success)}` : ""}`;
+				: `  ${paint(`@${p.name}`, PALETTE.ink)} ${paint(`· ${scopeTag}`, PALETTE.inkMuted)}${isApplied ? ` ${paint("[active]", PALETTE.success)}` : ""}`;
 			const rightFit = truncateToWidth(rightMeta, Math.max(8, innerW - visibleWidth(left) - 2), "…");
 			const line = fillRow(left, isSel ? rightFit : paint(rightFit, PALETTE.inkMuted), innerW);
 			this.hits.add(originX, originY + rows.length, innerW, 1, () => {
@@ -1023,13 +1039,13 @@ export class PresetsModalController {
 
 		const hasProject = this.hasProjectScope();
 		const modelOpt = this.findModelOption(this.draft.model);
-		const nameVal = `${paint("@", PALETTE.magenta, this.draft.name ? PALETTE.bold : "")}${renderInputText(
+		const nameVal = `${paint("@", PALETTE.inkMuted)}${renderInputText(
 			this.draft.name, "slug (e.g. reviewer, fast-scout)", this.formField === "name", this.cursorVisible, PALETTE.ink, true,
 		)}`;
 		const scopeVal = (["project", "global"] as const)
 			.map((sc) => pill(` ${sc} `, this.draft.scope === sc, PALETTE.inkMuted)).join(" ");
 		const modelVal = this.draft.model
-			? paint(this.draft.model, PALETTE.info, PALETTE.bold)
+			? paint(this.draft.model, PALETTE.ink)
 			: paint("(inherit parent model)", PALETTE.inkMuted);
 		const modelHint = modelOpt
 			? `${formatThinkingRange(modelOpt.supportedThinkingLevels)} · Enter pick`

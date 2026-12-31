@@ -3,8 +3,10 @@ import { ExtensionsManager } from "../extensions/lazypi/extensions-manager.ts"; 
 import { PromptInput } from "../extensions/lazypi/prompt-input.ts";
 import {
 	expandSkillTagMentions,
+	extractSkillSubcommandsFromContent,
 	formatPromptForDisplay,
 	formatSkillTagDescription,
+	getSkillSubcommands,
 	parseSkillTagMentions,
 	searchSkillTagSuggestions,
 	stripSkillFrontmatter,
@@ -321,4 +323,113 @@ test("lazypi end-to-end prompt submission & input hook inject multiple hidden/di
 	} finally {
 		cleanupDir(root); cleanupDir(tempAgentDir);
 	}
+});
+
+test("extractSkillSubcommandsFromContent parses markdown command tables, bullets, and skips code fences", async () => {
+	await withTempDir("lazypi-skill-subcmds-parse-", (root) => {
+		const skillDir = join(root, "impeccable");
+		mkdirSync(join(skillDir, "reference"), { recursive: true });
+		writeFileSync(join(skillDir, "reference", "quieter.md"), "# Quieter\nTone down loud elements.\n", "utf8");
+		writeFileSync(join(skillDir, "reference", "distill.md"), "# Distill\nRemove clutter.\n", "utf8");
+		const content = [
+			"---",
+			"name: impeccable",
+			"description: Frontend design skill",
+			"---",
+			"# Impeccable",
+			"",
+			"## Commands",
+			"",
+			"| Command | Description |",
+			"|---------|-------------|",
+			"| `quieter` | [Tone down aggressive designs](reference/quieter.md) |",
+			"| `distill` | [Strip to essence](reference/distill.md) |",
+			"| `escape` | [Bad path](../outside.md) |",
+			"| `web` | [External](https://example.com/a.md) |",
+			"",
+			"```md",
+			"| `ignored` | Inside code fence |",
+			"```",
+			"",
+			"## Actions",
+			"- `polish`: Final pass on spacing and contrast",
+		].join("\n");
+		const subs = extractSkillSubcommandsFromContent(content, skillDir);
+		assert.deepEqual(
+			subs.map((s) => s.name),
+			["quieter", "distill", "escape", "web", "polish"],
+		);
+		assert.equal(subs[0]!.referencePath, join(skillDir, "reference", "quieter.md"));
+		assert.equal(subs[1]!.referencePath, join(skillDir, "reference", "distill.md"));
+		assert.equal(subs[2]!.referencePath, undefined);
+		assert.equal(subs[3]!.referencePath, undefined);
+		assert.equal(subs[4]!.description, "Final pass on spacing and contrast");
+	});
+});
+
+test("@skill subcommands surface in selector and expand/condense cleanly", async () => {
+	await withTempDir("lazypi-skill-subcmds-e2e-", (root) => {
+		const skillDir = join(root, ".pi", "skills", "impeccable");
+		mkdirSync(join(skillDir, "reference"), { recursive: true });
+		const skillPath = join(skillDir, "SKILL.md");
+		writeFileSync(
+			skillPath,
+			[
+				"---",
+				"name: impeccable",
+				"description: Frontend design polish toolkit",
+				"---",
+				"# Impeccable",
+				"## Commands",
+				"| Command | Description |",
+				"|---------|-------------|",
+				"| `quieter` | [Tone down aggressive or loud designs](reference/quieter.md) |",
+				"| `distill` | [Strip to essence and remove complexity](reference/distill.md) |",
+				"| `bolder` | [Amplify safe designs](reference/bolder.md) |",
+			].join("\n"),
+			"utf8",
+		);
+		writeFileSync(join(skillDir, "reference", "quieter.md"), "---\nname: quieter\n---\n# Quieter\nReduce visual noise.\n", "utf8");
+		writeFileSync(join(skillDir, "reference", "distill.md"), "# Distill\nKeep only the essential elements.\n", "utf8");
+		const skills: ManagedSkill[] = [
+			makeSkill({ name: "impeccable", description: "Frontend design polish toolkit", filePath: skillPath, state: "enabled", enabled: true } as any),
+		];
+		assert.equal(getSkillSubcommands(skills[0]!).length, 3);
+
+		const parentHits = searchSkillTagSuggestions(skills, "skill:impeccable", { limit: 10 });
+		assert.equal(parentHits[0]!.value, "@skill:impeccable");
+		assert.ok(parentHits.some((h) => h.value === "@skill:impeccable:quieter"), "expected subcommand quieter under @skill:impeccable");
+		assert.ok(parentHits.some((h) => h.value === "@skill:impeccable:distill"), "expected subcommand distill under @skill:impeccable");
+
+		const colonBaseHits = searchSkillTagSuggestions(skills, "skill:impeccable:", { limit: 10 });
+		assert.equal(colonBaseHits[0]!.value, "@skill:impeccable");
+		assert.ok(colonBaseHits.some((h) => h.value === "@skill:impeccable:quieter"));
+
+		const colonHits = searchSkillTagSuggestions(skills, "skill:impeccable:qui", { limit: 10 });
+		assert.equal(colonHits[0]!.value, "@skill:impeccable:quieter");
+
+		const slashQueryHits = searchSkillTagSuggestions(skills, "skill:impeccable/dis", { limit: 10 });
+		assert.equal(slashQueryHits[0]!.value, "@skill:impeccable:distill");
+
+		const directHits = searchSkillTagSuggestions(skills, "skill:distill", { limit: 10 });
+		assert.equal(directHits[0]!.value, "@skill:impeccable:distill");
+
+		const mentions = parseSkillTagMentions("@skill:impeccable:quieter @skill:impeccable:distill @skill:impeccable/ignored polish hero");
+		assert.deepEqual(
+			mentions.map((m) => ({ name: m.name, subcommand: m.subcommand })),
+			[
+				{ name: "impeccable", subcommand: "quieter" },
+				{ name: "impeccable", subcommand: "distill" },
+			],
+		);
+
+		const expanded = expandSkillTagMentions("@skill:impeccable:quieter @skill:impeccable:distill polish hero", skills);
+		assert.equal(expanded.changed, true);
+		assert.equal(expanded.text.match(/<skill name="impeccable"/g)?.length, 1);
+		assert.ok(expanded.text.includes('<skill_subcommand skill="impeccable" command="quieter"'));
+		assert.ok(expanded.text.includes("Reduce visual noise."));
+		assert.ok(expanded.text.includes('<skill_subcommand skill="impeccable" command="distill"'));
+		assert.ok(expanded.text.includes("Keep only the essential elements."));
+		assert.equal(formatPromptForDisplay(expanded.text), "@skill:impeccable:quieter @skill:impeccable:distill polish hero");
+	});
 });

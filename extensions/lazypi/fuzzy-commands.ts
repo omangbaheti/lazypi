@@ -1,4 +1,4 @@
-import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } from "@earendil-works/pi-tui"; import { LruCache } from "./fs-utils.ts"; import { WorkspaceFileIndex, extractAtTokenBeforeCursor } from "./file-search.ts"; import { scoreFuzzyText } from "./text-utils.ts"; import { isExplicitSkillTagQuery, mergeAtSuggestions, searchSkillTagSuggestions, shouldSearchSkillsForAtQuery } from "./skill-tags.ts"; import { searchHandoffSuggestions } from "./handoff.ts"; import { isExplicitThreadTagQuery, searchThreadTagSuggestions, shouldSearchThreadsForAtQuery } from "./thread-tags.ts"; import type { Checkpoint, FuzzyCommandSuggestion, ManagedSkill, SubagentPreset, ThreadNode } from "./types.ts";
+import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } from "@earendil-works/pi-tui"; import { LruCache } from "./fs-utils.ts"; import { WorkspaceFileIndex, extractAtTokenBeforeCursor } from "./file-search.ts"; import { scoreFuzzyText } from "./text-utils.ts"; import { getSkillSubcommands, isExplicitSkillTagQuery, mergeAtSuggestions, searchSkillTagSuggestions, shouldSearchSkillsForAtQuery } from "./skill-tags.ts"; import { searchHandoffSuggestions } from "./handoff.ts"; import { isExplicitThreadTagQuery, searchThreadTagSuggestions, shouldSearchThreadsForAtQuery } from "./thread-tags.ts"; import type { Checkpoint, FuzzyCommandSuggestion, ManagedSkill, SubagentPreset, ThreadNode } from "./types.ts";
 
 export interface ModelCandidate {
 	provider: string; id: string; name?: string;
@@ -15,7 +15,7 @@ export interface FuzzyCommandSource {
 }
 
 export const LAZYPI_SUBCOMMANDS: ReadonlyArray<{ name: string; description: string }> = [
-	{ name: "zen", description: "Toggle Zen mode (collapse sidebar to open-tui)" }, { name: "context", description: "Inspect context usage treemap in [4] Output" }, { name: "raw", description: "View full untruncated raw transcript" }, { name: "new", description: "Create a fresh parallel Pi thread (optional --worktree [name])" }, { name: "threads", description: "Focus [1] Threads tree (Active & History)" }, { name: "herdr-setup", description: "Hide Herdr sidebar & configure unified LazyPi keybinds" }, { name: "fork", description: "Fork active checkpoint into a parallel Pi session" }, { name: "forks", description: "Open Forks tree tab in [2] Checkpoints" }, { name: "checkpoints", description: "Focus [2] Checkpoints panel" }, { name: "off", description: "Disable LazyPi overlay and show native Pi TUI" }, { name: "on", description: "Re-enable LazyPi overlay" }, { name: "skills", description: "Focus Skills panel" }, { name: "plugins", description: "Focus Plugins panel" }, { name: "presets", description: "Open Subagent Presets configuration modal" }, { name: "mcp", description: "Focus MCP servers & tools panel" }, { name: "reload", description: "Refresh skills, plugins, and checkpoints" }, { name: "review", description: "Open Review view for diffs and PR inspection" }, { name: "kanban", description: "Open Kanban taskboard view" }, { name: "btw", description: "Open side-question (btw) view" }, { name: "handoff", description: "Handoff current thread to a fresh sibling session" }, { name: "quota", description: "Inspect model quota and usage limits" }, { name: "apply-preset", description: "Apply a subagent preset to the active session" }, { name: "emacs", description: "Open Emacs integration and keybindings" }, { name: "views", description: "Switch or list LazyPi views" },
+	{ name: "zen", description: "Toggle Zen mode (collapse sidebar to open-tui)" }, { name: "context", description: "Inspect context usage treemap in [4] Output" }, { name: "raw", description: "View full untruncated raw transcript" }, { name: "new", description: "Create a fresh parallel Pi thread (optional --worktree [name])" }, { name: "threads", description: "Focus [1] Threads tree (Active & History)" }, { name: "herdr-setup", description: "Hide Herdr sidebar & configure unified LazyPi keybinds" }, { name: "fork", description: "Fork active checkpoint into a parallel Pi session" }, { name: "forks", description: "Open Forks tree tab in [2] Checkpoints" }, { name: "checkpoints", description: "Focus [2] Checkpoints panel" }, { name: "off", description: "Disable LazyPi overlay and show native Pi TUI" }, { name: "on", description: "Re-enable LazyPi overlay" }, { name: "skills", description: "Focus Skills panel" }, { name: "plugins", description: "Focus Plugins panel" }, { name: "presets", description: "Open Subagent Presets configuration modal" }, { name: "mcp", description: "Focus MCP servers & tools panel" }, { name: "reload", description: "Refresh skills, plugins, and checkpoints" }, { name: "review", description: "Open Review view for diffs and PR inspection" }, { name: "kanban", description: "Open Kanban taskboard view" }, { name: "btw", description: "Open side-question (btw) view" }, { name: "handoff", description: "Handoff current thread to a fresh sibling session" }, { name: "quota", description: "Inspect model quota and usage limits" }, { name: "apply-preset", description: "Apply a subagent preset to the active session" }, { name: "views", description: "Switch or list LazyPi views" },
 ];
 
 const BUILTIN_SLASH_COMMANDS: Array<{ name: string; description: string }> = [
@@ -357,6 +357,25 @@ export class FuzzyCommandEngine {
 			push(`/thinking ${level}`, `/thinking ${level}`, `Set thinking level to ${level}`, "thinking", `thinking ${level}`, `thinking ${level} reasoning`);
 		}
 
+		const presets = this.source.getPresets?.() ?? [];
+		for (const preset of presets) {
+			const desc = `Apply preset in-place · ${this.describePreset(preset)}`;
+			push(`/apply-preset ${preset.name}`, `/apply-preset ${preset.name}`, desc, "preset", `apply-preset ${preset.name}`, `apply-preset preset-apply ${preset.name} ${preset.model} ${preset.thinking} ${preset.skills.join(" ")}`);
+		}
+		push("/apply-preset --revert", "/apply-preset --revert", "Revert active applied preset to original session state", "preset", "apply-preset --revert", "apply-preset revert restore baseline preset");
+
+		const skills = this.source.getSkills?.() ?? [];
+		for (const skill of skills) {
+			const baseValue = `/skill:${skill.name}`;
+			const baseDesc = (skill.description ?? "skill").replace(/\s+/g, " ").trim() || "skill";
+			push(baseValue, baseValue, baseDesc, "skill", skill.name, `skill:${skill.name} ${skill.name} ${baseDesc}`);
+			const subs = getSkillSubcommands(skill);
+			for (const sub of subs) {
+				const fullValue = `/skill:${skill.name} ${sub.name}`;
+				push(fullValue, fullValue, `${skill.name} › ${sub.description}`, "skill", `${skill.name} ${sub.name}`, `skill:${skill.name} ${skill.name} ${sub.name} ${sub.description}`);
+			}
+		}
+
 		return { entries, baseCommandNames, commandLookup };
 	}
 
@@ -417,8 +436,8 @@ export class FuzzyCommandEngine {
 
 		const exactSlash = `/${cleanQuery}`; const subcommandPrefix = `/${cleanQuery} `; const scored: FuzzyCommandSuggestion[] = []; for (const entry of entries) {
 			const score = scoreTokens(tokens, entry); if (score !== null) {
-				const valueLower = entry.value.toLowerCase(); const exactBonus = valueLower === exactSlash ? -500 : 0; const subGroupBonus = valueLower.startsWith(subcommandPrefix) ? -30 : 0; scored.push({
-					value: entry.value, label: entry.label, description: entry.description, kind: entry.kind, score: score + exactBonus + subGroupBonus, ...(entry.trailingSpace ? { trailingSpace: true } : {}),
+				const valueLower = entry.value.toLowerCase(); const exactBonus = valueLower === exactSlash ? -500 : 0; const subGroupBonus = valueLower.startsWith(subcommandPrefix) ? -30 : 0; const nsPrefixBonus = cleanQuery.includes(":") && valueLower.startsWith(exactSlash) ? -80 : 0; const baseSkillBonus = entry.kind === "skill" && !valueLower.includes(" ") ? -50 : 0; scored.push({
+					value: entry.value, label: entry.label, description: entry.description, kind: entry.kind, score: score + exactBonus + subGroupBonus + nsPrefixBonus + baseSkillBonus, ...(entry.trailingSpace ? { trailingSpace: true } : {}),
 				});
 			}
 		}
@@ -445,26 +464,26 @@ export class FuzzyCommandEngine {
 		const cwd = this.source.getCwd?.(); if (!cwd) return []; return this.fileIndex.search(cwd, rawQuery, options);
 	}
 
+	private describePreset(p: SubagentPreset): string {
+		const modelDisp = p.model || "inherit"; const extras: string[] = []; if (p.skills.length > 0) {
+			extras.push(`${p.skills.length} skill${p.skills.length === 1 ? "" : "s"}`);
+		}
+		if (p.tools.length > 0) {
+			extras.push(`${p.tools.length} tool${p.tools.length === 1 ? "" : "s"}`);
+		}
+		if (p.mcpServers.length > 0) {
+			extras.push(`${p.mcpServers.length} mcp`);
+		}
+		return `${modelDisp} (${p.thinking})${extras.length > 0 ? ` · ${extras.join(", ")}` : ""}`;
+	}
+
 	searchPresets(rawQuery: string, limit = 10): FuzzyCommandSuggestion[] {
 		const presets = this.source.getPresets?.() ?? []; if (presets.length === 0) return []; const clean = rawQuery.trim().toLowerCase();
-
-		const describePreset = (p: SubagentPreset): string => {
-			const modelDisp = p.model || "inherit"; const extras: string[] = []; if (p.skills.length > 0) {
-				extras.push(`${p.skills.length} skill${p.skills.length === 1 ? "" : "s"}`);
-			}
-			if (p.tools.length > 0) {
-				extras.push(`${p.tools.length} tool${p.tools.length === 1 ? "" : "s"}`);
-			}
-			if (p.mcpServers.length > 0) {
-				extras.push(`${p.mcpServers.length} mcp`);
-			}
-			return `${modelDisp} (${p.thinking})${extras.length > 0 ? ` · ${extras.join(", ")}` : ""}`;
-		};
 
 		if (!clean) {
 			return presets
 				.slice(0, limit)
-				.map((p, i) => ({ value: `@${p.name}`, label: `@${p.name}`, description: describePreset(p), kind: "preset" as const, score: i }));
+				.map((p, i) => ({ value: `@${p.name}`, label: `@${p.name}`, description: this.describePreset(p), kind: "preset" as const, score: i }));
 		}
 
 		const scored: FuzzyCommandSuggestion[] = []; for (const p of presets) {
@@ -491,7 +510,7 @@ export class FuzzyCommandEngine {
 			}
 
 			if (best !== null) {
-				scored.push({ value: `@${p.name}`, label: `@${p.name}`, description: describePreset(p), kind: "preset", score: best });
+				scored.push({ value: `@${p.name}`, label: `@${p.name}`, description: this.describePreset(p), kind: "preset", score: best });
 			}
 		}
 
@@ -527,6 +546,10 @@ export class FuzzyCommandEngine {
 
 		if (!isQuoted && isExplicitThreadTagQuery(query)) {
 			return this.searchThreads(query, limit);
+		}
+
+		if (!isQuoted && /^preset:/i.test(query)) {
+			return this.searchPresets(query.slice("preset:".length), limit);
 		}
 
 		if (!isQuoted && /^handoff:/i.test(query)) {

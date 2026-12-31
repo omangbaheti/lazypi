@@ -293,14 +293,14 @@ test("discovers sub-commands via public getSuggestions() even when another exten
 });
 
 test("all new LAZYPI_SUBCOMMANDS appear when typing /lazypi <subcmd>", () => {
-	const newSubcommands = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "emacs", "views"]; const engine = makeEngine();
+	const newSubcommands = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "views"]; const engine = makeEngine();
 	for (const sub of newSubcommands) {
 		assert.ok(engine.searchSlash(`/lazypi ${sub}`, 20).some((r) => r.value === `/lazypi ${sub}`), `expected /lazypi ${sub} to appear in slash suggestions`);
 	}
 });
 
 test("top-level taskboard slash commands are discoverable when registered in source.getCommands()", () => {
-	const topLevelCommands = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "emacs", "views"];
+	const topLevelCommands = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "views"];
 	const engine = makeEngine({
 		commands: topLevelCommands.map((name) => ({ name, description: `Open ${name}`, source: "extension" })) as any,
 		models: [],
@@ -309,4 +309,78 @@ test("top-level taskboard slash commands are discoverable when registered in sou
 	for (const name of topLevelCommands) {
 		assert.ok(engine.searchSlash(`/${name}`, 20).some((r) => r.value === `/${name}`), `expected /${name} to be discoverable`);
 	}
+});
+
+test("/apply-preset, @preset:, and /skill:<name> subcommands appear in command selector", async () => {
+	await withTempDir("lazypi-fuzzy-preset-skill-", (root) => {
+		const skillPath = join(root, "SKILL.md");
+		writeFileSync(
+			skillPath,
+			[
+				"---",
+				"name: impeccable",
+				"description: Frontend polish toolkit",
+				"---",
+				"## Commands",
+				"| Command | Description |",
+				"|---------|-------------|",
+				"| `quieter` | Tone down loud designs |",
+				"| `distill` | Strip unnecessary complexity |",
+			].join("\n"),
+			"utf8",
+		);
+		const presets = [
+			{ name: "fast", model: "antigravity/gemini-4-carbon", thinking: "low", skills: [], visibleSkills: [], tools: [], mcpServers: [], scope: "global" },
+			{ name: "deep-review", model: "antigravity/claude-opus-5-5", thinking: "high", skills: ["impeccable"], visibleSkills: [], tools: ["read"], mcpServers: ["doop"], scope: "project" },
+		];
+		const skills = [
+			{ name: "impeccable", description: "Frontend polish toolkit", filePath: skillPath, state: "enabled", enabled: true },
+		];
+		const engine = new FuzzyCommandEngine({
+			getCommands: () => [
+				{ name: "apply-preset", description: "Apply preset", source: "extension" },
+				{ name: "skill:impeccable", description: "Frontend polish toolkit", source: "skill" },
+			] as any,
+			getModels: () => [],
+			getCheckpoints: () => [],
+			getPresets: () => presets as any,
+			getSkills: () => skills as any,
+		} as any);
+
+		const applyAll = engine.searchSlash("/apply-preset ", 20);
+		assert.ok(applyAll.some((r) => r.value === "/apply-preset fast"));
+		assert.ok(applyAll.some((r) => r.value === "/apply-preset deep-review"));
+		assert.ok(applyAll.some((r) => r.value === "/apply-preset --revert"));
+
+		const applyFast = engine.searchSlash("/apply-preset fa", 10);
+		assert.equal(applyFast[0]!.value, "/apply-preset fast");
+
+		const atPreset = engine.searchAtReferences("@preset:deep", 10);
+		assert.equal(atPreset[0]!.value, "@deep-review");
+
+		const skillPrefix = engine.searchSlash("/skill:impec", 20);
+		assert.equal(skillPrefix[0]!.value, "/skill:impeccable");
+		assert.ok(skillPrefix.some((r) => r.value === "/skill:impeccable quieter"));
+		assert.ok(skillPrefix.some((r) => r.value === "/skill:impeccable distill"));
+
+		const skillRoot = engine.searchSlash("/skill:", 20);
+		assert.equal(skillRoot[0]!.value, "/skill:impeccable");
+
+		const skillAll = engine.searchSlash("/skill:impeccable", 20);
+		assert.equal(skillAll[0]!.value, "/skill:impeccable");
+		assert.ok(skillAll.some((r) => r.value === "/skill:impeccable quieter"));
+		assert.ok(skillAll.some((r) => r.value === "/skill:impeccable distill"));
+
+		const skillSub = engine.searchSlash("/skill:impeccable qui", 10);
+		assert.equal(skillSub[0]!.value, "/skill:impeccable quieter");
+
+		const skillsOnlyEngine = new FuzzyCommandEngine({
+			getCommands: () => [],
+			getModels: () => [],
+			getCheckpoints: () => [],
+			getSkills: () => skills as any,
+		} as any);
+		const fromSkillsOnly = skillsOnlyEngine.searchSlash("/skill:impec", 10);
+		assert.equal(fromSkillsOnly[0]!.value, "/skill:impeccable");
+	});
 });
