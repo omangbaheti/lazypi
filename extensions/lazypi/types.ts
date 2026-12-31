@@ -47,9 +47,19 @@ export interface FileDiffRecord {
 	added: number; removed: number; lines: DiffHunkLine[];
 }
 
+export interface CodemodeChildCall {
+	id?: string;
+	name: string;
+	target: string;
+	status: "running" | "ok" | "error" | "cancelled";
+	durationMs?: number;
+	error?: string;
+}
+
 export interface ToolCallRecord {
 	id: string; name: string; target: string; status: "running" | "ok" | "error" | "cancelled";
 	summary: string; output: string; startedAt: number; durationMs?: number; expanded: boolean; args?: Record<string, unknown>;
+	children?: CodemodeChildCall[];
 	version?: number;
 }
 

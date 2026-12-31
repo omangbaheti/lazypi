@@ -1,4 +1,7 @@
 import assert from "node:assert/strict"; import { writeFileSync } from "node:fs"; import { join } from "node:path"; import test from "node:test";
+import { TranscriptMarkdownRenderer } from "../extensions/lazypi/markdown.ts";
+import { buildToolsLines, TranscriptSectionCache, type TranscriptLine } from "../extensions/lazypi/transcript-renderer.ts";
+import { stripAnsi } from "./test-helpers.ts";
 import {
 	CHECKPOINT_DIFF_ENTRY_TYPE,
 	CHECKPOINT_ENTRY_TYPE,
@@ -195,4 +198,123 @@ test("subagent and sibling completion pings create checkpoints with persisted sn
 		assert.equal(childDiffs.length, 1);
 		assert.equal(childDiffs[0]!.path, "src/from-child.ts");
 	});
+});
+
+test("codemode child calls are extracted across live updates/reload and rendered as a tree in Transcript, Tools, and Raw", () => {
+	const store = new CheckpointStore();
+	const ckpt = store.onUserPrompt("Run batch tools");
+	store.onToolStart("cm1", "codemode", { code: "await Promise.all([tools.read(...), tools.edit(...), tools.bash(...)])" });
+	store.onToolUpdate("cm1", "codemode", {
+		content: [],
+		details: { calls: [{ id: "cm1/1", name: "read", args: JSON.stringify({ path: "src/a.ts" }), status: "running" }] },
+	});
+	assert.equal(ckpt.tools[0]!.children?.length, 1);
+	assert.equal(ckpt.tools[0]!.children![0]!.status, "running");
+
+	const finalDetails = {
+		calls: [
+			{ id: "cm1/1", name: "read", args: JSON.stringify({ path: "src/a.ts" }), status: "ok", durationMs: 42 },
+			{ id: "cm1/2", name: "edit", args: '{"path":"src/b.ts","oldText":"...truncated', status: "ok", durationMs: 18 },
+			{ id: "cm1/3", name: "bash", args: JSON.stringify({ command: "npm test" }), status: "error", durationMs: 127, error: "exit 1" },
+		],
+	};
+	store.onToolEnd("cm1", "codemode", { content: [{ type: "text", text: "Script completed\nOutput:\nok" }], details: finalDetails }, false);
+	store.onAgentEnd();
+	assert.equal(ckpt.tools[0]!.children?.length, 3);
+	assert.deepEqual(ckpt.tools[0]!.children!.map((c) => [c.name, c.target, c.status]), [
+		["read", "src/a.ts", "ok"],
+		["edit", "src/b.ts", "ok"],
+		["bash", "npm test", "error"],
+	]);
+
+	const md = new TranscriptMarkdownRenderer();
+	const cache = new TranscriptSectionCache();
+	const trOut: TranscriptLine[] = [];
+	cache.buildFullTranscriptLines(store.getAll(), ckpt.id, 90, md, trOut);
+	const trPlain = stripAnsi(trOut.map((l) => l.line).join("\n"));
+	assert.ok(trPlain.includes("3 calls · 1 err"));
+	assert.ok(trPlain.includes("├─ read src/a.ts"));
+	assert.ok(trPlain.includes("├─ edit src/b.ts"));
+	assert.ok(trPlain.includes("└─ ✗ bash npm test"));
+
+	store.toggleToolExpanded(ckpt.id, 0);
+	const trExpOut: TranscriptLine[] = [];
+	cache.buildFullTranscriptLines(store.getAll(), ckpt.id, 90, md, trExpOut);
+	const trExpPlain = stripAnsi(trExpOut.map((l) => l.line).join("\n"));
+	assert.ok(trExpPlain.includes("calls (3)") && trExpPlain.includes("├─ read src/a.ts") && trExpPlain.includes("└─ ✗ bash npm test"));
+
+	const rawOut: TranscriptLine[] = [];
+	cache.buildRawTranscriptLines(store.getAll(), ckpt.id, 90, md, rawOut);
+	const rawPlain = stripAnsi(rawOut.map((l) => l.line).join("\n"));
+	assert.ok(rawPlain.includes("calls (3):") && rawPlain.includes("├─") && rawPlain.includes("read src/a.ts"));
+
+	const toolsOut: TranscriptLine[] = [];
+	buildToolsLines(ckpt, 90, toolsOut);
+	const toolsPlain = stripAnsi(toolsOut.map((l) => l.line).join("\n"));
+	assert.ok(toolsPlain.includes("├─ read src/a.ts") && toolsPlain.includes("└─ ✗ bash npm test"));
+
+	const reloaded = new CheckpointStore();
+	reloaded.loadFromSessionEntries([
+		{ type: "message", id: "u1", timestamp: 1000, message: { role: "user", content: "Run batch tools" } },
+		{ type: "message", id: "a1", timestamp: 1001, message: { role: "assistant", content: [{ type: "toolCall", id: "cm1", name: "codemode", arguments: { code: "tools.read(...)" } }] } },
+		{ type: "message", id: "r1", timestamp: 1002, message: { role: "toolResult", toolCallId: "cm1", toolName: "codemode", content: [{ type: "text", text: "ok" }], details: finalDetails } },
+	]);
+	assert.equal(reloaded.getLatest()!.tools[0]!.children?.length, 3);
+});
+
+test("nested tool_execution_* events under codemode do not duplicate as separate top-level tool calls or diffs", () => {
+	const store = new CheckpointStore();
+	const ckpt = store.onUserPrompt("Inspect and edit via codemode");
+	store.onToolStart("cm-live", "codemode", { code: "Promise.all([...])" });
+	store.onToolStart("cm-live/1", "read", { path: "src/a.ts" }, "cm-live");
+	store.onToolStart("cm-live/2", "edit", { path: "src/b.ts", oldText: "a", newText: "b" }, "cm-live");
+	store.onToolStart("cm-live/2/1", "bash", { command: "echo nested" }, "cm-live/2");
+	assert.equal(ckpt.tools.length, 1);
+	assert.equal(ckpt.tools[0]!.children?.length, 3);
+	assert.equal(ckpt.timeline?.filter((e) => e.kind === "tool").length, 1);
+
+	store.onToolUpdate("cm-live/1", "read", { content: [{ type: "text", text: "partial" }] }, "cm-live");
+	store.onToolEnd("cm-live/1", "read", { content: [{ type: "text", text: "file body" }] }, false, "cm-live");
+	store.onToolEnd("cm-live/2/1", "bash", { content: [{ type: "text", text: "nested" }] }, false, "cm-live/2");
+	store.onToolEnd(
+		"cm-live/2",
+		"edit",
+		{ content: [{ type: "text", text: "edited" }], details: { diff: "@@ -1,1 +1,1 @@\n-a\n+b" } },
+		false,
+		"cm-live",
+	);
+	assert.equal(ckpt.tools.length, 1);
+	assert.equal(ckpt.diffs.length, 1);
+	assert.equal(ckpt.diffs[0]!.added, 1);
+	assert.equal(ckpt.diffs[0]!.removed, 1);
+
+	store.onToolEnd(
+		"cm-live",
+		"codemode",
+		{
+			content: [{ type: "text", text: "Script completed\nOutput:\nok" }],
+			details: {
+				calls: [
+					{ id: "cm-live/1", name: "read", args: '{"path":"src/a.ts"}', status: "ok", durationMs: 12 },
+					{ id: "cm-live/2", name: "edit", args: '{"path":"src/b.ts","oldText":"a","newText":"b"}', status: "ok", durationMs: 25 },
+				],
+			},
+		},
+		false,
+	);
+	store.onAgentEnd();
+
+	assert.equal(ckpt.tools.length, 1);
+	assert.equal(ckpt.timeline?.filter((e) => e.kind === "tool").length, 1);
+	assert.equal(ckpt.diffs.length, 1);
+	assert.equal(ckpt.diffs[0]!.added, 1);
+	assert.equal(ckpt.diffs[0]!.removed, 1);
+
+	const md = new TranscriptMarkdownRenderer();
+	const cache = new TranscriptSectionCache();
+	const trOut: TranscriptLine[] = [];
+	cache.buildFullTranscriptLines(store.getAll(), ckpt.id, 90, md, trOut);
+	const trPlain = stripAnsi(trOut.map((l) => l.line).join("\n"));
+	assert.equal((trPlain.match(/read src\/a\.ts/g) ?? []).length, 1);
+	assert.equal((trPlain.match(/edit src\/b\.ts/g) ?? []).length, 1);
 });

@@ -19,7 +19,7 @@ import {
 import { formatPromptForDisplay } from "./skill-tags.ts";
 import { getGlyphs } from "./terminal.ts";
 import { hashDualFnv1a } from "./text-utils.ts";
-import type { Checkpoint, DiffHunkLine, FileDiffRecord, ToolCallRecord } from "./types.ts";
+import type { Checkpoint, CodemodeChildCall, DiffHunkLine, FileDiffRecord, ToolCallRecord } from "./types.ts";
 
 export interface TranscriptLine {
 	line: string;
@@ -197,6 +197,10 @@ function fingerprintCheckpoint(ckpt: Checkpoint, width: number, glyphSig: string
 	mixN(ckpt.tools.length);
 	for (const t of ckpt.tools) {
 		mixAll(t.id, t.name, t.target, t.status, t.summary, t.durationMs, raw ? true : t.expanded);
+		if (t.children?.length) {
+			mixN(t.children.length);
+			for (const c of t.children) mixAll(c.name, c.target, c.status, c.durationMs, c.error);
+		}
 		if (raw || t.expanded) {
 			mixS(t.output);
 			mixAny(t.args);
@@ -221,6 +225,13 @@ function formatCompactToolRightMeta(tool: ToolCallRecord, maxSummaryChars = 26):
 	const cleaned = rawSummary.replace(/\s*·\s*\d+(?:\.\d+)?m?s$/i, "").trim();
 	const color = tool.status === "error" ? PALETTE.danger : PALETTE.inkMuted;
 	const lowerName = tool.name.toLowerCase();
+	if (tool.children?.length) {
+		const errCount = tool.children.filter((c) => c.status === "error").length;
+		const baseLbl = `${tool.children.length} ${tool.children.length === 1 ? "call" : "calls"}`;
+		const errPart = errCount > 0 ? paint(` · ${errCount} err`, PALETTE.danger) : "";
+		const durPart = durCompact ? paint(` · ${durCompact}`, PALETTE.inkMuted) : "";
+		return `${paint(baseLbl, PALETTE.inkMuted)}${errPart}${durPart}`;
+	}
 	if (tool.status === "ok" && (lowerName === "read" || lowerName === "read_file") && tool.output && !cleaned.startsWith("[")) {
 		const trimmedOut = tool.output.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
 		const lc = trimmedOut ? trimmedOut.split("\n").length : 0;
@@ -273,7 +284,7 @@ function appendCappedLines(
 
 function appendPromptLines(lines: TranscriptLine[], prompt: string, width: number, checkpointId: string, maxLines?: number): void {
 	const wrapped = wrapPlain(prompt, Math.max(10, width - 4));
-	const chevron = paint(`${getGlyphs().promptChevron} `, PALETTE.accent, PALETTE.bold);
+	const chevron = paint(`${getGlyphs().promptChevron} `, PALETTE.focus);
 	const limit = maxLines !== undefined ? Math.min(maxLines, wrapped.length) : wrapped.length;
 	for (let i = 0; i < limit; i++) {
 		lines.push({ line: `  ${i === 0 ? chevron : "  "}${paint(wrapped[i] ?? "", PALETTE.info, PALETTE.bold)}`, checkpointId });
@@ -380,10 +391,52 @@ function getToolsExpandedSig(tools: readonly ToolCallRecord[]): string {
 	return sig;
 }
 
+function appendCodemodeChildTreeLines(
+	out: TranscriptLine[],
+	children: readonly CodemodeChildCall[],
+	opts: {
+		prefix: string;
+		width: number;
+		maxVisible?: number;
+		showCheck?: boolean;
+		meta: Omit<TranscriptLine, "line">;
+	},
+): void {
+	const g = getGlyphs();
+	const shown = opts.maxVisible !== undefined ? Math.min(opts.maxVisible, children.length) : children.length;
+	const hidden = children.length - shown;
+	for (let i = 0; i < shown; i++) {
+		const child = children[i]!;
+		const isLast = i === shown - 1 && hidden === 0;
+		const branch = paint(isLast ? "└─" : "├─", PALETTE.border);
+		const isAsk = isAskUserQuestionTool(child.name);
+		const isSub = child.name === "subagent" || child.name === "subagent_resume";
+		const nameColor = isAsk ? PALETTE.accent : isSub ? PALETTE.magenta : PALETTE.info;
+		const statusColor = getToolStatusColor(child.status);
+		const statusGlyph = child.status === "error" ? g.cross : child.status === "cancelled" ? "○" : child.status === "running" ? g.diamond : opts.showCheck ? g.check : "";
+		const statusPart = statusGlyph ? `${paint(statusGlyph, statusColor)} ` : "";
+		const dur = formatDurationCompact(child.durationMs);
+		let right = "";
+		if (child.status === "error") right = paint(dur ? `err · ${dur}` : "err", PALETTE.danger);
+		else if (child.status === "cancelled") right = paint(dur ? `cancelled · ${dur}` : "cancelled", PALETTE.inkMuted);
+		else if (child.status === "running") right = paint("running…", PALETTE.accent);
+		else if (dur) right = paint(dur, PALETTE.inkMuted);
+		const left = `${opts.prefix}${branch} ${statusPart}${paint(isAsk ? "Ask" : child.name, nameColor)}${child.target ? ` ${paint(child.target, PALETTE.inkSecondary)}` : ""}`;
+		out.push({ line: fillRow(left, right ? `${right}  ` : "", opts.width), ...opts.meta });
+	}
+	if (hidden > 0) {
+		out.push({
+			line: `${opts.prefix}${paint("└─", PALETTE.border)} ${paint(`… +${hidden} more ${hidden === 1 ? "call" : "calls"} (Space to expand)`, PALETTE.inkMuted, PALETTE.italic)}`,
+			...opts.meta,
+		});
+	}
+}
+
 function fingerprintToolBlock(tool: ToolCallRecord, toolIdx: number, glyphSig: string): string {
 	if (tool.version !== undefined) return `v:${tool.version}:${tool.expanded ? 1 : 0}:${toolIdx}:${glyphSig}`;
 	const argsSig = tool.args ? hashDualFnv1a(serializeToolArgs(tool.args)) : "";
-	return `h:${tool.status}:${tool.expanded ? 1 : 0}:${tool.durationMs ?? ""}:${toolIdx}:${hashDualFnv1a(tool.target)}:${hashDualFnv1a(tool.summary)}:${tool.output.length}:${hashDualFnv1a(tool.output)}:${argsSig}:${glyphSig}`;
+	const childSig = tool.children?.length ? hashDualFnv1a(tool.children.map((c) => `${c.name}:${c.target}:${c.status}:${c.durationMs ?? ""}`).join("\n")) : "";
+	return `h:${tool.status}:${tool.expanded ? 1 : 0}:${tool.durationMs ?? ""}:${toolIdx}:${hashDualFnv1a(tool.target)}:${hashDualFnv1a(tool.summary)}:${tool.output.length}:${hashDualFnv1a(tool.output)}:${argsSig}:${childSig}:${glyphSig}`;
 }
 
 const toolsLinesCache = new LruCache<string, CachedSection>(32, 2 * 1024 * 1024, (e) => e.bytes);
@@ -564,7 +617,7 @@ export class TranscriptSectionCache {
 		}
 		const g = getGlyphs();
 		const glyph = ckpt.pinned ? `${g.star} ` : ckpt.streaming ? `${g.diamond} ` : "";
-		const idPaint = paint(`${glyph}${ckpt.id}`, isCurrent ? PALETTE.accent : PALETTE.info, PALETTE.bold);
+		const idPaint = paint(`${glyph}${ckpt.id}`, isCurrent ? PALETTE.ink : PALETTE.inkMuted, isCurrent ? PALETTE.bold : "");
 		const metaParts: string[] = [];
 		if (dAdd > 0 || dDel > 0) metaParts.push(`${paint(`+${dAdd}`, PALETTE.success)} ${paint(`-${dDel}`, PALETTE.danger)}`);
 		if (ckpt.diffs.length > 0) metaParts.push(paint(`${ckpt.diffs.length} ${ckpt.diffs.length === 1 ? "file" : "files"}`, PALETTE.inkMuted));
@@ -651,13 +704,17 @@ export class TranscriptSectionCache {
 			if (prevBlockKind !== "none" && !(prevBlockKind === "tool-collapsed" && !tool.expanded)) push("");
 			if (!tool.expanded) {
 				const statusGlyph = tool.status === "error" ? g.cross : tool.status === "cancelled" ? "○" : tool.status === "running" ? g.diamond : "";
-				const statusPart = statusGlyph ? `${paint(statusGlyph, getToolStatusColor(tool.status), PALETTE.bold)} ` : "";
+				const statusPart = statusGlyph ? `${paint(statusGlyph, getToolStatusColor(tool.status))} ` : "";
 				const caret = paint(g.caretRight, PALETTE.inkMuted);
 				const { displayName, nameColor, cleanTarget } = getToolDisplayMeta(tool, true);
+				const toggleMeta = { checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true };
 				lines.push({
-					line: fillRow(`  ${caret} ${statusPart}${paint(displayName, nameColor, PALETTE.bold)}${cleanTarget ? ` ${paint(cleanTarget, PALETTE.ink)}` : ""}`, `${formatCompactToolRightMeta(tool, maxRightSummaryChars)}  `, width),
-					checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: true,
+					line: fillRow(`  ${caret} ${statusPart}${paint(displayName, nameColor)}${cleanTarget ? ` ${paint(cleanTarget, PALETTE.ink)}` : ""}`, `${formatCompactToolRightMeta(tool, maxRightSummaryChars)}  `, width),
+					...toggleMeta,
 				});
+				if (tool.children?.length) {
+					appendCodemodeChildTreeLines(lines, tool.children, { prefix: "    ", width, maxVisible: 12, showCheck: false, meta: toggleMeta });
+				}
 				prevBlockKind = "tool-collapsed";
 				return;
 			}
@@ -682,6 +739,11 @@ export class TranscriptSectionCache {
 			const rail = paint("│", rc);
 			const tee = paint("├─", rc);
 			const meta = { checkpointId: ckpt.id, toolIndex: toolIdx, toolToggleRow: false };
+			if (tool.children?.length) {
+				toolLines.push({ line: `    ${tee} ${paint(`calls (${tool.children.length})`, PALETTE.info, PALETTE.dim)}`, ...meta });
+				appendCodemodeChildTreeLines(toolLines, tool.children, { prefix: `    ${rail}  `, width, showCheck: false, meta });
+				toolLines.push({ line: `    ${rail}`, ...meta });
+			}
 			const argsJson = serializeToolArgs(tool.args);
 			if (argsJson) {
 				toolLines.push({ line: `    ${tee} ${paint("args", PALETTE.info, PALETTE.dim)}`, ...meta });
@@ -783,6 +845,10 @@ export class TranscriptSectionCache {
 				const durCompact = formatDurationCompact(tool.durationMs);
 				const rail = paint("│", getToolRailColor(tool.status));
 				pushTool(fillRow(`  ${paint(glyph, statusColor, PALETTE.bold)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.accent)}`, `${paint(`${tool.status}${durCompact ? ` · ${durCompact}` : ""}`, statusColor)}  `, width));
+				if (tool.children?.length) {
+					pushTool(`  ${rail} ${paint(`calls (${tool.children.length}):`, PALETTE.info, PALETTE.dim)}`);
+					appendCodemodeChildTreeLines(toolLines, tool.children, { prefix: `  ${rail} `, width, showCheck: true, meta });
+				}
 				const argsJson = serializeToolArgs(tool.args);
 				if (argsJson) {
 					pushTool(`  ${rail} ${paint("args:", PALETTE.info, PALETTE.dim)}`);
@@ -858,6 +924,9 @@ export function buildToolsLines(ckpt: Checkpoint, width: number, out: Transcript
 				line: fillRow(`  ${paint(tool.expanded ? g.caretDown : g.caretRight, PALETTE.inkMuted)} ${paint(displayName, nameColor, PALETTE.bold)} ${paint(tool.target, PALETTE.ink)}`, `${paint(tool.summary, getToolStatusColor(tool.status))}  `, width),
 				toolIndex: idx,
 			});
+			if (tool.children?.length) {
+				appendCodemodeChildTreeLines(built, tool.children, { prefix: "    ", width, maxVisible: tool.expanded ? undefined : 8, showCheck: false, meta: { toolIndex: idx } });
+			}
 			if (tool.output) {
 				const maxLines = tool.expanded ? 40 : 4;
 				const outRes = highlightRawToolOutputCapped(tool, tool.output, maxLines);

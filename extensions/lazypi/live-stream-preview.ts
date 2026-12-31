@@ -59,6 +59,7 @@ function compactToolForSidecar(tool: ToolCallRecord): ToolCallRecord {
 		durationMs: tool.durationMs,
 		expanded: false,
 		output,
+		...(tool.children?.length ? { children: tool.children } : {}),
 	};
 }
 
