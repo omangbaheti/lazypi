@@ -22,7 +22,6 @@ export interface TaskboardHubDeps {
 	onStatusMessage?: (message: string) => void;
 	showToast?: (message: string, level?: "info" | "warning" | "error") => void;
 	onHandoff?: (args?: string) => void | Promise<void>;
-	onEmacs?: (args?: string) => void | Promise<void>;
 	onPresets?: (args?: string) => void | Promise<void>;
 	onDiffReviewToggled?: (active: boolean) => void;
 	isNavMode?: () => boolean;
@@ -149,7 +148,6 @@ export class TaskboardHub {
 				handoff: this.deps.onHandoff ? async (args) => { await this.deps.onHandoff?.(args); } : undefined,
 				quota: () => { this.openQuota(); },
 				applyPreset: async (args) => { await this.applyPresetByCommand(args); },
-				emacs: this.deps.onEmacs ? async (args) => { await this.deps.onEmacs?.(args); } : undefined,
 				presets: this.deps.onPresets ? async (args) => { await this.deps.onPresets?.(args); } : undefined,
 				isActive: (id) => id === "review" ? this.isDiffReviewActive() : id === "apply-preset" ? (this._presetApplyManager?.isActive() ?? false) : ACTIVE_VIEW_MAP[id] !== undefined && this.activeModal === ACTIVE_VIEW_MAP[id],
 			}));

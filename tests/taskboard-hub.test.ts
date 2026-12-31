@@ -54,7 +54,6 @@ test("Ctrl+P View Switcher dispatches to Quota and slash commands/aliases route 
 	const messages: string[] = [];
 	const hub = new TaskboardHub({
 		onHandoff: (args) => { called.push(`handoff:${args ?? ""}`); },
-		onEmacs: (args) => { called.push(`emacs:${args ?? ""}`); },
 		getPresetAdapter: () => adapter,
 		getPresets: () => [fastPreset],
 		getQuotaSnapshots: sampleQuotas,
@@ -88,8 +87,7 @@ test("Ctrl+P View Switcher dispatches to Quota and slash commands/aliases route 
 	assert.equal(hub.isDiffReviewActive(), false);
 
 	assert.equal(await hub.dispatchSlashCommand("/handoff focus on tests"), true);
-	assert.equal(await hub.dispatchSlashCommand("/emacs status"), true);
-	assert.deepEqual(called, ["handoff:focus on tests", "emacs:status"]);
+	assert.deepEqual(called, ["handoff:focus on tests"]);
 	for (const unknown of ["/foo bar", "/model", "plain text"]) {
 		assert.equal(await hub.dispatchSlashCommand(unknown), false, unknown);
 	}

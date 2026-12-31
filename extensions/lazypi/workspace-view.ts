@@ -82,8 +82,6 @@ export interface WorkspaceCallbacks {
 	onBtwPromote?: BtwPromoteFn;
 	onBtwClear?: () => void;
 	getBtwContext?: () => BtwContextSnapshotInput;
-	onJumpToEmacs?: (args?: string) => void | Promise<void>;
-	onOpenEmacsStatus?: (args?: string) => void | Promise<void>;
 	getQuotaSnapshots?: () => readonly ProviderQuotaSnapshot[];
 	onRefreshQuota?: () => void | Promise<void>;
 	orgAgendaFiles?: string[];
@@ -380,9 +378,6 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			onSubmitPrompt: (raw) => cb.onSubmitPrompt({ text: raw, mode: "send" }),
 			onStatusMessage: (msg) => this.showToast(msg),
 			onHandoff: cb.onHandoffTrigger ? (args) => cb.onHandoffTrigger?.(args) : undefined,
-			onEmacs: cb.onJumpToEmacs || cb.onOpenEmacsStatus
-				? (args) => (args ? cb.onJumpToEmacs?.(args) : (cb.onOpenEmacsStatus ?? cb.onJumpToEmacs)?.(args))
-				: undefined,
 			onPresets: (args) => this.openPresetsModal(args),
 			isNavMode: () => this.s.activeFocus !== "prompt" && !this.isPresetsModalOpen() && !this.s.forkModalOpen && !this.s.threadPickerOpen && !this.s.quickJumpOpen && !this.s.helpOpen,
 			getTheme: () => this.theme,
