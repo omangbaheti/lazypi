@@ -695,8 +695,8 @@ export class BtwOverlayController {
 	): string[] {
 		const wrapW = Math.max(8, boxWidth - 5);
 		this.lastWrapWidth = wrapW;
-		const borderColor = focused ? PALETTE.accent : streaming ? PALETTE.success : PALETTE.border;
-		const chevron = paint(`${glyphs.promptChevron} `, focused ? PALETTE.accent : PALETTE.inkMuted, PALETTE.bold);
+		const borderColor = focused ? PALETTE.focus : PALETTE.border;
+		const chevron = paint(`${glyphs.promptChevron} `, focused ? PALETTE.focus : PALETTE.inkMuted);
 		const visualLines = wrapPromptVisualLines(this.state.inputValue, wrapW);
 		const curPos = locateCursorInLines(visualLines, this.state.inputCursor);
 		const visibleCount = Math.max(1, Math.min(maxInnerLines, visualLines.length));
@@ -821,7 +821,7 @@ export class BtwOverlayController {
 				if (pos + need <= innerW) {
 					if (parts.length) pos += 3;
 					hits.add(xOffset + 1 + pos, actionY, w, 1, action);
-					parts.push(`${paint(key, color ?? PALETTE.ink, PALETTE.bold)} ${paint(label, color ?? PALETTE.inkMuted)}`);
+					parts.push(`${paint(key, color ?? PALETTE.ink)} ${paint(label, color ?? PALETTE.inkMuted)}`);
 					pos += w;
 				}
 			}

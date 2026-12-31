@@ -190,7 +190,7 @@ export class PromptInput {
 
 	private computeWrapWidth(boxWidth: number, borderless = false): number {
 		const safeBoxW = Math.max(24, boxWidth);
-		return Math.max(8, (borderless ? safeBoxW : safeBoxW - 2) - 5);
+		return Math.max(8, (borderless ? safeBoxW : safeBoxW - 2) - 3);
 	}
 
 	measureBoxHeight(boxWidth: number, maxInnerLines = 8, borderless = false): number {
@@ -381,8 +381,7 @@ export class PromptInput {
 		const borderless = Boolean(options.borderless);
 		const innerW = borderless ? width : width - 2;
 		const maxInner = Math.max(1, options.maxInnerLines ?? 8);
-		const borderColor = options.focused ? PALETTE.accent : options.streaming ? PALETTE.success : PALETTE.border;
-		const chevron = paint(`${getGlyphs().promptChevron} `, options.focused ? PALETTE.accent : PALETTE.inkMuted, PALETTE.bold);
+		const borderColor = options.focused ? PALETTE.focus : PALETTE.border;
 		const wrapW = this.computeWrapWidth(width, borderless);
 		this.lastWrapWidth = wrapW;
 		const visualLines = wrapPromptVisualLines(this.text, wrapW);
@@ -393,7 +392,6 @@ export class PromptInput {
 		for (let i = 0; i < visibleCount; i++) {
 			const rowIdx = scrollTop + i;
 			const vline = visualLines[rowIdx]!;
-			const prefix = rowIdx === 0 ? chevron : "  ";
 			let lineDisplay: string;
 			if (options.focused && rowIdx === curPos.row) {
 				const leftPart = vline.text.slice(0, curPos.col);
@@ -403,14 +401,14 @@ export class PromptInput {
 				lineDisplay = `${paint(leftPart, PALETTE.ink)}${CURSOR_MARKER}${paint(cursorChar, PALETTE.inverse)}${paint(rightPart, PALETTE.ink)}`;
 			} else if (options.focused) lineDisplay = paint(vline.text, PALETTE.ink);
 			else lineDisplay = paint(truncateToWidth(vline.text, wrapW + 1, "…"), PALETTE.inkSecondary);
-			bodyLines.push(fillRow(` ${prefix}${lineDisplay}`, "", innerW));
+			bodyLines.push(fillRow(` ${lineDisplay}`, "", innerW));
 		}
 		const trimmedDraft = this.text.trimStart();
 		const isExcludedBashDraft = trimmedDraft.startsWith("!!");
 		const bashDraftBadge = trimmedDraft.startsWith("!")
-			? paint(isExcludedBashDraft ? "! bash (no context)" : "! bash", isExcludedBashDraft ? PALETTE.inkMuted : PALETTE.info, PALETTE.bold)
+			? paint(isExcludedBashDraft ? "! bash (no context)" : "! bash", isExcludedBashDraft ? PALETTE.inkMuted : PALETTE.info)
 			: undefined;
-		const targetBadge = options.targetThreadLabel ? paint(`${getGlyphs().arrowRight} ${options.targetThreadLabel}`, PALETTE.accent, PALETTE.bold) : undefined;
+		const targetBadge = options.targetThreadLabel ? paint(`${getGlyphs().arrowRight} ${options.targetThreadLabel}`, PALETTE.focus) : undefined;
 		const statusBadge = options.streaming && !options.awaitingUserAnswer ? formatStreamingBadge(options.streamingPhase, options.spinnerFrame ?? 0, width < 68) : bashDraftBadge;
 		const titleRich = targetBadge ?? statusBadge;
 		const rightRich = targetBadge ? statusBadge : undefined;

@@ -153,10 +153,10 @@ function renderExtItemRow(
 	const st = tab === "skills" ? item.state ?? (item.enabled ? "enabled" : "disabled") : item.enabled ? "enabled" : "disabled";
 	const isModelOff = tab === "skills" ? st === "model-disabled" : tab === "mcp" && item.enabled && !item.mcpConnected;
 	const glyphPlain = st === "disabled" ? "○" : isModelOff ? g.modelOff : "●";
-	const glyphStyled = st === "disabled" ? paint(glyphPlain, PALETTE.danger) : isModelOff ? paint(glyphPlain, PALETTE.accent) : paint(glyphPlain, PALETTE.success, PALETTE.bold);
+	const glyphStyled = st === "disabled" ? paint(glyphPlain, PALETTE.inkMuted) : isModelOff ? paint(glyphPlain, PALETTE.accent) : paint(glyphPlain, PALETTE.success);
 	const nameStyled =
-		st === "disabled" ? paint(item.name, isSelRow ? PALETTE.accent : PALETTE.inkMuted, isSelRow ? PALETTE.bold : "", PALETTE.strike)
-		: isSelRow ? paint(item.name, PALETTE.accent, PALETTE.bold)
+		st === "disabled" ? paint(item.name, PALETTE.inkMuted, PALETTE.strike)
+		: isSelRow ? paint(item.name, PALETTE.ink, PALETTE.bold)
 		: tab === "skills" && isModelOff ? paint(item.name, PALETTE.inkMuted)
 		: paint(item.name, PALETTE.ink);
 
@@ -236,8 +236,8 @@ export function renderExtensionsPane(options: {
 	hitRegions.push({ x: ox, y: startY, width, height, action: { type: "focus_pane", pane: "extensions" } });
 	const sepRaw = compactTabs ? "·" : " · ";
 	const titleRich =
-		`${paint("[3]", isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ` +
-		tabSpecs.map(({ tab, label }) => (extensionsTab === tab ? paint(label, isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold) : paint(label, PALETTE.inkMuted))).join(paint(sepRaw, PALETTE.border));
+		`${paint("[3]", isFocused ? PALETTE.focus : PALETTE.inkMuted, isFocused ? PALETTE.bold : "")} ` +
+		tabSpecs.map(({ tab, label }) => (extensionsTab === tab ? paint(label, isFocused ? PALETTE.focus : PALETTE.ink, isFocused ? PALETTE.bold : "") : paint(label, PALETTE.inkMuted))).join(paint(sepRaw, PALETTE.border));
 	let tx = ox + 7;
 	for (const { tab, label } of tabSpecs) {
 		hitRegions.push({ x: tx, y: startY, width: label.length, height: 1, action: { type: "select_ext_tab", tab } });
@@ -256,13 +256,13 @@ export function renderExtensionsPane(options: {
 		const sortRaw = sortMode === "group" ? "Group" : "A-Z";
 		const activeSkills = counts.enabledSkills + (counts.modelDisabledSkills ?? 0);
 		const anyActive = activeSkills > 0;
-		const statusGlyph = !anyActive ? paint("○", PALETTE.danger) : counts.enabledSkills > 0 ? paint("●", PALETTE.success, PALETTE.bold) : paint(g.modelOff, PALETTE.accent, PALETTE.bold);
-		const mkBadge = (pad: string) => (anyActive ? `${paint("Off", PALETTE.danger, PALETTE.bold)}${paint(`${pad}(A) `, PALETTE.inkMuted)}` : `${paint("On", PALETTE.success, PALETTE.bold)}${paint(`${pad}(A) `, PALETTE.inkMuted)}`);
+		const statusGlyph = !anyActive ? paint("○", PALETTE.inkMuted) : counts.enabledSkills > 0 ? paint("●", PALETTE.success) : paint(g.modelOff, PALETTE.accent);
+		const mkBadge = (pad: string) => (anyActive ? `${paint("Off", PALETTE.inkMuted)}${paint(`${pad}(A) `, PALETTE.inkMuted)}` : `${paint("On", PALETTE.success)}${paint(`${pad}(A) `, PALETTE.inkMuted)}`);
 		const barY = startY + rowOffsetY++;
 		if (counts.totalSkills > 0 && height <= 6) {
 			const cScope = extInnerW < 30 ? (scopeMode === "project" ? "Proj" : "Glob") : scopeRaw;
 			const cSort = extInnerW < 30 ? (sortMode === "group" ? "Grp" : "A-Z") : sortRaw;
-			extBody.push(fillRow(` ${paint(cScope, PALETTE.accent, PALETTE.bold)}${paint("(t)", PALETTE.inkMuted)}${paint("·", PALETTE.border)}${paint(cSort, PALETTE.info, PALETTE.bold)}${paint("(s)", PALETTE.inkMuted)}`, mkBadge(""), extInnerW));
+			extBody.push(fillRow(` ${paint(cScope, PALETTE.ink)}${paint("(t)", PALETTE.inkMuted)}${paint("·", PALETTE.border)}${paint(cSort, PALETTE.ink)}${paint("(s)", PALETTE.inkMuted)}`, mkBadge(""), extInnerW));
 			const [scopeW, sortW] = [cScope.length + 4, cSort.length + 4];
 			hitRegions.push(
 				{ x: ox + 1, y: barY, width: scopeW, height: 1, action: { type: "toggle_skill_scope" } },
@@ -270,14 +270,14 @@ export function renderExtensionsPane(options: {
 				{ x: ox + 1 + scopeW + sortW, y: barY, width: Math.max(7, extInnerW - scopeW - sortW), height: 1, action: { type: "toggle_all_skills" } },
 			);
 		} else {
-			extBody.push(fillRow(` ${paint(scopeRaw, PALETTE.accent, PALETTE.bold)}${paint(" (t)", PALETTE.inkMuted)}`, `${paint(sortRaw, PALETTE.info, PALETTE.bold)}${paint(" (s) ", PALETTE.inkMuted)}`, extInnerW));
+			extBody.push(fillRow(` ${paint(scopeRaw, PALETTE.ink)}${paint(" (t)", PALETTE.inkMuted)}`, `${paint(sortRaw, PALETTE.ink)}${paint(" (s) ", PALETTE.inkMuted)}`, extInnerW));
 			const halfW = Math.max(10, Math.floor(extInnerW / 2));
 			hitRegions.push(
 				{ x: ox + 1, y: barY, width: halfW, height: 1, action: { type: "toggle_skill_scope" } },
 				{ x: ox + 1 + halfW, y: barY, width: Math.max(8, extInnerW - halfW), height: 1, action: { type: "toggle_skill_sort" } },
 			);
 			if (counts.totalSkills > 0 && height >= 7) {
-				extBody.push(fillRow(` ${statusGlyph} ${paint(extInnerW < 28 ? "All" : "All skills", anyActive ? PALETTE.ink : PALETTE.inkMuted, PALETTE.bold)} ${paint(`(${activeSkills}/${counts.totalSkills})`, PALETTE.inkMuted)}`, mkBadge(" "), extInnerW));
+				extBody.push(fillRow(` ${statusGlyph} ${paint(extInnerW < 28 ? "All" : "All skills", anyActive ? PALETTE.ink : PALETTE.inkMuted)} ${paint(`(${activeSkills}/${counts.totalSkills})`, PALETTE.inkMuted)}`, mkBadge(" "), extInnerW));
 				hitRegions.push({ x: ox + 1, y: startY + rowOffsetY++, width: extInnerW, height: 1, action: { type: "toggle_all_skills" } });
 			}
 		}
@@ -329,7 +329,7 @@ export function renderExtensionsPane(options: {
 				extBody.push(
 					renderSelectableRow(
 						isFocused && isSelHdr, ` ${caret} ● ${row.group} (${row.count})`, ratioPlain,
-						` ${paint(caret, row.collapsed || isSelHdr ? PALETTE.accent : PALETTE.inkMuted)} ${paint("●", row.color, PALETTE.bold)} ${paint(row.group, isSelHdr ? PALETTE.accent : row.color, PALETTE.bold)} ${paint(`(${row.count})`, PALETTE.inkMuted)}`,
+						` ${paint(caret, PALETTE.inkMuted)} ${paint("●", row.color)} ${paint(row.group, PALETTE.ink, isSelHdr ? PALETTE.bold : "")} ${paint(`(${row.count})`, PALETTE.inkMuted)}`,
 						ratioPlain ? paint(ratioPlain, PALETTE.inkMuted) : "", extInnerW,
 					),
 				);
@@ -351,7 +351,7 @@ export function renderExtensionsPane(options: {
 	return {
 		lines: renderBoxPane({
 			title: "[3] Skills · Plugins · MCP", titleRich,
-			bottomRight: extItems.length > 0 ? paint(`${extCursor + 1}/${extItems.length}`, isFocused ? PALETTE.accent : PALETTE.inkMuted) : undefined,
+			bottomRight: extItems.length > 0 ? paint(`${extCursor + 1}/${extItems.length}`, PALETTE.inkMuted) : undefined,
 			width, height, focused: isFocused, lines: extBody,
 		}),
 		extCursor, extScroll,

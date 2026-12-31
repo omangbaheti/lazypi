@@ -48,7 +48,7 @@ export function sanitizeTerminalLine(line: string): string {
 
 export const PALETTE = {
 	border: "\x1b[2m", ink: "", inkSecondary: "", inkMuted: "\x1b[2m",
-	accent: "\x1b[33m", success: "\x1b[32m", danger: "\x1b[31m", info: "\x1b[36m", magenta: "\x1b[35m",
+	focus: "\x1b[32m", accent: "\x1b[33m", success: "\x1b[32m", danger: "\x1b[31m", info: "\x1b[36m", magenta: "\x1b[35m",
 	bold: "\x1b[1m", dim: "\x1b[2m", italic: "\x1b[3m", underline: "\x1b[4m", strike: "\x1b[9m", inverse: "\x1b[7m",
 	reset: RESET,
 } as const;
@@ -60,7 +60,12 @@ export function paint(text: string, ...codes: string[]): string {
 }
 
 export function paintSelectedRow(row: string): string {
-	const style = `${PALETTE.inverse}${PALETTE.bold}`;
+	const style = PALETTE.inverse;
+	return `${style}${row.replace(INTERNAL_RESET_RE, `${RESET}${style}`)}${RESET}`;
+}
+
+export function paintInactiveSelectedRow(row: string): string {
+	const style = `${PALETTE.dim}${PALETTE.inverse}`;
 	return `${style}${row.replace(INTERNAL_RESET_RE, `${RESET}${style}`)}${RESET}`;
 }
 
@@ -147,11 +152,12 @@ function formatBoxBorder(
 
 export function renderBoxPane(opts: BoxFrameOptions): string[] {
 	const width = Math.max(4, opts.width);
-	const borderFg = opts.borderColor ?? (opts.focused ? PALETTE.accent : PALETTE.border);
-	const titleFg = opts.titleColor ?? (opts.focused ? PALETTE.accent : PALETTE.ink);
-	const rightFg = opts.focused ? PALETTE.accent : PALETTE.inkMuted;
+	const borderFg = opts.borderColor ?? (opts.focused ? PALETTE.focus : PALETTE.border);
+	const titleFg = opts.titleColor ?? (opts.focused ? PALETTE.focus : PALETTE.inkMuted);
+	const rightFg = PALETTE.inkMuted;
 	const innerW = width - 2;
-	const rawTitle = opts.titleRich ? ` ${opts.titleRich} ` : opts.title ? ` ${PALETTE.bold}${titleFg}${opts.title}${RESET} ` : "";
+	const titleWeight = opts.focused ? PALETTE.bold : "";
+	const rawTitle = opts.titleRich ? ` ${opts.titleRich} ` : opts.title ? ` ${titleWeight}${titleFg}${opts.title}${RESET} ` : "";
 	const rawRight = opts.rightRich ? ` ${opts.rightRich} ` : opts.rightLabel ? ` ${rightFg}${opts.rightLabel}${RESET} ` : "";
 	const topLine = formatBoxBorder(rawTitle, rawRight, innerW, 0.55, 6, borderFg, "╭", "╮");
 	if (opts.collapsed || opts.height <= 1) return [topLine];

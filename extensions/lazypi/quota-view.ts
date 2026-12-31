@@ -59,9 +59,9 @@ const SEVERITY_COLOR: Record<QuotaSeverity, string> = {
 };
 
 const SEVERITY_BADGE: Partial<Record<QuotaSeverity, string>> = {
-	exhausted: paint("[EXHAUSTED]", PALETTE.danger, PALETTE.bold),
-	critical: paint("[CRIT]", PALETTE.danger, PALETTE.bold),
-	warning: paint("[WARN]", PALETTE.accent, PALETTE.bold),
+	exhausted: paint("[EXHAUSTED]", PALETTE.danger),
+	critical: paint("[CRIT]", PALETTE.danger),
+	warning: paint("[WARN]", PALETTE.accent),
 };
 
 export function renderQuotaFillBar(
@@ -150,7 +150,7 @@ export function renderContextQuotaSection(
 	const safeW = Math.floor(width);
 	const now = opts?.now ?? Date.now();
 	const glyphs = getGlyphs();
-	const lines = [fitLine(paint(`${glyphs.diamond} Provider Quota`, PALETTE.info, PALETTE.bold), safeW)];
+	const lines = [fitLine(paint(`${glyphs.diamond} Provider Quota`, PALETTE.ink, PALETTE.bold), safeW)];
 	if (snapshots.length === 0) {
 		lines.push(fitLine(paint("  No quota providers configured", PALETTE.inkMuted), safeW));
 		return lines;

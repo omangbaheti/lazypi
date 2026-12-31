@@ -644,7 +644,7 @@ function renderComposerLines(composer: DiffReviewComposerState, innerWidth: numb
 	if (boxWidth < 3) return [truncateToWidth(display, innerWidth, "")];
 	const rendered = renderBoxPane({
 		title: `${getGlyphs().pencil} ${composer.mode === "edit" ? "Edit comment" : "New comment"}`,
-		width: boxWidth, height: 3, focused: true, borderColor: PALETTE.info, titleColor: PALETTE.info,
+		width: boxWidth, height: 3, focused: true,
 		lines: [`${" ".repeat(innerPadX)}${truncateToWidth(display, contentWidth, "")}`],
 	});
 	const margin = " ".repeat(marginX);
@@ -800,7 +800,7 @@ function buildHunkBody(
 	const rows: Array<{ text: string; action?: DiffReviewHitAction }> = [];
 	const stats = `${paint(`+${currentHunk.additions}`, PALETTE.success)} ${paint(`-${currentHunk.deletions}`, PALETTE.danger)}`;
 	rows.push({
-		text: fillRow(paint(truncateToWidth(sanitize(currentHunk.header), Math.max(1, innerWidth - visibleWidth(stats) - 1), "…"), PALETTE.info, PALETTE.bold), stats, innerWidth),
+		text: fillRow(paint(truncateToWidth(sanitize(currentHunk.header), Math.max(1, innerWidth - visibleWidth(stats) - 1), "…"), PALETTE.info), stats, innerWidth),
 		action: { type: "select_hunk", fileIndex: state.fileIndex, hunkIndex: currentHunk.hunkIndex },
 	});
 	const vis = state.visualMode && state.visualAnchorLine !== undefined;

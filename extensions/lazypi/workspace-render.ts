@@ -1,5 +1,5 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { PALETTE, dimBackdropScreen, fillRow, formatRelativeAge, joinColumns, padRight, paint, paintSelectedRow, renderBoxPane } from "./ansi.ts";
+import { PALETTE, dimBackdropScreen, fillRow, formatRelativeAge, joinColumns, padRight, paint, paintInactiveSelectedRow, paintSelectedRow, renderBoxPane } from "./ansi.ts";
 import { renderContextTreemapViewport } from "./context-treemap.ts";
 import { getActiveDiffCount, getAllChangedFiles, getCheckpointDiffFiles, renderDiffViewport } from "./diff-view.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
@@ -57,9 +57,9 @@ function buildWorkspaceBodyCacheKey(
 		s.activeFocus, s.lastWorkspacePane, s.outputTab, s.selectedCheckpointId ?? "",
 		s.outputScroll, s.transcriptCursor, s.followLive ? 1 : 0, s.pendingJumpToCheckpointId ?? "",
 		s.ckptFilter, s.ckptScroll, s.forkCursor, s.forkScroll,
-		s.threadFilter, s.threadCursor, s.threadScroll, s.selectedThreadPath ?? "", s.collapsedThreadPaths.size, s.forkPreviewRev,
-		s.extensionsTab, s.extensionsCollapsed ? 1 : 0, s.extCursor, s.extScroll, s.extInspectorFocused ? 1 : 0,
-		s.extInspectorScroll, s.mcpToolCursor, s.collapsedSkillGroups.size,
+		s.threadFilter, s.threadCursor, s.threadScroll, s.selectedThreadPath ?? "", Array.from(s.collapsedThreadPaths).sort().join(","), s.forkPreviewRev,
+		s.extensionsTab, s.extensionsCollapsed ? 1 : 0, s.extCursor, s.extScroll, s.selectedSkillGroup ?? "", s.extInspectorFocused ? 1 : 0,
+		s.extInspectorScroll, s.mcpToolCursor, Array.from(s.collapsedSkillGroups).sort().join(","),
 		v.getSkillScope(), v.getSkillSort(), v.getMcpScope(),
 		s.extFilterMode ? 1 : 0, s.extFilter.value, s.cursorBlinkVisible ? 1 : 0,
 		s.diffScope, s.diffSubFocus, s.diffFileIdx, s.diffListScroll,
@@ -70,7 +70,7 @@ function buildWorkspaceBodyCacheKey(
 		s.subagentMode ? 1 : 0, s.subagentLabel ?? "", v.isThreadsDelegated() ? 1 : 0, v.hasThreadTree() ? 1 : 0,
 		meta.streaming ? 1 : 0, meta.awaitingUserAnswer ? 1 : 0, meta.bashRunning ? 1 : 0,
 		meta.cwdLabel, meta.git.branch, meta.git.dirty ? 1 : 0, meta.git.modifiedFiles, meta.git.added, meta.git.removed,
-		counts.enabledSkills, counts.totalSkills, counts.enabledPlugins, counts.totalPlugins, counts.enabledMcpServers, counts.totalMcpServers,
+		counts.enabledSkills, counts.modelDisabledSkills ?? 0, counts.totalSkills, counts.enabledPlugins, counts.totalPlugins, counts.enabledMcpServers, counts.totalMcpServers,
 		v.checkpoints.getRevision(), v.checkpoints.getAll().length, selectedCkpt?.version ?? -1, latestCkpt?.version ?? -1,
 		getCheckpointToolsExpandedSig(selectedCkpt), getCheckpointToolsExpandedSig(latestCkpt),
 		getArrayRefSig(threads), getArrayRefSig(forks), dockedAboveOverlay ? 1 : 0,
@@ -96,7 +96,8 @@ function fitTabBar<T>(opts: {
 		if (hitW > 0) opts.v.hitRegistry.add(tx, opts.rowY, hitW, 1, opts.toAction(val));
 		tx += lbl.length + chosen.sep.length;
 	}
-	return chosen.items.map(([lbl, val]) => opts.activeValue === val ? paint(lbl, opts.activeColor, PALETTE.bold) : paint(lbl, PALETTE.inkMuted)).join(paint(chosen.sep, PALETTE.border));
+	const isActiveFocused = opts.activeColor === PALETTE.focus;
+	return chosen.items.map(([lbl, val]) => opts.activeValue === val ? paint(lbl, opts.activeColor, isActiveFocused ? PALETTE.bold : "") : paint(lbl, PALETTE.inkMuted)).join(paint(chosen.sep, PALETTE.border));
 }
 
 function buildOutputTabCandidates(diffCount: number, toolCount?: number): TabCandidate<OutputTab>[] {
@@ -144,7 +145,7 @@ function renderMinimizedThreadsRail(v: WorkspaceHost, width: number, height: num
 		return `${" ".repeat(leftPad)}${styled}${" ".repeat(Math.max(0, contentW - leftPad - w))}`;
 	};
 	const caretColor = attn.blocked > 0 ? PALETTE.danger : attn.working > 0 ? PALETTE.accent : PALETTE.inkMuted;
-	const cells = [centerCell(paint("[1]", PALETTE.ink, PALETTE.bold)), centerCell(paint(g.caretRight, caretColor))];
+	const cells = [centerCell(paint("[1]", PALETTE.inkMuted)), centerCell(paint(g.caretRight, caretColor))];
 	if (attn.blocked > 0) cells.push(centerCell(paint(`!${attn.blocked}`, PALETTE.danger, PALETTE.bold)));
 	else if (attn.working > 0) cells.push(centerCell(paint(`${attn.working}w`, PALETTE.accent, PALETTE.bold)));
 	else if (attn.done > 0) cells.push(centerCell(paint(`${attn.done}${g.check}`, PALETTE.success)));
@@ -196,10 +197,10 @@ function renderThreadsPane(v: WorkspaceHost, width: number, height: number, star
 			{ sep: "·", items: [["G", "global"], ["P", "project"], ["H", "history"]] },
 		],
 		availWidth: availTitleW, startX: 7, rowY: startY, maxEndX: Math.max(7, 7 + availTitleW),
-		activeValue: s.threadFilter, activeColor: isFocused ? PALETTE.accent : PALETTE.ink, v,
+		activeValue: s.threadFilter, activeColor: isFocused ? PALETTE.focus : PALETTE.ink, v,
 		toAction: (filter) => ({ type: "select_thread_filter", filter }),
 	});
-	const titleRich = `${paint("[1]", isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${tabStr}`;
+	const titleRich = `${paint("[1]", isFocused ? PALETTE.focus : PALETTE.inkMuted, isFocused ? PALETTE.bold : "")} ${tabStr}`;
 
 	if (visible.length === 0) {
 		const emptyMsg = s.threadFilter === "history" ? " No resolved threads (press x to resolve)" : s.threadFilter === "project" ? " No threads in this project (press n)" : " No active threads";
@@ -225,7 +226,7 @@ function renderThreadsPane(v: WorkspaceHost, width: number, height: number, star
 			const rightColor = t.status === "blocked" ? PALETTE.danger : t.status === "working" ? PALETTE.accent : PALETTE.inkMuted;
 			rows.push(isSel && isFocused
 				? paintSelectedRow(fillRow(` ${caret} ${t.name}`, `${rightTag} `, innerW))
-				: fillRow(` ${paint(caret, isCurProj ? PALETTE.accent : PALETTE.inkMuted)} ${paint(t.name, isCurProj ? PALETTE.accent : PALETTE.info, PALETTE.bold)}`, `${paint(rightTag, rightColor, t.status === "blocked" ? PALETTE.bold : "")} `, innerW));
+				: fillRow(` ${paint(caret, PALETTE.inkMuted)} ${paint(t.name, isCurProj ? PALETTE.focus : PALETTE.ink)}`, `${paint(rightTag, rightColor)} `, innerW));
 			v.hitRegistry.add(1, rowY, innerW, 1, { type: "select_thread", sessionPath: t.sessionPath, activate: false });
 			v.hitRegistry.add(1, rowY, 3, 1, { type: "toggle_thread_collapse", sessionPath: t.sessionPath });
 			continue;
@@ -282,10 +283,10 @@ function renderCheckpointsPane(v: WorkspaceHost, width: number, height: number, 
 			{ sep: "·", items: [["A", "all"], ["C", "code"], ["P", "pinned"], ["F", "forks"]] },
 		],
 		availWidth: availCkptTabsW, startX: tabStartX, rowY: startY, maxEndX: Math.max(tabStartX, tabStartX + availCkptTabsW),
-		activeValue: s.ckptFilter, activeColor: isFocused ? PALETTE.accent : PALETTE.ink, v,
+		activeValue: s.ckptFilter, activeColor: isFocused ? PALETTE.focus : PALETTE.ink, v,
 		toAction: (filter) => ({ type: "select_ckpt_filter", filter }),
 	});
-	const titleRich = `${paint("[2]", isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${tabStr}`;
+	const titleRich = `${paint("[2]", isFocused ? PALETTE.focus : PALETTE.inkMuted, isFocused ? PALETTE.bold : "")} ${tabStr}`;
 
 	const ckptBody: string[] = [];
 	const visibleItems = Math.max(1, height - 2);
@@ -303,11 +304,12 @@ function renderCheckpointsPane(v: WorkspaceHost, width: number, height: number, 
 				const isSel = realIdx === s.forkCursor;
 				const metaRight = ckptInnerW >= 28 ? `${node.messageCount}m · ${formatRelativeAge(node.modifiedMs)}` : "";
 				const forkPrefix = node.prefix.replace(/└/g, "╰");
-				if (isSel && isFocused) {
+				if (isSel) {
 					const left = ` ${node.isCurrent ? "●" : " "} ${forkPrefix}${node.name}`;
-					ckptBody.push(paintSelectedRow(metaRight ? fillRow(left, `${metaRight} `, ckptInnerW) : fitEllip(left, ckptInnerW)));
+					const row = metaRight ? fillRow(left, `${metaRight} `, ckptInnerW) : fitEllip(left, ckptInnerW);
+					ckptBody.push(isFocused ? paintSelectedRow(row) : paintInactiveSelectedRow(row));
 				} else {
-					const left = ` ${node.isCurrent ? paint("●", PALETTE.success, PALETTE.bold) : " "} ${paint(forkPrefix, PALETTE.border)}${isSel ? paint(node.name, PALETTE.accent, PALETTE.bold) : paint(node.name, node.isCurrent ? PALETTE.ink : PALETTE.inkMuted)}`;
+					const left = ` ${node.isCurrent ? paint("●", PALETTE.success) : " "} ${paint(forkPrefix, PALETTE.border)}${paint(node.name, node.isCurrent ? PALETTE.ink : PALETTE.inkMuted)}`;
 					ckptBody.push(metaRight ? fillRow(left, paint(`${metaRight} `, PALETTE.inkMuted), ckptInnerW) : fitEllip(left, ckptInnerW));
 				}
 				v.hitRegistry.add(startX + 1, startY + 1 + i, ckptInnerW, 1, { type: "select_fork", index: realIdx, activate: false });
@@ -330,14 +332,14 @@ function renderCheckpointsPane(v: WorkspaceHost, width: number, height: number, 
 				: ckpt.userBash ? paint(ckpt.userBash.status === "ok" ? g.check : g.cross, ckpt.userBash.status === "ok" ? PALETTE.success : ckpt.userBash.status === "error" ? PALETTE.danger : PALETTE.inkMuted)
 				: ckpt.agentPing ? paint(pingMark!, ckpt.agentPing.status === "done" ? PALETTE.success : ckpt.agentPing.status === "error" ? PALETTE.danger : ckpt.agentPing.status === "ping" ? PALETTE.info : PALETTE.inkMuted)
 				: " ";
-			ckptBody.push(isSel && isFocused
-				? paintSelectedRow(fitEllip(` ${mark}${ckpt.id}  ${ckpt.title}`, ckptInnerW))
-				: fitEllip(` ${colorMark}${isSel ? paint(ckpt.id, PALETTE.accent, PALETTE.bold) : paint(ckpt.id, ckpt.streaming ? PALETTE.success : PALETTE.info)}  ${isSel ? paint(ckpt.title, PALETTE.ink, PALETTE.bold) : paint(ckpt.title, PALETTE.ink)}`, ckptInnerW));
+			ckptBody.push(isSel
+				? (isFocused ? paintSelectedRow : paintInactiveSelectedRow)(fitEllip(` ${mark}${ckpt.id}  ${ckpt.title}`, ckptInnerW))
+				: fitEllip(` ${colorMark}${paint(ckpt.id, ckpt.streaming ? PALETTE.success : PALETTE.inkMuted)}  ${paint(ckpt.title, PALETTE.ink)}`, ckptInnerW));
 			v.hitRegistry.add(startX + 1, startY + 1 + i, ckptInnerW, 1, { type: "select_ckpt", id: ckpt.id });
 		}
 	}
 
-	return renderBoxPane({ title: "[2] Checkpoints", titleRich, rightRich: previewTag, bottomRight: listLen > 0 ? paint(`${activeIdx + 1}/${listLen}`, isFocused ? PALETTE.accent : PALETTE.inkMuted) : undefined, width, height, focused: isFocused, lines: ckptBody });
+	return renderBoxPane({ title: "[2] Checkpoints", titleRich, rightRich: previewTag, bottomRight: listLen > 0 ? paint(`${activeIdx + 1}/${listLen}`, PALETTE.inkMuted) : undefined, width, height, focused: isFocused, lines: ckptBody });
 }
 
 function renderExtensionsPaneBox(v: WorkspaceHost, width: number, height: number, startY: number, counts: ReturnType<ExtensionsManager["getCounts"]>, collapsible: boolean, extItems: readonly FilteredExtensionItem[], startX = 0): string[] {
@@ -420,7 +422,7 @@ function renderOutputContentViewport(v: WorkspaceHost, options: {
 		const g = getGlyphs();
 		const previewGlyph = previewThread ? (previewThread.kind === "main" ? "●" : previewThread.kind === "fork" ? g.fork : g.diamond) : g.fork;
 		rawContentLines.push(
-			{ line: `  ${paint(`${previewGlyph} ${previewThread ? "Thread Preview" : "Fork Preview"}`, PALETTE.accent, PALETTE.bold)}  ${paint("·", PALETTE.border)}  ${paint(forkPreview.node.name, PALETTE.ink, PALETTE.bold)} ${paint(`(${forkPreview.node.messageCount}m)`, PALETTE.inkMuted)}` },
+			{ line: `  ${paint(`${previewGlyph} ${previewThread ? "Thread Preview" : "Fork Preview"}`, PALETTE.inkMuted)}  ${paint("·", PALETTE.border)}  ${paint(forkPreview.node.name, PALETTE.ink, PALETTE.bold)} ${paint(`(${forkPreview.node.messageCount}m)`, PALETTE.inkMuted)}` },
 			{ line: `  ${paint("─".repeat(Math.max(4, width - 4)), PALETTE.border)}` },
 		);
 		if (omittedPreviewCount > 0) {
@@ -525,10 +527,10 @@ function renderRightRail(v: WorkspaceHost, startX: number, startY: number, width
 	const tabStr = fitTabBar<OutputTab>({
 		candidates: buildOutputTabCandidates(diffCount, effectiveCkpt?.tools.length ?? 0),
 		availWidth: availOutTabsW, startX: tabStartX, rowY: startY, maxEndX: Math.max(tabStartX, tabStartX + availOutTabsW),
-		activeValue: s.outputTab, activeColor: isFocused ? PALETTE.accent : PALETTE.ink, v,
+		activeValue: s.outputTab, activeColor: isFocused ? PALETTE.focus : PALETTE.ink, v,
 		toAction: (tab) => ({ type: "select_output_tab", tab }),
 	});
-	const titleRich = `${paint("[4]", isFocused ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${tabStr}`;
+	const titleRich = `${paint("[4]", isFocused ? PALETTE.focus : PALETTE.inkMuted, isFocused ? PALETTE.bold : "")} ${tabStr}`;
 
 	const bodyLines = renderOutputContentViewport(v, {
 		startX: startX + 1, startY: startY + 1, width: innerW, height: Math.max(1, height - 2), meta, selectedCkpt: effectiveCkpt, forkPreview,
@@ -610,7 +612,7 @@ function renderNarrowWorkspace(v: WorkspaceHost, width: number, height: number, 
 
 function buildNavInstructions(v: WorkspaceHost, width: number, rowY: number, activeCheckpointId?: string, quotaBar?: string, getQuotaBarCompact?: () => string): { left: string; right: string } {
 	const s = v.s;
-	const k = (cap: string, label: string, accent = false) => `${paint(cap, accent ? PALETTE.accent : PALETTE.ink, PALETTE.bold)} ${paint(label, PALETTE.inkMuted)}`;
+	const k = (cap: string, label: string, accent = false) => `${paint(cap, accent ? PALETTE.focus : PALETTE.ink)} ${paint(label, PALETTE.inkMuted)}`;
 	const ckptRef = activeCheckpointId ? `@${activeCheckpointId}` : "@c01";
 
 	let specs: Array<[string, string]>;
@@ -783,8 +785,16 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 	const showStatusStrip = dockedAboveOverlay || termHeight >= 18;
 	const availableHeight = dockedAboveOverlay ? termHeight - rawDockHeight : termHeight;
 	const maxPromptInnerLines = Math.max(1, Math.min(8, Math.floor((availableHeight - (showStatusStrip ? 1 : 0) - (dockedAboveOverlay ? 0 : 1)) * 0.35)));
-	const promptHeight = dockedAboveOverlay ? 0 : v.prompt.measureBoxHeight(safeWidth, maxPromptInnerLines, s.zenMode);
+	const hasLeftThreadsColumn = !s.zenMode && !narrow && v.isThreadsOwnedHere();
+	const threadsExpanded = hasLeftThreadsColumn && v.isThreadsFocused();
+	const leftThreadsWidth = hasLeftThreadsColumn
+		? (threadsExpanded ? Math.max(18, Math.min(Math.max(18, Math.floor(safeWidth * 0.38)), Math.round(safeWidth * s.threadsWidthRatio))) : 6)
+		: 0;
+	const promptStartX = hasLeftThreadsColumn ? leftThreadsWidth + 1 : 0;
+	const promptWidth = Math.max(24, safeWidth - promptStartX);
+	const promptHeight = dockedAboveOverlay ? 0 : v.prompt.measureBoxHeight(promptWidth, maxPromptInnerLines, s.zenMode);
 	const mainHeight = Math.max(5, availableHeight - promptHeight - (showStatusStrip ? 1 : 0) - (dockedAboveOverlay ? 0 : 1));
+	const fullLeftHeight = mainHeight + promptHeight;
 
 	const canUseBodyCache = !activeSubmenu
 		&& !v.isPresetsModalOpen()
@@ -794,7 +804,7 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 		&& !s.quickJumpOpen
 		&& !s.helpOpen;
 	const preBodyKey = canUseBodyCache
-		? buildWorkspaceBodyCacheKey(v, safeWidth, mainHeight, narrow, meta, counts, selectedCkpt, latestCkpt, dockedAboveOverlay)
+		? `${buildWorkspaceBodyCacheKey(v, safeWidth, mainHeight, narrow, meta, counts, selectedCkpt, latestCkpt, dockedAboveOverlay)}|${promptStartX}|${promptHeight}`
 		: "";
 
 	let workspaceLines: string[];
@@ -844,18 +854,21 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 			workspaceLines = renderNarrowWorkspace(v, safeWidth, mainHeight, meta, selectedCkpt, counts);
 		} else {
 			const filteredExt = !v.isExtensionsEffectivelyCollapsed() ? v.getFilteredExtensions() : undefined;
-			if (v.isThreadsOwnedHere()) {
-				const threadsExpanded = v.isThreadsFocused();
-				const threadsWidth = threadsExpanded ? Math.max(18, Math.min(Math.max(18, Math.floor(safeWidth * 0.38)), Math.round(safeWidth * s.threadsWidthRatio))) : 6;
+			if (hasLeftThreadsColumn) {
+				const threadsWidth = leftThreadsWidth;
 				const midWidth = Math.max(20, Math.min(Math.max(20, safeWidth - threadsWidth - 26), Math.round(safeWidth * s.sidebarWidthRatio * (threadsExpanded ? 0.8 : 0.9))));
 				const midStartX = threadsWidth + 1;
 				const rightStartX = midStartX + midWidth + 1;
 				const rightWidth = Math.max(20, safeWidth - rightStartX);
 				Object.assign(s.layoutMeta, { leftWidth: threadsWidth + 1 + midWidth, threadsWidth, midStartX, midWidth, rightStartX });
-				const threadsLines = threadsExpanded ? renderStatusPane(v, threadsWidth, mainHeight, 0, meta, selectedCkpt, counts) : renderMinimizedThreadsRail(v, threadsWidth, mainHeight, 0);
+				const threadsLines = threadsExpanded ? renderStatusPane(v, threadsWidth, fullLeftHeight, 0, meta, selectedCkpt, counts) : renderMinimizedThreadsRail(v, threadsWidth, fullLeftHeight, 0);
 				const midLines = renderSidebarColumn(v, midStartX, midWidth, mainHeight, meta, selectedCkpt, counts, filteredExt, false);
 				const rightLines = renderRightRail(v, rightStartX, 0, rightWidth, mainHeight, meta, selectedCkpt, false, filteredExt);
-				workspaceLines = joinColumns(joinColumns(threadsLines, midLines, threadsWidth, midWidth, 1), rightLines, threadsWidth + 1 + midWidth, rightWidth, 1);
+				const midRightLines = joinColumns(midLines, rightLines, midWidth, rightWidth, 1);
+				workspaceLines = [
+					...joinColumns(threadsLines.slice(0, mainHeight), midRightLines, threadsWidth, promptWidth, 1),
+					...threadsLines.slice(mainHeight),
+				];
 			} else {
 				const leftWidth = Math.max(20, Math.min(safeWidth - 26, Math.round(safeWidth * s.sidebarWidthRatio)));
 				const rightWidth = Math.max(20, safeWidth - leftWidth - 1);
@@ -868,7 +881,7 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 			}
 		}
 		if (canUseBodyCache) {
-			const postBodyKey = buildWorkspaceBodyCacheKey(v, safeWidth, mainHeight, narrow, meta, counts, selectedCkpt, latestCkpt, dockedAboveOverlay);
+			const postBodyKey = `${buildWorkspaceBodyCacheKey(v, safeWidth, mainHeight, narrow, meta, counts, selectedCkpt, latestCkpt, dockedAboveOverlay)}|${promptStartX}|${promptHeight}`;
 			s.bodyCache = {
 				key: postBodyKey,
 				lines: workspaceLines,
@@ -912,13 +925,13 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 
 	const promptStartY = mainHeight;
 	const promptLines = dockedAboveOverlay ? [] : v.prompt.renderPromptBox({
-		width: safeWidth, focused: s.activeFocus === "prompt", streaming: meta.streaming, streamingPhase: livePhase,
+		width: promptWidth, focused: s.activeFocus === "prompt", streaming: meta.streaming, streamingPhase: livePhase,
 		awaitingUserAnswer: meta.awaitingUserAnswer, spinnerFrame: s.streamSpinnerFrame, maxInnerLines: maxPromptInnerLines,
 		targetThreadLabel: v.getFocusedPreviewThread()?.name, borderless: s.zenMode,
 	});
 	if (!dockedAboveOverlay) {
-		v.hitRegistry.add(0, promptStartY, safeWidth, promptLines.length, { type: "focus_prompt" });
-		s.panelRects.push({ id: "prompt", x: s.zenMode ? 0 : 1, y: promptStartY + 1, width: s.zenMode ? safeWidth : Math.max(1, safeWidth - 2), height: Math.max(1, promptLines.length - (s.zenMode ? 1 : 2)) });
+		v.hitRegistry.add(promptStartX, promptStartY, promptWidth, promptLines.length, { type: "focus_prompt" });
+		s.panelRects.push({ id: "prompt", x: promptStartX + (s.zenMode ? 0 : 1), y: promptStartY + 1, width: s.zenMode ? promptWidth : Math.max(1, promptWidth - 2), height: Math.max(1, promptLines.length - (s.zenMode ? 1 : 2)) });
 	}
 
 	const bottomMetaLines = showStatusStrip ? [renderStatusStrip(v, safeWidth, promptStartY + promptLines.length, meta, dockedAboveOverlay)] : [];
@@ -936,7 +949,10 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 		footerLines.push(fillRow(` ${navLeft}`, `${navRight} `, safeWidth));
 	}
 
-	const screen = [...workspaceLines.slice(0, mainHeight), ...promptLines, ...bottomMetaLines, ...footerLines];
+	const promptRows = hasLeftThreadsColumn && promptLines.length > 0
+		? joinColumns(workspaceLines.slice(mainHeight, mainHeight + promptLines.length), promptLines, leftThreadsWidth, promptWidth, 1)
+		: promptLines;
+	const screen = [...workspaceLines.slice(0, mainHeight), ...promptRows, ...bottomMetaLines, ...footerLines];
 	while (screen.length < termHeight) screen.push(padRight("", safeWidth));
 
 	if (activeSubmenu) {
@@ -949,7 +965,7 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 		if (!dockedAboveOverlay) {
 			if (s.activeFocus === "prompt" && v.prompt.hasSuggestions()) {
 				compositeAutocompletePopup({
-					screen, totalWidth: safeWidth, promptStartY, items: v.prompt.getSuggestions(),
+					screen, totalWidth: safeWidth, startCol: promptStartX, popupWidth: promptWidth, promptStartY, items: v.prompt.getSuggestions(),
 					selIdx: v.prompt.getSelectedSuggestionIndex(), rawQuery: v.prompt.getSuggestionPrefix() || v.prompt.getText(),
 					autoRecall: s.autoRecallThread, hitRegions: v.hitRegistry.all(),
 				});

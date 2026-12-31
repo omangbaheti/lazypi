@@ -11,7 +11,7 @@ import { PromptInput } from "../extensions/lazypi/prompt-input.ts";
 import { DEFAULT_DIFF_CURSOR_BG } from "../extensions/lazypi/raw-highlight.ts";
 import type { ManagedPlugin, ManagedSkill } from "../extensions/lazypi/types.ts";
 import { LazyPiWorkspaceView, parseContextPercentFromMeta, renderContextFillBar } from "../extensions/lazypi/workspace-view.ts";
-import { assertViewportBounds, stripAnsi, withTempDir } from "./test-helpers.ts";
+import { assertViewportBounds, stripAnsi, withTempDir , makeSkill } from "./test-helpers.ts";
 
 const typeKeys = (view: LazyPiWorkspaceView, seq: string | readonly string[]) => {
 	for (const k of seq) view.handleInput(k);
@@ -763,7 +763,11 @@ test("UI/UX audit regressions, compact tool interaction, context fill bars, Task
 		ph.view.focusPane("checkpoints");
 		const rl = ph.view.render(90);
 		const sel = rl.find((l) => l.includes("Aleksandra")) ?? "";
-		assert.ok(sel.indexOf("…") > 0 && sel.slice(sel.indexOf("…")).includes("\x1b[7m\x1b[1m"));
+		assert.ok(sel.indexOf("…") > 0 && sel.slice(sel.indexOf("…")).includes("\x1b[7m"));
+		ph.view.focusPane("output");
+		const unfocusedSel = ph.view.render(90).find((l) => l.includes("Aleksandra")) ?? "";
+		assert.ok(unfocusedSel.includes("\x1b[2m\x1b[7m"));
+		ph.view.focusPane("checkpoints");
 		assert.equal(stripAnsi(rl[0] ?? "").includes("…"), false);
 		const t38 = stripAnsi(ph.view.render(38)[0] ?? "");
 		assert.ok(!t38.includes("…") && t38.includes("[4]"));
@@ -884,10 +888,104 @@ test("UI/UX audit regressions, compact tool interaction, context fill bars, Task
 		const dfp = stripAnsi(dh.view.render(120).join("\n"));
 		assert.ok(dfp.includes("Files") && !dfp.includes("╭─ Files"));
 		dh.view.setZenMode(true);
+		dh.view.handleInput("i");
+		dh.view.handleInput("h");
 		const zl = dh.view.render(120).map(stripAnsi);
-		const pIdx = zl.findIndex((l) => l.trimStart().startsWith("❯"));
-		assert.ok(pIdx > 0 && !zl[pIdx - 1]!.includes("╭") && !zl[pIdx]!.startsWith("│"));
+		const pIdx = zl.findIndex((l) => l.trim() === "h");
+		assert.ok(pIdx > 0 && !zl[pIdx - 1]!.includes("╭") && !zl[pIdx]!.startsWith("│") && !zl[pIdx]!.includes("❯"));
+		dh.view.handleInput("\x7f");
+		dh.view.handleInput("\x1b");
 		dh.view.setZenMode(false); dh.view.focusPane("extensions");
 		for (const w of [70, 100, 120]) assert.equal(stripAnsi(dh.view.render(w).at(-1)!).includes("…"), false, `w=${w}`);
 	} finally { dh.view.dispose(); }
+});
+
+test("Skills tab navigates across collapsed and expanded skill groups with j/k without stale bodyCache resets", () => {
+	const groupedSkills = [
+		makeSkill({ name: "alpha", description: "A", group: "design", enabled: true, state: "enabled" }),
+		makeSkill({ name: "beta", description: "B", group: "design", enabled: true, state: "enabled" }),
+		makeSkill({ name: "gamma", description: "G", group: "ops", enabled: true, state: "enabled" }),
+		makeSkill({ name: "delta", description: "D", group: "workflow", enabled: true, state: "enabled" }),
+	];
+	const { view } = makeView({
+		cols: 120,
+		rows: 26,
+		extensions: baseExt({
+			getSkills: () => groupedSkills,
+			getSkillSort: () => "group",
+			getCounts: () => ({ enabledSkills: 4, modelDisabledSkills: 0, totalSkills: 4, enabledPlugins: 0, totalPlugins: 0, enabledMcpServers: 0, totalMcpServers: 0 }),
+		}),
+	});
+	try {
+		view.focusPane("extensions");
+		view.render(120);
+		view.handleInput("C");
+		const r0 = view.render(120).join("\n");
+		assert.equal((view as any).s.selectedSkillGroup, "design");
+
+		view.handleInput("j");
+		const r1 = view.render(120).join("\n");
+		assert.equal((view as any).s.selectedSkillGroup, "ops");
+		assert.notEqual(r1, r0);
+
+		view.handleInput("j");
+		const r2 = view.render(120).join("\n");
+		assert.equal((view as any).s.selectedSkillGroup, "workflow");
+		assert.notEqual(r2, r1);
+
+		view.handleInput("k");
+		view.render(120);
+		assert.equal((view as any).s.selectedSkillGroup, "ops");
+
+		view.handleInput("C");
+		view.render(120);
+		view.handleInput("g");
+		view.render(120);
+		assert.equal((view as any).s.selectedSkillGroup, "design");
+		view.handleInput("j");
+		view.render(120);
+		assert.equal((view as any).s.selectedSkillGroup, undefined);
+		assert.equal((view as any).s.extCursor, 0);
+		view.handleInput("j");
+		view.render(120);
+		assert.equal((view as any).s.extCursor, 1);
+		view.handleInput("j");
+		view.render(120);
+		assert.equal((view as any).s.selectedSkillGroup, "ops");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("prompt box aligns with left edge of Checkpoints panel when Threads column is shown", () => {
+	const threads = [
+		{
+			id: "t1", sessionPath: "/tmp/t1.jsonl", name: "main-thread", kind: "main" as const, status: "idle" as const,
+			cwd: "/repo", projectRoot: "/repo", projectLabel: "repo", createdMs: 1000, modifiedMs: 2000,
+			messageCount: 2, summary: "hi", depth: 0, prefix: "", isCurrent: true, hasChildren: false, childCount: 0,
+		},
+	];
+	const { view } = makeView({
+		cols: 120,
+		rows: 26,
+		callbacks: { getThreadTree: () => threads },
+	});
+	try {
+		view.focusPane("checkpoints");
+		const collapsedLines = view.render(120).map(stripAnsi);
+		const ckptCol = collapsedLines[0]!.indexOf("╭─ [2]");
+		assert.ok(ckptCol > 0);
+		const promptTopY = collapsedLines.length - 5;
+		assert.equal(collapsedLines[promptTopY]!.indexOf("╭"), ckptCol);
+		assert.equal(collapsedLines[promptTopY]![ckptCol - 2], "│");
+
+		view.focusPane("session");
+		const expandedLines = view.render(120).map(stripAnsi);
+		const expCkptCol = expandedLines[0]!.indexOf("╭─ [2]");
+		assert.ok(expCkptCol >= 18);
+		assert.equal(expandedLines[promptTopY]!.indexOf("╭", expCkptCol), expCkptCol);
+		assert.equal(expandedLines[promptTopY + 2]![0], "╰");
+	} finally {
+		view.dispose();
+	}
 });

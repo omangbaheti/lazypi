@@ -164,7 +164,6 @@ export interface DefaultViewHandlers {
 	handoff?: (args?: string) => void | Promise<void>;
 	quota?: (args?: string) => void | Promise<void>;
 	applyPreset?: (args?: string) => void | Promise<void>;
-	emacs?: (args?: string) => void | Promise<void>;
 	presets?: (args?: string) => void | Promise<void>;
 	isActive?: (id: string) => boolean;
 }
@@ -181,7 +180,6 @@ const DEFAULT_VIEW_SPECS: ReadonlyArray<
 	["handoff", "handoff", "Sibling Handoff", "/handoff", ["ho", "sibling"], "session", "Hand off current context into a fresh sibling session", "overlay"],
 	["quota", "quota", "Usage & Quota", "/quota", ["usage", "limits"], "view", "Provider token usage, rate limits, and quota breakdown", "output-mode", "g q"],
 	["apply-preset", "applyPreset", "Apply Preset In-Place", "/apply-preset", ["ap", "preset-apply"], "mode", "Apply a subagent preset model and thinking budget in-place", "overlay"],
-	["emacs", "emacs", "Emacs Companion", "/emacs", ["vterm", "elisp"], "tool", "Sync buffers, jump to definitions, and drive Emacs companion", "overlay"],
 	["presets", "presets", "Presets Modal", "/presets", ["subagents"], "command", "Configure and edit @preset subagent definitions", "overlay"],
 ];
 
@@ -242,7 +240,7 @@ export interface ViewSwitcherKeyAction {
 
 const CATEGORY_LABELS: Record<ViewSwitcherCategoryFilter, string> = { all: "All", view: "Views", mode: "Modes", command: "Commands", session: "Sessions", tool: "Tools" };
 const CATEGORY_PILL_STYLE: Record<ViewSwitcherCategory, readonly [string, string]> = {
-	view: ["view", PALETTE.info], mode: ["mode", PALETTE.magenta], command: ["cmd", PALETTE.accent], session: ["sess", PALETTE.success], tool: ["tool", PALETTE.inkMuted],
+	view: ["view", PALETTE.inkMuted], mode: ["mode", PALETTE.inkMuted], command: ["cmd", PALETTE.inkMuted], session: ["sess", PALETTE.inkMuted], tool: ["tool", PALETTE.inkMuted],
 };
 
 export class ViewSwitcherModalController {
@@ -413,7 +411,7 @@ export class ViewSwitcherModalController {
 		const sanitizedQuery = sanitizeTerminalLine(this.field.value);
 
 		if (showSearch) {
-			const promptPrefix = paint(` ${glyphs.promptChevron} `, PALETTE.accent, PALETTE.bold);
+			const promptPrefix = paint(` ${glyphs.promptChevron} `, PALETTE.focus);
 			const countRight = paint(`${results.length} `, PALETTE.inkMuted);
 			const availQueryW = Math.max(1, innerW - visibleWidth(promptPrefix) - visibleWidth(countRight) - 1);
 			let queryRendered: string;
@@ -439,7 +437,7 @@ export class ViewSwitcherModalController {
 				const label = CATEGORY_LABELS[cat];
 				const w = visibleWidth(label);
 				if (pillX - 1 < innerW) hits.add(xOffset + pillX, yOffset + pillsY, Math.min(w, innerW - (pillX - 1)), 1, { type: "select_category", category: cat });
-				pillParts.push(this.categoryFilter === cat ? paint(label, PALETTE.accent, PALETTE.bold, PALETTE.underline) : paint(label, PALETTE.inkMuted));
+				pillParts.push(this.categoryFilter === cat ? paint(label, PALETTE.focus, PALETTE.underline) : paint(label, PALETTE.inkMuted));
 				pillX += w + 3;
 			}
 			bodyLines.push(padRight(truncateToWidth(` ${pillParts.join(paint(" · ", PALETTE.border))}`, innerW, ""), innerW));
@@ -574,7 +572,7 @@ export function formatActiveViewBadge(
 	const overlay = source instanceof ViewOverlayHost ? source.getTopOverlay() ?? null : source.overlay ?? null;
 	const outputMode = source instanceof ViewOverlayHost ? source.getOutputMode() : source.outputMode ?? null;
 	const parts: string[] = [];
-	if (outputMode) parts.push(paint(`[4:${sanitizeTerminalLine(outputMode.badge ?? outputMode.title)}]`, PALETTE.info, PALETTE.bold));
-	if (overlay) parts.push(paint(`[${sanitizeTerminalLine(overlay.title)}]`, PALETTE.accent, PALETTE.bold));
+	if (outputMode) parts.push(paint(`[4:${sanitizeTerminalLine(outputMode.badge ?? outputMode.title)}]`, PALETTE.inkMuted));
+	if (overlay) parts.push(paint(`[${sanitizeTerminalLine(overlay.title)}]`, PALETTE.focus));
 	return parts.join(" ");
 }

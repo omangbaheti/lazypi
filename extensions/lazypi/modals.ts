@@ -85,14 +85,16 @@ export function compositePiSubmenuModal(
 }
 
 const AUTOCOMPLETE_KIND_META: Record<string, readonly [string, string, boolean]> = {
-	model: ["model", PALETTE.accent, true], skill: ["skill", PALETTE.accent, true], preset: ["agent", PALETTE.magenta, true],
-	recall: ["recl ", PALETTE.accent, true], thread: ["thrd ", PALETTE.info, true], checkpoint: ["ckpt ", PALETTE.info, false],
-	dir: ["dir  ", PALETTE.info, true], file: ["file ", PALETTE.success, false], command: ["cmd  ", PALETTE.inkMuted, false],
+	model: ["model", PALETTE.inkMuted, false], skill: ["skill", PALETTE.info, false], preset: ["agent", PALETTE.focus, false],
+	recall: ["recl ", PALETTE.inkMuted, false], thread: ["thrd ", PALETTE.inkMuted, false], checkpoint: ["ckpt ", PALETTE.inkMuted, false],
+	dir: ["dir  ", PALETTE.info, false], file: ["file ", PALETTE.inkMuted, false], command: ["cmd  ", PALETTE.inkMuted, false],
 };
 
 export function compositeAutocompletePopup(options: {
 	screen: string[];
 	totalWidth: number;
+	startCol?: number;
+	popupWidth?: number;
 	promptStartY: number;
 	items: readonly FuzzyCommandSuggestion[];
 	selIdx: number;
@@ -103,9 +105,11 @@ export function compositeAutocompletePopup(options: {
 	const { screen, totalWidth, promptStartY, items, selIdx, rawQuery, autoRecall, hitRegions } = options;
 	if (items.length === 0) return;
 
+	const startCol = Math.max(0, Math.min(totalWidth - 24, options.startCol ?? 0));
+	const boxW = Math.max(24, Math.min(totalWidth - startCol, options.popupWidth ?? (totalWidth - startCol)));
 	const popHeight = Math.min(items.length + 2, 10);
 	const startRow = Math.max(1, promptStartY - popHeight);
-	const innerW = totalWidth - 2;
+	const innerW = boxW - 2;
 	const maxVisible = Math.max(1, popHeight - 2);
 	const clampedSel = clampIndex(selIdx, items.length);
 	const scrollStart = Math.max(0, Math.min(clampedSel - maxVisible + 1, Math.max(0, items.length - maxVisible)));
@@ -124,7 +128,7 @@ export function compositeAutocompletePopup(options: {
 		const right = clippedDesc ? (isSel ? clippedDesc : paint(clippedDesc, PALETTE.inkMuted)) : "";
 		const row = right ? fillRow(left, right, innerW) : padRight(left, innerW);
 		rows.push(isSel ? paintSelectedRow(row) : row);
-		hitRegions.push({ x: 1, y: startRow + 1 + rowIdx, width: innerW, height: 1, action: { type: "accept_autocomplete", index: i } });
+		hitRegions.push({ x: startCol + 1, y: startRow + 1 + rowIdx, width: innerW, height: 1, action: { type: "accept_autocomplete", index: i } });
 	}
 
 	const isAtSkillOnly = /^@skill:/i.test(rawQuery);
@@ -137,14 +141,14 @@ export function compositeAutocompletePopup(options: {
 	const box = renderBoxPane({
 		title: isAtSkillOnly ? "@ Skill" : isAtThreadPopup ? (isRecallActive ? "@ Recall Thread" : "@ Thread") : isAtRefPopup ? "@ Reference" : "Commands",
 		rightLabel: isAtThreadPopup ? undefined : `${countLabel} · Tab · Esc`,
-		rightRich, width: totalWidth, height: popHeight, focused: true, lines: rows,
+		rightRich, width: boxW, height: popHeight, focused: true, lines: rows,
 	});
 	if (isAtThreadPopup && rightRich) {
-		hitRegions.push({ x: Math.max(1, totalWidth - 2 - visibleWidth(rightRich)), y: startRow, width: visibleWidth(recallPill), height: 1, action: { type: "toggle_autocomplete_recall" } });
+		hitRegions.push({ x: Math.max(startCol + 1, startCol + boxW - 2 - visibleWidth(rightRich)), y: startRow, width: visibleWidth(recallPill), height: 1, action: { type: "toggle_autocomplete_recall" } });
 	}
 	for (let i = 0; i < box.length; i++) {
 		const r = startRow + i;
-		if (r >= 0 && r < screen.length) screen[r] = compositeTuiLine(screen[r]!, box[i]!, 0, totalWidth, totalWidth);
+		if (r >= 0 && r < screen.length) screen[r] = compositeTuiLine(screen[r]!, box[i]!, startCol, boxW, totalWidth);
 	}
 }
 
@@ -274,7 +278,7 @@ export function compositeForkModal(options: {
 	const isNewThread = mode === "new-thread";
 	const modalW = Math.min(totalWidth - 4, isRename ? 56 : 72);
 	const innerW = modalW - 2;
-	const fieldPrefix = (label: string, focused: boolean) => ` ${paint(label.padEnd(5), focused ? PALETTE.accent : PALETTE.inkMuted, focused ? PALETTE.bold : "")}  `;
+	const fieldPrefix = (label: string, focused: boolean) => ` ${paint(label.padEnd(5), focused ? PALETTE.focus : PALETTE.inkMuted, focused ? PALETTE.bold : "")}  `;
 	const rows: string[] = [];
 	const deferredHits: Array<{ rowOffset: number; colOffset?: number; width?: number; action: HitRegion["action"] }> = [];
 

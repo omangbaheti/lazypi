@@ -305,8 +305,8 @@ export class OrgKanbanController {
 
 	private formatPriorityBadge(priority?: OrgPriority): string {
 		if (!priority) return "";
-		const color = priority === "A" ? PALETTE.danger : priority === "B" ? PALETTE.accent : PALETTE.info;
-		return paint(`[#${priority}]`, color, PALETTE.bold) + " ";
+		const color = priority === "A" ? PALETTE.danger : priority === "B" ? PALETTE.accent : PALETTE.inkMuted;
+		return paint(`[#${priority}]`, color) + " ";
 	}
 
 	render(width: number, height: number): { lines: string[]; hitRegions: OrgKanbanHitRegion[] } {
@@ -355,7 +355,7 @@ export class OrgKanbanController {
 				const label = `${cleanText(c.label)}(${this.getVisibleCards(idx).length})`;
 				const tabW = visibleWidth(label);
 				if (tabX - 1 < innerW && tabW > 0) hits.add(tabX, tabRow, Math.min(tabW, innerW - (tabX - 1)), 1, { type: "select_column", columnIndex: idx });
-				tabParts.push(idx === this.selectedColumnIndex ? paint(label, PALETTE.accent, PALETTE.bold) : paint(label, PALETTE.inkMuted));
+				tabParts.push(idx === this.selectedColumnIndex ? paint(label, PALETTE.focus, PALETTE.bold) : paint(label, PALETTE.inkMuted));
 				tabX += tabW + 3;
 			}
 			lines.push(padRight(` ${tabParts.join(paint(" · ", PALETTE.border))}`, innerW));
@@ -370,9 +370,9 @@ export class OrgKanbanController {
 			const isFocusedCol = colIdx === this.selectedColumnIndex;
 			const cards = this.getVisibleCards(colIdx);
 			const selCardIdx = this.getSelectedCardIndex(colIdx);
-			const colColor = col.isDone ? PALETTE.success : isFocusedCol ? PALETTE.accent : PALETTE.info;
+			const colColor = isFocusedCol ? PALETTE.focus : PALETTE.inkMuted;
 			const colLines = [fitCell(paint(` ${isFocusedCol ? glyphs.caretDown : glyphs.caretRight} ${cleanText(col.label)} (${cards.length})`, colColor, isFocusedCol ? PALETTE.bold : ""), colWidth)];
-			if (columnBodyHeight >= 2) colLines.push(padRight(` ${paint("─".repeat(Math.max(1, colWidth - 2)), isFocusedCol ? PALETTE.accent : PALETTE.border)}`, colWidth));
+			if (columnBodyHeight >= 2) colLines.push(padRight(` ${paint("─".repeat(Math.max(1, colWidth - 2)), isFocusedCol ? PALETTE.focus : PALETTE.border)}`, colWidth));
 			hits.add(xCursor, bodyStartRow, colWidth, columnBodyHeight, { type: "select_column", columnIndex: colIdx });
 
 			const headerRows = colLines.length;
