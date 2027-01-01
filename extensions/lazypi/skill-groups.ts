@@ -37,17 +37,30 @@ export interface ResolveSkillGroupsOptions {
 	cwd: string; homeDir?: string; customGroups?: Readonly<Record<string, string>>;
 }
 
+const GENERIC_SKILL_REPO_NAMES = new Set(["skills", "agent-skills", "agents-skills", "claude-skills", "pi-skills"]);
+
+function formatLockRepoGroup(rawSource: string): string | undefined {
+	const parts = rawSource
+		.trim()
+		.replace(/\.git$/i, "")
+		.split("/")
+		.filter(Boolean);
+	const repo = parts.at(-1)?.toLowerCase();
+	if (!repo) return undefined;
+	if (GENERIC_SKILL_REPO_NAMES.has(repo) && parts.length >= 2) {
+		const owner = parts.at(-2)?.toLowerCase();
+		if (owner && !owner.includes(".")) return `${owner}/${repo}`;
+	}
+	return repo;
+}
+
 function readSkillLockSources(paths: string[]): Map<string, string> {
 	const map = new Map<string, string>(); for (const lockPath of paths) {
 		if (!existsSync(lockPath)) continue; try {
 			const parsed = readJsonFile<{ skills?: Record<string, { source?: string; sourceUrl?: string }> }>(lockPath, {}); if (!parsed.skills || typeof parsed.skills !== "object") continue; for (const [skillName, info] of Object.entries(parsed.skills)) {
-				const rawSource = info?.source || info?.sourceUrl || ""; if (!rawSource) continue; const cleanRepo = rawSource
-					.replace(/\.git$/i, "")
-					.split("/")
-					.filter(Boolean)
-					.pop();
-				if (cleanRepo) {
-					map.set(skillName, cleanRepo.toLowerCase());
+				const rawSource = info?.source || info?.sourceUrl || ""; if (!rawSource) continue; const groupName = formatLockRepoGroup(rawSource);
+				if (groupName) {
+					map.set(skillName, groupName);
 				}
 			}
 		} catch {}
@@ -131,7 +144,12 @@ export function assignGroupColors(groups: Iterable<string>): Map<string, string>
 }
 
 export function resolveSkillGroups(skills: readonly SkillGroupCandidate[], options: ResolveSkillGroupsOptions): Map<string, { group: string; color: string }> {
-	const home = options.homeDir ?? homedir(); const lockSources = readSkillLockSources([join(home, ".agents", ".skill-lock.json"), join(options.cwd, ".agents", ".skill-lock.json")]);
+	const home = options.homeDir ?? homedir(); const lockSources = readSkillLockSources([
+		join(home, ".agents", ".skill-lock.json"),
+		join(home, "skills-lock.json"),
+		join(options.cwd, ".agents", ".skill-lock.json"),
+		join(options.cwd, "skills-lock.json"),
+	]);
 
 	const groupBySkill = new Map<string, string>();
 
