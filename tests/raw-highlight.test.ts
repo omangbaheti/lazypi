@@ -54,7 +54,7 @@ test("highlightRawToolOutput consistently highlights codemode sections, bash fil
 });
 
 test("CRLF, bare CR, non-SGR escapes, and compound RGB backgrounds are sanitized cleanly", () => {
-	assert.deepEqual(wrapPlain("line1\r\nline2\r\n", 40), ["line1", "line2", ""]); assert.equal(stripForcedBg("\x1b[1;32;48;2;10;20;30mOK\x1b[0m"), "\x1b[1;32mOK\x1b[0m"); assert.equal(stripForcedBg("\x1b[48:2:0:10:20:30;33mHI\x1b[0m"), "\x1b[33mHI\x1b[0m");
+	assert.deepEqual(wrapPlain("line1\r\nline2\r\n", 40), ["line1", "line2", ""]); assert.equal(stripForcedBg("\x1b[1;32;48;2;10;20;30mOK\x1b[0m"), "\x1b[1;32mOK\x1b[0m"); assert.equal(stripForcedBg("\x1b[48:2:0:10:20:30;33mHI\x1b[0m"), "\x1b[33mHI\x1b[0m"); assert.equal(stripForcedBg("\x1b[40;32mBG16\x1b[0m"), "\x1b[32mBG16\x1b[0m"); assert.equal(stripForcedBg("\x1b[38;2;45;105;200;48;2;30;30;40mRGB\x1b[0m"), "\x1b[38;2;45;105;200mRGB\x1b[0m"); assert.equal(stripForcedBg("\x1b[38;5;42mFG256\x1b[0m"), "\x1b[38;5;42mFG256\x1b[0m");
 	const outLines = highlightRawToolOutput(makeTool({ name: "bash", target: "curl" }), "10%\r50%\r\x1b[32m100%\x1b[0m\x1b[2J\x1b]0;title\x07\r\nnext\r\n");
 	assert.equal(outLines[0]?.includes("\r"), false); assert.equal(outLines[0]?.includes("\x1b[2J"), false); assert.equal(outLines[0]?.includes("\x1b]0;"), false); assert.equal(stripAnsi(outLines[0] ?? ""), "100%"); assert.equal(stripAnsi(outLines[1] ?? ""), "next");
 	assert.equal(sanitizeTerminalLine("abc\x1b[2J\x1b_pi:c\x07\x1b[33mdef\r"), "abc\x1b_pi:c\x07\x1b[33mdef"); const box = renderBoxPane({ title: "Test", width: 20, height: 3, focused: false, lines: ["hello\rworld"] }); assert.equal(box.join("\n").includes("\r"), false);
@@ -148,3 +148,4 @@ test("Raw tab aligns tool left separator with Thinking, Transcript spaces consec
 	assert.equal(trOut.find((l) => stripAnsi(l.line).includes("hello-from-bash") && l.toolIndex === 1 && !l.toolToggleRow)!.line.includes(DEFAULT_TOOL_OUTPUT_BG), true); const toolsOut: TranscriptLine[] = []; buildToolsLines(ckpt, 80, toolsOut);
 	assert.equal(toolsOut.find((l) => stripAnsi(l.line).includes("export const a = 1;"))!.line.includes(DEFAULT_TOOL_OUTPUT_BG), true);
 });
+

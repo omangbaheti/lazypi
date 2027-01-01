@@ -10,21 +10,33 @@ const INTERNAL_RESET_RE = /\x1b\[0?m/g;
 const STRIP_ALL_SGR_AND_CURSOR_RE = /\x1b_pi:c\x07|\x1b\[[0-9;:]*m/g;
 const CURSOR_MARKER_SENTINEL = "\uE000PI_CUR\uE001";
 
+const HAS_BG_SGR_RE = /\x1b\[(?:[0-9;:]*;)?(?:4[0-8]|10[0-7])(?:[;:m])/;
+
 export function stripForcedBg(text: string): string {
-	if (!text.includes("\x1b[") || (!text.includes("48;") && !text.includes("48:"))) return text;
+	if (!text.includes("\x1b[") || !HAS_BG_SGR_RE.test(text)) return text;
 	return text.replace(SGR_SEQUENCE_RE, (_full, paramsStr: string) => {
 		if (!paramsStr) return "\x1b[m";
 		const tokens = paramsStr.split(";");
 		const kept: string[] = [];
 		for (let i = 0; i < tokens.length; i++) {
 			const tok = tokens[i]!;
+			if (tok === "38" || tok === "58") {
+				const mode = tokens[i + 1];
+				const span = mode === "5" ? 3 : mode === "2" ? 5 : 1;
+				for (let k = 0; k < span && i + k < tokens.length; k++) kept.push(tokens[i + k]!);
+				i += span - 1;
+				continue;
+			}
 			if (tok === "48") {
 				const mode = tokens[i + 1];
 				if (mode === "5") i += 2;
 				else if (mode === "2") i += 4;
 				continue;
 			}
-			if (!tok.startsWith("48:")) kept.push(tok);
+			if (tok.startsWith("48:")) continue;
+			const n = Number(tok);
+			if (Number.isInteger(n) && ((n >= 40 && n <= 47) || (n >= 100 && n <= 107))) continue;
+			kept.push(tok);
 		}
 		return kept.length > 0 ? `\x1b[${kept.join(";")}m` : "";
 	});

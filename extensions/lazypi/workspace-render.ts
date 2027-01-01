@@ -1,5 +1,5 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { PALETTE, dimBackdropScreen, fillRow, formatRelativeAge, joinColumns, padRight, paint, paintInactiveSelectedRow, paintSelectedRow, renderBoxPane } from "./ansi.ts";
+import { PALETTE, dimBackdropScreen, fillRow, formatRelativeAge, joinColumns, padRight, paint, paintInactiveSelectedRow, paintSelectedRow, renderBoxPane, stripForcedBg } from "./ansi.ts";
 import { renderContextTreemapViewport } from "./context-treemap.ts";
 import { getActiveDiffCount, getAllChangedFiles, getCheckpointDiffFiles, renderDiffViewport } from "./diff-view.ts";
 import type { ExtensionsManager } from "./extensions-manager.ts";
@@ -116,7 +116,7 @@ function buildOutputTabCandidates(diffCount: number, toolCount?: number): TabCan
 
 function applyOutputCursorHighlight(v: WorkspaceHost, line: string, width: number, focused: boolean): string {
 	const padded = padRight(line, width);
-	return focused ? applyDiffRowBg(padded, resolveDiffHighlightBg(v.theme).cursorBg) : padded;
+	return focused ? applyDiffRowBg(stripForcedBg(padded), resolveDiffHighlightBg(v.theme).cursorBg) : padded;
 }
 
 function renderStatusPane(v: WorkspaceHost, width: number, height: number, startY: number, meta: SessionMeta, selectedCkpt: Checkpoint | undefined, counts: ReturnType<ExtensionsManager["getCounts"]>): string[] {
