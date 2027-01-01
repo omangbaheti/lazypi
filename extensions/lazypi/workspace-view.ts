@@ -205,8 +205,8 @@ function createInitialState(options: WorkspaceInitOptions) {
 		lastOutputMaxScroll: 0,
 		lastOutputTotalLines: 0,
 		lastOutputViewportHeight: 20,
-		transcriptAnchors: [] as TranscriptAnchor[],
-		lastTranscriptLines: [] as TranscriptLine[],
+		transcriptAnchors: [] as readonly TranscriptAnchor[],
+		lastTranscriptLines: [] as readonly TranscriptLine[],
 		lastPreviewCheckpoints: undefined as readonly Checkpoint[] | undefined,
 		pendingJumpToCheckpointId: options.selectedCheckpointId as string | undefined,
 		diffScope: "checkpoint" as DiffScope,
@@ -301,8 +301,8 @@ function createInitialState(options: WorkspaceInitOptions) {
 			lastOutputTotalLines: number;
 			lastOutputMaxScroll: number;
 			lastOutputViewportHeight: number;
-			transcriptAnchors: TranscriptAnchor[];
-			lastTranscriptLines: TranscriptLine[];
+			transcriptAnchors: readonly TranscriptAnchor[];
+			lastTranscriptLines: readonly TranscriptLine[];
 			diffListBounds: { startX: number; endX: number; startY: number; endY: number } | undefined;
 			lastContextItems: ContextTreemapItem[];
 			lastPreviewCheckpoints: readonly Checkpoint[] | undefined;

@@ -254,10 +254,13 @@ function getToolDisplayMeta(tool: ToolCallRecord, highlightSubagent = true) {
 	};
 }
 
+const PLAIN_ASCII_LINE_RE = /^[\x20-\x7e]*$/;
+
 function wrapHighlightedLines(highlighted: readonly string[], wrapWidth: number): string[] {
 	const out: string[] = [];
 	for (const hl of highlighted) {
 		if (!hl) out.push("");
+		else if (hl.length <= wrapWidth && PLAIN_ASCII_LINE_RE.test(hl)) out.push(hl);
 		else if (!hl.includes("\n") && !hl.includes("\r") && visibleWidth(hl) <= wrapWidth) out.push(hl);
 		else for (const wl of wrapPlain(hl, wrapWidth)) out.push(wl);
 	}
@@ -458,6 +461,14 @@ interface AssembledTranscriptCache {
 	refs: AssembledCkptRef[];
 	lines: TranscriptLine[];
 	anchors: TranscriptAnchor[];
+	headerCounts: number[];
+	selectedCheckpointId: string | undefined;
+	ageBucket: number;
+}
+
+export interface TranscriptViewResult {
+	lines: readonly TranscriptLine[];
+	anchors: readonly TranscriptAnchor[];
 }
 
 function captureCkptRefs(allCheckpoints: readonly Checkpoint[], count: number): AssembledCkptRef[] {
@@ -480,16 +491,36 @@ function ckptRefsMatch(refs: readonly AssembledCkptRef[], allCheckpoints: readon
 }
 
 export class TranscriptSectionCache {
-	private sectionCache = new LruCache<string, CachedSection>(128, 16 * 1024 * 1024, (e) => e.bytes);
-	private toolBlockCache = new LruCache<string, CachedSection>(128, 6 * 1024 * 1024, (e) => e.bytes);
-	private assembledCache: AssembledTranscriptCache | undefined;
-	private prefixCache: AssembledTranscriptCache | undefined;
+	private sectionCache = new LruCache<string, CachedSection>(256, 48 * 1024 * 1024, (e) => e.bytes);
+	private toolBlockCache = new LruCache<string, CachedSection>(512, 24 * 1024 * 1024, (e) => e.bytes);
+	private assembledByMode: { compact?: AssembledTranscriptCache; raw?: AssembledTranscriptCache } = {};
+	private prefixByMode: { compact?: AssembledTranscriptCache; raw?: AssembledTranscriptCache } = {};
 
 	clear(): void {
 		this.sectionCache.clear();
 		this.toolBlockCache.clear();
-		this.assembledCache = undefined;
-		this.prefixCache = undefined;
+		this.assembledByMode = {};
+		this.prefixByMode = {};
+	}
+
+	getRawTranscriptView(
+		allCheckpoints: readonly Checkpoint[],
+		selectedCheckpointId: string | undefined,
+		width: number,
+		markdown: TranscriptMarkdownRenderer,
+		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
+	): TranscriptViewResult {
+		return this.getTranscriptView(allCheckpoints, selectedCheckpointId, width, markdown, true, theme);
+	}
+
+	getFullTranscriptView(
+		allCheckpoints: readonly Checkpoint[],
+		selectedCheckpointId: string | undefined,
+		width: number,
+		markdown: TranscriptMarkdownRenderer,
+		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
+	): TranscriptViewResult {
+		return this.getTranscriptView(allCheckpoints, selectedCheckpointId, width, markdown, false, theme);
 	}
 
 	buildRawTranscriptLines(
@@ -500,7 +531,12 @@ export class TranscriptSectionCache {
 		out: TranscriptLine[],
 		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
 	): TranscriptAnchor[] {
-		return this.buildTranscript(allCheckpoints, selectedCheckpointId, width, markdown, out, true, theme);
+		const baseOffset = out.length;
+		const view = this.getTranscriptView(allCheckpoints, selectedCheckpointId, width, markdown, true, theme);
+		for (let i = 0; i < view.lines.length; i++) out.push(view.lines[i]!);
+		return baseOffset === 0
+			? view.anchors.slice()
+			: view.anchors.map((a) => ({ checkpointId: a.checkpointId, startLine: a.startLine + baseOffset, endLine: a.endLine + baseOffset }));
 	}
 
 	buildFullTranscriptLines(
@@ -511,66 +547,106 @@ export class TranscriptSectionCache {
 		out: TranscriptLine[],
 		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
 	): TranscriptAnchor[] {
-		return this.buildTranscript(allCheckpoints, selectedCheckpointId, width, markdown, out, false, theme);
+		const baseOffset = out.length;
+		const view = this.getTranscriptView(allCheckpoints, selectedCheckpointId, width, markdown, false, theme);
+		for (let i = 0; i < view.lines.length; i++) out.push(view.lines[i]!);
+		return baseOffset === 0
+			? view.anchors.slice()
+			: view.anchors.map((a) => ({ checkpointId: a.checkpointId, startLine: a.startLine + baseOffset, endLine: a.endLine + baseOffset }));
 	}
 
 	private buildVersionRangeKey(
 		allCheckpoints: readonly Checkpoint[],
 		count: number,
-		selectedCheckpointId: string | undefined,
 		width: number,
 		raw: boolean,
 		toolOutputBg: string,
 		glyphSig: string,
-		ageBucket: number,
 	): string | undefined {
 		if (count <= 0) return undefined;
-		let selInRange = "";
-		const parts: string[] = [raw ? "r" : "c", String(width), String(ageBucket), toolOutputBg, glyphSig, String(count)];
+		const parts: string[] = [raw ? "r" : "c", String(width), toolOutputBg, glyphSig, String(count)];
 		for (let i = 0; i < count; i++) {
 			const c = allCheckpoints[i]!;
 			if (c.version === undefined) return undefined;
-			if (c.id === selectedCheckpointId) selInRange = c.id;
 			parts.push(`${c.id}:${c.version}:${c.streaming ? 1 : 0}:${c.livePhase ?? ""}:${getToolsExpandedSig(c.tools)}`);
 		}
-		parts.push(selInRange);
 		return parts.join("|");
 	}
 
-	private buildTranscript(
+	private patchCachedHeadersInPlace(
+		cached: AssembledTranscriptCache,
+		allCheckpoints: readonly Checkpoint[],
+		count: number,
+		selectedCheckpointId: string | undefined,
+		width: number,
+		now: number,
+		ageBucket: number,
+	): boolean {
+		const ageChanged = cached.ageBucket !== ageBucket;
+		const selChanged = cached.selectedCheckpointId !== selectedCheckpointId;
+		if (!ageChanged && !selChanged) return true;
+		const oldSel = cached.selectedCheckpointId;
+		const scratch: TranscriptLine[] = [];
+		for (let i = 0; i < count; i++) {
+			const ckpt = allCheckpoints[i]!;
+			if (!ageChanged && ckpt.id !== oldSel && ckpt.id !== selectedCheckpointId) continue;
+			const anchor = cached.anchors[i];
+			const expectedCount = cached.headerCounts[i];
+			if (!anchor || expectedCount === undefined) return false;
+			scratch.length = 0;
+			this.appendHeaderLines(ckpt, ckpt.id === selectedCheckpointId, width, now, scratch);
+			if (scratch.length !== expectedCount) return false;
+			for (let k = 0; k < scratch.length; k++) cached.lines[anchor.startLine + k] = scratch[k]!;
+		}
+		cached.selectedCheckpointId = selectedCheckpointId;
+		cached.ageBucket = ageBucket;
+		return true;
+	}
+
+	private getTranscriptView(
 		allCheckpoints: readonly Checkpoint[],
 		selectedCheckpointId: string | undefined,
 		width: number,
 		markdown: TranscriptMarkdownRenderer,
-		out: TranscriptLine[],
 		raw: boolean,
 		theme?: { getBgAnsi?: (color: "toolPendingBg") => string },
-	): TranscriptAnchor[] {
+	): TranscriptViewResult {
 		const now = Date.now();
-		const ageBucket = Math.floor(now / 15_000);
+		const ageBucket = Math.floor(now / 60_000);
 		const toolOutputBg = resolveToolOutputBg(theme);
 		const g = getGlyphs();
 		const glyphSig = `${g.diamond}${g.promptChevron}${g.leftBarThin}${g.check}${g.cross}${g.caretRight}${g.caretDown}${g.star}`;
-		const baseOffset = out.length;
-		const fullKey = this.buildVersionRangeKey(allCheckpoints, allCheckpoints.length, selectedCheckpointId, width, raw, toolOutputBg, glyphSig, ageBucket);
-		if (fullKey && this.assembledCache?.key === fullKey && ckptRefsMatch(this.assembledCache.refs, allCheckpoints, allCheckpoints.length)) {
-			for (let i = 0; i < this.assembledCache.lines.length; i++) out.push(this.assembledCache.lines[i]!);
-			return baseOffset === 0
-				? this.assembledCache.anchors.slice()
-				: this.assembledCache.anchors.map((a) => ({ checkpointId: a.checkpointId, startLine: a.startLine + baseOffset, endLine: a.endLine + baseOffset }));
+		const modeKey = raw ? "raw" : "compact";
+		const fullKey = this.buildVersionRangeKey(allCheckpoints, allCheckpoints.length, width, raw, toolOutputBg, glyphSig);
+		const cachedFull = this.assembledByMode[modeKey];
+		if (
+			fullKey &&
+			cachedFull?.key === fullKey &&
+			ckptRefsMatch(cachedFull.refs, allCheckpoints, allCheckpoints.length) &&
+			this.patchCachedHeadersInPlace(cachedFull, allCheckpoints, allCheckpoints.length, selectedCheckpointId, width, now, ageBucket)
+		) {
+			return { lines: cachedFull.lines, anchors: cachedFull.anchors };
 		}
 
+		const lines: TranscriptLine[] = [];
 		const anchors: TranscriptAnchor[] = [];
+		const headerCounts: number[] = [];
 		const sepLine = `  ${paint("─".repeat(Math.max(4, width - 4)), PALETTE.border)}`;
 		let startIdx = 0;
 		if (allCheckpoints.length > 1) {
 			const prefixCount = allCheckpoints.length - 1;
-			const prefixKey = this.buildVersionRangeKey(allCheckpoints, prefixCount, selectedCheckpointId, width, raw, toolOutputBg, glyphSig, ageBucket);
-			if (prefixKey && this.prefixCache?.key === prefixKey && ckptRefsMatch(this.prefixCache.refs, allCheckpoints, prefixCount)) {
-				for (let i = 0; i < this.prefixCache.lines.length; i++) out.push(this.prefixCache.lines[i]!);
-				for (let i = 0; i < this.prefixCache.anchors.length; i++) {
-					const a = this.prefixCache.anchors[i]!;
-					anchors.push({ checkpointId: a.checkpointId, startLine: a.startLine + baseOffset, endLine: a.endLine + baseOffset });
+			const prefixKey = this.buildVersionRangeKey(allCheckpoints, prefixCount, width, raw, toolOutputBg, glyphSig);
+			const cachedPrefix = this.prefixByMode[modeKey];
+			if (
+				prefixKey &&
+				cachedPrefix?.key === prefixKey &&
+				ckptRefsMatch(cachedPrefix.refs, allCheckpoints, prefixCount) &&
+				this.patchCachedHeadersInPlace(cachedPrefix, allCheckpoints, prefixCount, selectedCheckpointId, width, now, ageBucket)
+			) {
+				for (let i = 0; i < cachedPrefix.lines.length; i++) lines.push(cachedPrefix.lines[i]!);
+				for (let i = 0; i < cachedPrefix.anchors.length; i++) {
+					anchors.push(cachedPrefix.anchors[i]!);
+					headerCounts.push(cachedPrefix.headerCounts[i]!);
 				}
 				startIdx = prefixCount;
 			}
@@ -578,34 +654,42 @@ export class TranscriptSectionCache {
 
 		for (let i = startIdx; i < allCheckpoints.length; i++) {
 			const ckpt = allCheckpoints[i]!;
-			if (i > 0) out.push({ line: "" }, { line: sepLine, checkpointId: ckpt.id });
-			const startLine = out.length;
-			this.appendHeaderLines(ckpt, ckpt.id === selectedCheckpointId, width, now, out);
-			for (const line of this.getOrBuildSection(ckpt, width, markdown, toolOutputBg, raw)) out.push(line);
-			anchors.push({ checkpointId: ckpt.id, startLine, endLine: Math.max(startLine, out.length - 1) });
+			if (i > 0) lines.push({ line: "" }, { line: sepLine, checkpointId: ckpt.id });
+			const startLine = lines.length;
+			this.appendHeaderLines(ckpt, ckpt.id === selectedCheckpointId, width, now, lines);
+			const headerLen = lines.length - startLine;
+			for (const line of this.getOrBuildSection(ckpt, width, markdown, toolOutputBg, raw)) lines.push(line);
+			anchors.push({ checkpointId: ckpt.id, startLine, endLine: Math.max(startLine, lines.length - 1) });
+			headerCounts.push(headerLen);
 			if (i === allCheckpoints.length - 2 && allCheckpoints.length > 1) {
 				const prefixCount = allCheckpoints.length - 1;
-				const prefixKey = this.buildVersionRangeKey(allCheckpoints, prefixCount, selectedCheckpointId, width, raw, toolOutputBg, glyphSig, ageBucket);
+				const prefixKey = this.buildVersionRangeKey(allCheckpoints, prefixCount, width, raw, toolOutputBg, glyphSig);
 				if (prefixKey) {
-					this.prefixCache = {
+					this.prefixByMode[modeKey] = {
 						key: prefixKey,
 						refs: captureCkptRefs(allCheckpoints, prefixCount),
-						lines: baseOffset === 0 ? out.slice() : out.slice(baseOffset),
-						anchors: baseOffset === 0 ? anchors.slice() : anchors.map((a) => ({ checkpointId: a.checkpointId, startLine: a.startLine - baseOffset, endLine: a.endLine - baseOffset })),
+						lines: lines.slice(),
+						anchors: anchors.slice(),
+						headerCounts: headerCounts.slice(),
+						selectedCheckpointId,
+						ageBucket,
 					};
 				}
 			}
 		}
 
 		if (fullKey) {
-			this.assembledCache = {
+			this.assembledByMode[modeKey] = {
 				key: fullKey,
 				refs: captureCkptRefs(allCheckpoints, allCheckpoints.length),
-				lines: baseOffset === 0 ? out.slice() : out.slice(baseOffset),
-				anchors: baseOffset === 0 ? anchors.slice() : anchors.map((a) => ({ checkpointId: a.checkpointId, startLine: a.startLine - baseOffset, endLine: a.endLine - baseOffset })),
+				lines,
+				anchors,
+				headerCounts,
+				selectedCheckpointId,
+				ageBucket,
 			};
 		}
-		return anchors;
+		return { lines, anchors };
 	}
 
 	private appendHeaderLines(ckpt: Checkpoint, isCurrent: boolean, width: number, now: number, out: TranscriptLine[]): void {

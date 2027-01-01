@@ -408,7 +408,8 @@ function renderOutputContentViewport(v: WorkspaceHost, options: {
 
 	s.diffListBounds = undefined;
 	s.lastOutputViewportHeight = height;
-	const rawContentLines: TranscriptLine[] = [];
+	let rawContentLines: readonly TranscriptLine[] = [];
+	const mutableLines: TranscriptLine[] = [];
 	const fullCheckpoints = forkPreview ? forkPreview.checkpoints : v.checkpoints.getAll();
 	const omittedPreviewCount = forkPreview && !forkPreview.loading && (s.outputTab === "transcript" || s.outputTab === "raw") && fullCheckpoints.length > MAX_PREVIEW_CHECKPOINTS
 		? fullCheckpoints.length - MAX_PREVIEW_CHECKPOINTS
@@ -421,27 +422,29 @@ function renderOutputContentViewport(v: WorkspaceHost, options: {
 	if (forkPreview) {
 		const g = getGlyphs();
 		const previewGlyph = previewThread ? (previewThread.kind === "main" ? "●" : previewThread.kind === "fork" ? g.fork : g.diamond) : g.fork;
-		rawContentLines.push(
+		mutableLines.push(
 			{ line: `  ${paint(`${previewGlyph} ${previewThread ? "Thread Preview" : "Fork Preview"}`, PALETTE.inkMuted)}  ${paint("·", PALETTE.border)}  ${paint(forkPreview.node.name, PALETTE.ink, PALETTE.bold)} ${paint(`(${forkPreview.node.messageCount}m)`, PALETTE.inkMuted)}` },
 			{ line: `  ${paint("─".repeat(Math.max(4, width - 4)), PALETTE.border)}` },
 		);
 		if (omittedPreviewCount > 0) {
-			rawContentLines.push({ line: `  ${paint(`… ${omittedPreviewCount} earlier checkpoints (press Enter to open full thread)`, PALETTE.inkMuted, PALETTE.italic)}` });
+			mutableLines.push({ line: `  ${paint(`… ${omittedPreviewCount} earlier checkpoints (press Enter to open full thread)`, PALETTE.inkMuted, PALETTE.italic)}` });
 		}
 	}
 
 	if (forkPreview?.loading) {
 		s.transcriptAnchors = [];
 		const previewSummary = forkPreview.node.firstMessage.replace(/\s+/g, " ").trim();
-		if (previewSummary) rawContentLines.push({ line: "" }, { line: `  ${paint(truncateToWidth(previewSummary, Math.max(10, width - 4), "…"), PALETTE.ink)}` });
-		rawContentLines.push({ line: "" }, { line: paint("  Loading preview…", PALETTE.inkMuted, PALETTE.italic) });
+		if (previewSummary) mutableLines.push({ line: "" }, { line: `  ${paint(truncateToWidth(previewSummary, Math.max(10, width - 4), "…"), PALETTE.ink)}` });
+		mutableLines.push({ line: "" }, { line: paint("  Loading preview…", PALETTE.inkMuted, PALETTE.italic) });
+		rawContentLines = mutableLines;
 	} else if (allCheckpoints.length === 0 && forkPreview) {
 		s.transcriptAnchors = [];
-		rawContentLines.push({ line: "" }, { line: paint(previewThread ? "  No messages recorded in this thread yet." : "  No messages recorded in this fork yet.", PALETTE.inkMuted) });
+		mutableLines.push({ line: "" }, { line: paint(previewThread ? "  No messages recorded in this thread yet." : "  No messages recorded in this fork yet.", PALETTE.inkMuted) });
+		rawContentLines = mutableLines;
 	} else if (allCheckpoints.length === 0) {
 		s.transcriptAnchors = [];
 		const hintRow = (key: string, desc: string) => `  ${paint(key.padEnd(10), PALETTE.ink, PALETTE.bold)}${paint(desc, PALETTE.inkMuted)}`;
-		rawContentLines.push(
+		mutableLines.push(
 			{ line: "" },
 			{ line: `  ${paint("LazyPi", PALETTE.accent, PALETTE.bold)} ${paint("— Keyboard-first workspace for Pi", PALETTE.inkMuted)}` },
 			{ line: "" },
@@ -450,10 +453,34 @@ function renderOutputContentViewport(v: WorkspaceHost, options: {
 			{ line: hintRow("1–4 · j/k", "Switch panes · browse threads, checkpoints & output") },
 			{ line: hintRow("z · ?", "Zen mode · keybindings") },
 		);
-	} else if (s.outputTab === "transcript") s.transcriptAnchors = activeCache.buildFullTranscriptLines(allCheckpoints, activeSelId, width, v.markdown, rawContentLines, v.theme);
-	else if (s.outputTab === "raw") s.transcriptAnchors = activeCache.buildRawTranscriptLines(allCheckpoints, activeSelId, width, v.markdown, rawContentLines, v.theme);
-	else if (selectedCkpt && s.outputTab === "tools") { s.transcriptAnchors = []; buildToolsLines(selectedCkpt, width, rawContentLines, v.theme); }
-	else if (selectedCkpt) { s.transcriptAnchors = []; buildThinkingLines(selectedCkpt, width, rawContentLines); }
+		rawContentLines = mutableLines;
+	} else if (s.outputTab === "transcript") {
+		if (mutableLines.length === 0) {
+			const view = activeCache.getFullTranscriptView(allCheckpoints, activeSelId, width, v.markdown, v.theme);
+			rawContentLines = view.lines;
+			s.transcriptAnchors = view.anchors;
+		} else {
+			s.transcriptAnchors = activeCache.buildFullTranscriptLines(allCheckpoints, activeSelId, width, v.markdown, mutableLines, v.theme);
+			rawContentLines = mutableLines;
+		}
+	} else if (s.outputTab === "raw") {
+		if (mutableLines.length === 0) {
+			const view = activeCache.getRawTranscriptView(allCheckpoints, activeSelId, width, v.markdown, v.theme);
+			rawContentLines = view.lines;
+			s.transcriptAnchors = view.anchors;
+		} else {
+			s.transcriptAnchors = activeCache.buildRawTranscriptLines(allCheckpoints, activeSelId, width, v.markdown, mutableLines, v.theme);
+			rawContentLines = mutableLines;
+		}
+	} else if (selectedCkpt && s.outputTab === "tools") {
+		s.transcriptAnchors = [];
+		buildToolsLines(selectedCkpt, width, mutableLines, v.theme);
+		rawContentLines = mutableLines;
+	} else if (selectedCkpt) {
+		s.transcriptAnchors = [];
+		buildThinkingLines(selectedCkpt, width, mutableLines);
+		rawContentLines = mutableLines;
+	}
 
 	const isTranscript = v.isTranscriptView();
 	const hasCursor = v.hasOutputLineCursor();

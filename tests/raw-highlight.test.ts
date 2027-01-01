@@ -149,3 +149,25 @@ test("Raw tab aligns tool left separator with Thinking, Transcript spaces consec
 	assert.equal(toolsOut.find((l) => stripAnsi(l.line).includes("export const a = 1;"))!.line.includes(DEFAULT_TOOL_OUTPUT_BG), true);
 });
 
+test("TranscriptSectionCache reuses zero-copy Raw lines across checkpoint selection changes and Transcript/Raw switches", () => {
+	const store = new CheckpointStore();
+	store.onUserPrompt("First turn");
+	store.onToolStart("t1", "bash", { command: "echo one" });
+	store.onToolEnd("t1", "bash", { content: [{ type: "text", text: "line-one" }] }, false);
+	store.onAssistantEnd([{ type: "text", text: "Reply 1" }]);
+	store.onAgentEnd();
+	store.onUserPrompt("Second turn");
+	store.onAssistantEnd([{ type: "text", text: "Reply 2" }]);
+	store.onAgentEnd();
+
+	const ckpts = store.getAll();
+	const cache = new TranscriptSectionCache();
+	const md = new TranscriptMarkdownRenderer();
+	const v1 = cache.getRawTranscriptView(ckpts, "c01", 80, md);
+	const v2 = cache.getRawTranscriptView(ckpts, "c02", 80, md);
+	assert.equal(v1.lines, v2.lines);
+	const compact = cache.getFullTranscriptView(ckpts, "c02", 80, md);
+	assert.notEqual(compact.lines, v1.lines);
+	const v3 = cache.getRawTranscriptView(ckpts, "c02", 80, md);
+	assert.equal(v3.lines, v1.lines);
+});
