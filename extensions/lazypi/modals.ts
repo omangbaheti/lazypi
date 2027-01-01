@@ -401,6 +401,8 @@ const EXT_HELP_EXTRA: Record<ExtensionsTab, HelpRow[]> = {
 		["c / C", "Collapse/expand skill group (or Space/Enter on header) · fold all"],
 		["A · a / n", "Toggle all skills off/on · enable all / disable all"],
 		["s / t / u", "Sort (Group / A-Z) · scope (Global / Project) · unset override"],
+		["+ / i · L", "Skills Manager (Add / Search · Lockfile)"],
+		["x · U", "Remove selected skill · check/update lockfile"],
 	],
 	mcp: [
 		["Space / Tab", "Toggle MCP server enabled / disabled"],

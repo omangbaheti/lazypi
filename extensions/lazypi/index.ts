@@ -13,6 +13,7 @@ import { createThreadsController, detectSubagentContextFast } from "./host-threa
 import { LiveStreamPublisher } from "./live-stream-preview.ts";
 import { loadLazyPiConfig, saveLazyPiConfig } from "./persistence.ts";
 import { PRESET_CONTEXT_MARKER, SubagentPresetStore, extractReferencedPresets, formatPresetContextBlock, toPresetModelOption } from "./presets-store.ts";
+import type { SkillsModalOpenOptions } from "./skills-modal.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
 import { expandSkillTagMentions, formatPromptForDisplay, parseSkillTagMentions } from "./skill-tags.ts";
 import { expandThreadTagMentions, parseThreadTagMentions } from "./thread-tags.ts";
@@ -56,6 +57,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let autocompleteInstalled = false, editorHookInstalled = false, inputGuardInstalled = false;
 	let pendingForkRequest: { checkpointId: string; entryId: string; name: string } | undefined;
 	let pendingPresetsModalArg: string | undefined;
+	let pendingSkillsModalOpts: SkillsModalOpenOptions | undefined;
 	let shutdownGen = 0, gitRefreshSeq = 0, lastStreamRenderAt = 0, streamRenderIntervalMs = 50;
 	let mountTimer: ReturnType<typeof setTimeout> | undefined, refreshImmediate: ReturnType<typeof setImmediate> | undefined;
 	let gitRefreshTimer: ReturnType<typeof setTimeout> | undefined, streamRenderTimer: ReturnType<typeof setTimeout> | undefined;
@@ -270,6 +272,29 @@ export default function lazypi(pi: ExtensionAPI): void {
 		} catch (err) { state.notifyBoth(`Fork failed: ${err instanceof Error ? err.message : String(err)}`, "error", ctx); }
 	};
 
+	const parseSkillsCommandArgs = (args?: string): SkillsModalOpenOptions => {
+		const raw = (args ?? "").trim();
+		if (!raw) return { tab: "add" };
+		const lower = raw.toLowerCase();
+		if (lower === "lock" || lower === "lockfile" || lower === "list") return { tab: "lockfile" };
+		if (lower === "check" || lower === "update") return { tab: "lockfile", autoCheck: true };
+		if (lower.startsWith("add ")) return { tab: "add", initialQuery: raw.slice(4).trim() };
+		if (lower.startsWith("find ") || lower.startsWith("search ")) return { tab: "add", initialQuery: raw.replace(/^(?:find|search)\s+/i, "").trim() };
+		return { tab: "add", initialQuery: raw };
+	};
+
+	const openSkillsPopup = async (args: string | undefined, ctx: ExtensionContext) => {
+		await (await ensureExtensions()).refresh(ctx);
+		if (!ctx.hasUI || ctx.mode !== "tui") {
+			ctx.ui?.notify?.("Skills Manager requires interactive LazyPi TUI", "info");
+			return;
+		}
+		await ensureOverlayModules();
+		const opts = parseSkillsCommandArgs(args);
+		if (!state.lazyPiEnabled || !state.overlayMounted) { pendingSkillsModalOpts = opts; setLazyPiEnabled(true, ctx); }
+		if (state.view) { pendingSkillsModalOpts = undefined; state.view.openSkillsModal(opts); state.requestRender(); }
+	};
+
 	const openPresetsPopup = async (args: string | undefined, ctx: ExtensionContext) => {
 		state.presetStore.reload(ctx.cwd);
 		await (await ensureExtensions()).refresh(ctx);
@@ -299,11 +324,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (/^\/btw(?:\s|$)/i.test(text)) { if (state.view) await state.view.dispatchTaskboardSlash(text); else ctx.ui?.notify?.("BTW overlay requires LazyPi UI", "info"); return; }
 		if (maybeHasHandoffTrigger(text) && (await services.executeHandoff(text, ctx))) return;
 		if (/^\/(?:apply-preset|preset-apply)(?:\s|$)/i.test(text)) { await services.handleApplyPresetCommand(text.replace(/^\/(?:apply-preset|preset-apply)\s*/i, "").trim(), ctx); return; }
-		if (text.startsWith("/") && !/^\/(?:presets|lazypi)(?:\s|$)/i.test(text) && state.view) {
+		if (text.startsWith("/") && !/^\/(?:presets|skills|lazypi)(?:\s|$)/i.test(text) && state.view) {
 			await services.prepareForSlash(text.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "");
 			if (await state.view.dispatchTaskboardSlash(text)) return;
 		}
 		if (/^\/presets(?:\s|$)/i.test(text)) { await openPresetsPopup(text.slice(8).trim(), ctx); return; }
+		if (/^\/skills(?:\s|$)/i.test(text)) { await openSkillsPopup(text.slice(7).trim(), ctx); return; }
 		if (/^\/lazypi(?:\s|$)/i.test(text)) {
 			const sub = text.slice(7).trim();
 			if (/^(?:fork(?:\s|$)|fork-pending$|switch-pending$)/i.test(sub)) { submitViaEditorOrUser(text); return; }
@@ -438,6 +464,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 					},
 				});
 				if (pendingPresetsModalArg !== undefined) { const arg = pendingPresetsModalArg; pendingPresetsModalArg = undefined; state.view.openPresetsModal(arg); }
+				if (pendingSkillsModalOpts !== undefined) { const opts = pendingSkillsModalOpts; pendingSkillsModalOpts = undefined; state.view.openSkillsModal(opts); }
 				threads.syncUiFromThreadStore(ctx, false);
 				return state.view;
 			},
@@ -556,6 +583,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		pi.registerCommand(name, { description, ...extra, handler: async (args, ctx) => { state.lastCtx = ctx; const a = (args ?? "").trim(); await runLazyPiCommand(a ? `${name} ${a}` : name, ctx); } });
 	}
 	pi.registerCommand("presets", { description: "Configure LazyPi subagent presets (@name) in a popup modal", handler: async (args, ctx) => { state.lastCtx = ctx; await openPresetsPopup(args, ctx); } });
+	pi.registerCommand("skills", { description: "Add, search, update, or remove skills in LazyPi (npx skills)", handler: async (args, ctx) => { state.lastCtx = ctx; await openSkillsPopup(args, ctx); } });
 	pi.registerCommand("lazypi", {
 		description: "Open LazyPi TUI or run subcommand (on | off | zen | presets | context | raw | fork | forks | skills | plugins | mcp | checkpoints | reload)",
 		getArgumentCompletions: (prefix) => {

@@ -970,10 +970,13 @@ export function renderWorkspace(v: WorkspaceHost, width: number): string[] {
 					autoRecall: s.autoRecallThread, hitRegions: v.hitRegistry.all(),
 				});
 			}
-			v.syncCursorBlink(v.isPresetsModalOpen() || v.taskboardHub.isAnyModalOpen() || s.threadPickerOpen || s.forkModalOpen || s.quickJumpOpen || (s.activeFocus === "extensions" && s.extFilterMode));
+			v.syncCursorBlink(v.isPresetsModalOpen() || (v.isSkillsModalOpen() && v.skillsModal.isTextInputFocused()) || v.taskboardHub.isAnyModalOpen() || s.threadPickerOpen || s.forkModalOpen || s.quickJumpOpen || (s.activeFocus === "extensions" && s.extFilterMode));
 			if (v.isPresetsModalOpen()) {
 				dimBackdropScreen(screen);
 				v.presetsModal.composite(screen, safeWidth, termHeight, s.cursorBlinkVisible);
+			} else if (v.isSkillsModalOpen()) {
+				dimBackdropScreen(screen);
+				v.skillsModal.composite(screen, safeWidth, termHeight, s.cursorBlinkVisible);
 			} else if (v.taskboardHub.isAnyModalOpen()) {
 				v.taskboardHub.compositeActiveModal(screen, safeWidth, termHeight, s.streamSpinnerFrame);
 			} else if (s.threadPickerOpen || s.forkModalOpen || s.quickJumpOpen || s.helpOpen) {

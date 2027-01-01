@@ -61,6 +61,7 @@ export function handleWorkspaceMouse(v: WorkspaceHost, event: TuiMouseEvent): Tu
 		return { handled: true, render: false };
 	}
 	if (v.isPresetsModalOpen()) { s.panelSelection = undefined; return v.presetsModal.handleMouse(event); }
+	if (v.isSkillsModalOpen()) { s.panelSelection = undefined; return v.skillsModal.handleMouse(event); }
 	if (v.taskboardHub.isAnyModalOpen()) { s.panelSelection = undefined; return { handled: true, render: v.taskboardHub.handleMouse(event) }; }
 	if (v.taskboardHub.isDiffReviewActive()) {
 		s.panelSelection = undefined;
@@ -226,6 +227,7 @@ export function dispatchHitAction(v: WorkspaceHost, action: HitRegion["action"])
 		case "toggle_skill_scope": v.focusPane("extensions"); v.toggleSkillScope(); return;
 		case "toggle_skill_sort": v.focusPane("extensions"); v.toggleSkillSort(); return;
 		case "toggle_all_skills": v.focusPane("extensions"); v.toggleAllSkills(); return;
+		case "open_skills_modal": v.openSkillsModal({ tab: "add", scope: v.getSkillScope() === "project" ? "project" : "user" }); return;
 		case "toggle_mcp_scope": v.focusPane("extensions"); v.toggleMcpScope(); return;
 		case "select_mcp_tool": {
 			v.focusPane("extensions");
@@ -325,6 +327,7 @@ export function dispatchHitAction(v: WorkspaceHost, action: HitRegion["action"])
 			s.helpOpen = false;
 			s.helpScroll = 0;
 			if (v.isPresetsModalOpen()) v.presetsModal.close();
+			if (v.isSkillsModalOpen()) v.skillsModal.close();
 			return;
 		case "open_help": s.helpOpen = true; s.helpScroll = 0; return;
 		case "open_quickjump": v.openQuickJump(); return;

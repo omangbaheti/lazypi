@@ -14,6 +14,8 @@ import type { ActiveSubmenuBounds } from "./modals.ts";
 import { type PanelContentRect, type PanelSelectionState, extractPanelSelectionText } from "./mouse.ts";
 import type { InPlacePresetManager, PresetSessionAdapter } from "./preset-apply.ts";
 import { PresetsModalController, type PresetsModalDeps } from "./presets-modal.ts";
+import type { SkillsCliClient } from "./skills-cli.ts";
+import { SkillsModalController, type SkillsModalOpenOptions } from "./skills-modal.ts";
 import { SubagentPresetStore } from "./presets-store.ts";
 import { PromptInput, type PromptSubmitEvent, STREAM_WAVE_POSITIONS } from "./prompt-input.ts";
 import type { ProviderQuotaSnapshot } from "./quota-tracker.ts";
@@ -153,6 +155,7 @@ interface WorkspaceInitOptions {
 	extensions: ExtensionsManager;
 	fuzzy: FuzzyCommandEngine;
 	presets?: SubagentPresetStore;
+	skillsCliClient?: SkillsCliClient;
 	callbacks: WorkspaceCallbacks;
 	zenMode?: boolean;
 	autoRecallThread?: boolean;
@@ -358,7 +361,9 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	readonly s: WorkspaceState;
 
 	private readonly presetStore: SubagentPresetStore;
+	private readonly skillsCliClient?: SkillsCliClient;
 	private _presetsModal?: PresetsModalController;
+	private _skillsModal?: SkillsModalController;
 
 	constructor(options: WorkspaceInitOptions) {
 		this.tui = options.tui;
@@ -371,6 +376,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.prompt = new PromptInput(options.fuzzy);
 		const initialCwd = options.callbacks.getSessionMeta().cwd ?? "";
 		this.presetStore = options.presets ?? new SubagentPresetStore({ cwd: initialCwd });
+		this.skillsCliClient = options.skillsCliClient;
 		this.s = createInitialState(options);
 		const cb = this.callbacks;
 		this.taskboardHub = new TaskboardHub({
@@ -379,7 +385,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 			onStatusMessage: (msg) => this.showToast(msg),
 			onHandoff: cb.onHandoffTrigger ? (args) => cb.onHandoffTrigger?.(args) : undefined,
 			onPresets: (args) => this.openPresetsModal(args),
-			isNavMode: () => this.s.activeFocus !== "prompt" && !this.isPresetsModalOpen() && !this.s.forkModalOpen && !this.s.threadPickerOpen && !this.s.quickJumpOpen && !this.s.helpOpen,
+			isNavMode: () => this.s.activeFocus !== "prompt" && !this.isPresetsModalOpen() && !this.isSkillsModalOpen() && !this.s.forkModalOpen && !this.s.threadPickerOpen && !this.s.quickJumpOpen && !this.s.helpOpen,
 			getTheme: () => this.theme,
 			isDiffFocused: () => this.s.outputTab === "diff" && (this.s.activeFocus === "output" || this.s.zenMode),
 			getDiffFiles: () => this.getActiveDiffFilesForReview(),
@@ -438,6 +444,23 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		}));
 	}
 
+	get skillsModal(): SkillsModalController {
+		return (this._skillsModal ??= new SkillsModalController({
+			client: this.skillsCliClient,
+			getProjectCwd: () => this.callbacks.getSessionMeta().cwd || process.cwd(),
+			getInstalledSkillNames: () => new Set(this.extensions.getSkills().map((sk) => sk.name)),
+			onRequestRender: () => this.tui.requestRender(),
+			onSkillsChanged: async () => {
+				await this.callbacks.onRefreshAll();
+				this.prompt.refreshSuggestions();
+				this.invalidate();
+				this.tui.requestRender();
+			},
+			onReloadSession: () => this.callbacks.onReloadSession(),
+			showToast: (msg) => this.showToast(msg, 3500),
+		}));
+	}
+
 	invalidate(): void {
 		this.transcriptCache.clear();
 		this.forkPreviewCache.clear();
@@ -453,6 +476,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		if (this.s.cursorBlinkTimer) { clearInterval(this.s.cursorBlinkTimer); this.s.cursorBlinkTimer = undefined; }
 		if (this.s.previewDebounceTimer) { clearTimeout(this.s.previewDebounceTimer); this.s.previewDebounceTimer = undefined; }
 		this.callbacks.onPreviewThreadTargetChanged?.(undefined, false);
+		this._skillsModal?.close();
 		this.taskboardHub.dispose();
 		this.transcriptCache.clear();
 		this.forkPreviewCache.clear();
@@ -541,6 +565,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	isThreadPickerOpen(): boolean { return this.s.threadPickerOpen; }
 	isForkModalWorktree(): boolean { return this.s.forkModalWorktree; }
 	isPresetsModalOpen(): boolean { return this._presetsModal?.isOpen() ?? false; }
+	isSkillsModalOpen(): boolean { return this._skillsModal?.isOpen() ?? false; }
 	getTranscriptCursor(): number { return this.s.transcriptCursor; }
 	getDiffSubFocus(): "files" | "diff" { return this.s.diffSubFocus; }
 	getSidebarWidthRatio(): number { return this.s.sidebarWidthRatio; }
@@ -582,6 +607,7 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 		this.s.quickJumpOpen = false;
 		this.s.helpOpen = false;
 		this._presetsModal?.close();
+		this._skillsModal?.close();
 	}
 
 	openForkModal(checkpointId?: string, worktree = false): void {
@@ -669,7 +695,14 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 
 	openPresetsModal(initialArg?: string): void {
 		this.s.forkModalOpen = false; this.s.quickJumpOpen = false; this.s.helpOpen = false;
+		this._skillsModal?.close();
 		this.presetsModal.open(initialArg);
+		this.tui.requestRender();
+	}
+
+	openSkillsModal(options?: SkillsModalOpenOptions): void {
+		this.closeBuiltInModals();
+		this.skillsModal.open(options);
 		this.tui.requestRender();
 	}
 

@@ -294,7 +294,12 @@ export function renderExtensionsPane(options: {
 
 	const listSpace = Math.max(1, height - 2 - (rowOffsetY - 1));
 	if (extItems.length === 0) {
-		extBody.push(paint(extensionsTab === "mcp" && !extFilterQuery ? " No MCP servers in mcp.json" : " No matches", PALETTE.inkMuted));
+		if (extensionsTab === "skills" && !extFilterQuery) {
+			extBody.push(paint(" No skills · press + to add", PALETTE.inkMuted));
+			hitRegions.push({ x: ox + 1, y: startY + rowOffsetY, width: extInnerW, height: 1, action: { type: "open_skills_modal" } });
+		} else {
+			extBody.push(paint(extensionsTab === "mcp" && !extFilterQuery ? " No MCP servers in mcp.json" : " No matches", PALETTE.inkMuted));
+		}
 	} else if (extensionsTab === "skills") {
 		const displayRows = buildSkillDisplayRows(extItems, sortMode, options.collapsedSkillGroups, extFilterQuery);
 		let resolvedGroup = sortMode === "group" ? options.selectedSkillGroup : undefined;

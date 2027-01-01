@@ -397,6 +397,29 @@ function handleExtensionsKey(v: WorkspaceHost, data: string, ch: string | undefi
 		if (ch === "s") { v.toggleSkillSort(); return; }
 		if (ch === "A") { v.toggleAllSkills(); return; }
 		if (ch === "u") { if (s.selectedSkillGroup === undefined) resetSkillOverride(); return; }
+		if (ch === "+" || ch === "i") {
+			v.openSkillsModal({ tab: "add", scope: v.getSkillScope() === "project" ? "project" : "user" });
+			return;
+		}
+		if (ch === "L") {
+			v.openSkillsModal({ tab: "lockfile", scope: v.getSkillScope() === "project" ? "project" : "user" });
+			return;
+		}
+		if (ch === "U") {
+			v.openSkillsModal({ tab: "lockfile", scope: v.getSkillScope() === "project" ? "project" : "user", autoCheck: true });
+			return;
+		}
+		if (ch === "x" && s.selectedSkillGroup === undefined) {
+			const target = items[s.extCursor];
+			if (target) {
+				v.openSkillsModal({
+					tab: "lockfile",
+					scope: target.scope === "project" ? "project" : "user",
+					confirmRemoveSkill: target.name,
+				});
+			}
+			return;
+		}
 	}
 	if (s.extensionsTab === "mcp") {
 		if (ch === "t") { v.toggleMcpScope(); return; }
@@ -788,6 +811,7 @@ export function handleWorkspaceInput(v: WorkspaceHost, data: string): void {
 	}
 
 	if (v.isPresetsModalOpen()) { v.resetCursorBlink(); v.presetsModal.handleInput(data); v.tui.requestRender(); return; }
+	if (v.isSkillsModalOpen()) { v.resetCursorBlink(); v.skillsModal.handleInput(data); v.tui.requestRender(); return; }
 	if (v.taskboardHub.isAnyModalOpen()) { v.resetCursorBlink(); v.taskboardHub.handleKey(data); v.tui.requestRender(); return; }
 	if (v.taskboardHub.isDiffReviewActive()) {
 		v.resetCursorBlink();
