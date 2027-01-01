@@ -359,6 +359,7 @@ const STATIC_HELP: Record<string, HelpRow[]> = {
 		["x / X", "Resolve & park thread · bulk-resolve completed children"],
 		["H / u", "Toggle History view · unresolve & reopen thread"],
 		["r", "Rename selected thread"],
+		["Esc", "Focus prompt box"],
 	],
 	forks: [
 		["j / k · g / G", "Browse fork tree (previews in [4])"],
@@ -437,7 +438,7 @@ function buildContextHelp(focus: InputFocus, outputTab: OutputTab, extTab: Exten
 		const tabName = extTab === "skills" ? "Skills" : extTab === "plugins" ? "Plugins" : "MCP";
 		return {
 			label: `[3] ${tabName}`,
-			rows: [["j / k · g / G", "Move cursor · Ctrl+D / Ctrl+U page"], ["h / l · [ / ]", "Switch tab (Skills / Plugins / MCP)"], ["/", "Live filter list (Esc clears)"], ...EXT_HELP_EXTRA[extTab]],
+			rows: [["j / k · g / G", "Move cursor · Ctrl+D / Ctrl+U page"], ["h / l · [ / ]", "Switch tab (Skills / Plugins / MCP)"], ["/", "Live filter list (Esc clears)"], ["Esc", "Focus prompt box"], ...EXT_HELP_EXTRA[extTab]],
 		};
 	}
 	if (focus === "output" && (outputTab === "diff" || outputTab === "context")) {

@@ -461,5 +461,16 @@ test("LazyPi [3] Skills hotkeys (+, L, U, x) open Skills Manager in the expected
 	view.handleInput("\x1b");
 	assert.equal(view.isSkillsModalOpen(), false);
 
+	view.focusPane("extensions");
+	assert.equal(view.getActiveFocus(), "extensions");
+	view.handleInput("\x1b");
+	assert.equal(view.getActiveFocus(), "prompt");
+
+	view.focusPane("session");
+	assert.equal(view.getActiveFocus(), "session");
+	view.handleInput("\x1b");
+	assert.equal(view.getActiveFocus(), "prompt");
+	assert.equal(view.isThreadsFocused(), false);
+
 	view.dispose();
 });

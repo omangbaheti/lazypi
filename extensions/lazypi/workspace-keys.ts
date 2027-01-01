@@ -364,6 +364,7 @@ function handleExtensionsKey(v: WorkspaceHost, data: string, ch: string | undefi
 		return;
 	}
 
+	if (matchesKey(data, "escape")) { v.focusPane("prompt"); return; }
 	const items = v.getFilteredExtensions();
 	if (lowerJCount > 0) { v.moveExtensionsCursor(items, lowerJCount); v.tui.requestRender(); return; }
 	if (lowerKCount > 0) { v.moveExtensionsCursor(items, -lowerKCount); v.tui.requestRender(); return; }
@@ -971,6 +972,7 @@ export function handleWorkspaceInput(v: WorkspaceHost, data: string): void {
 	else if (s.activeFocus === "extensions") handleExtensionsKey(v, data, ch);
 	else if (s.activeFocus === "output") handleOutputKey(v, data, ch);
 	else if (s.activeFocus === "session") {
+		if (matchesKey(data, "escape")) { s.lastWorkspacePane = s.zenMode ? "output" : "checkpoints"; v.focusPane("prompt"); return; }
 		if (v.hasThreadTree()) handleThreadsKey(v, data, ch);
 		else if (ch === "j" || matchesKey(data, "down")) v.focusPane("checkpoints");
 		else if (ch === "l" || matchesKey(data, "right")) v.focusPane("output");
