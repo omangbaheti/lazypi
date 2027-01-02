@@ -20,7 +20,8 @@ import { SubagentPresetStore } from "./presets-store.ts";
 import { PromptInput, type PromptSubmitEvent, STREAM_WAVE_POSITIONS } from "./prompt-input.ts";
 import type { ProviderQuotaSnapshot } from "./quota-tracker.ts";
 import { TaskboardHub } from "./taskboard-hub.ts";
-import { getGlyphs } from "./terminal.ts";
+import { getGlyphs, openExternalUrl } from "./terminal.ts";
+import { renderFillBar } from "./ui-kit.ts";
 import { formatDisplayDir, fuzzyFindDirectories, getVisibleThreadNodes, normalizeCollapseKey, normalizeThreadFilter, normalizeThreadPath, type ThreadUiSyncState } from "./threads.ts";
 import { type TranscriptAnchor, type TranscriptLine, TranscriptSectionCache, formatRawCheckpointText } from "./transcript-renderer.ts";
 import type { Checkpoint, CheckpointFilter, DiffScope, ExtensionsTab, FileDiffRecord, ForkTreeNode, GitSummary, HitRegion, InputFocus, OutputTab, PaneId, PresetModelOption, PromptCacheSummary, SkillConfigScope, SkillSortMode, ThreadFilter, ThreadNode } from "./types.ts";
@@ -65,6 +66,7 @@ export interface WorkspaceCallbacks {
 	onAbortStreaming(): void;
 	onRequestExit?(): void;
 	onCopyText?(text: string): Promise<boolean | void> | boolean | void;
+	onOpenUrl?(url: string): Promise<boolean | void> | boolean | void;
 	getActiveSubmenu?(): { component: Component; title: string } | undefined;
 	getAvailableModels?(): PresetModelOption[];
 	getAvailableTools?(): Array<{ name: string; description: string }>;
@@ -125,24 +127,12 @@ export function parseContextPercentFromMeta(meta: { contextPercent?: number; con
 }
 
 export function renderContextFillBar(percent: number | undefined, barWidth = 8, padPercent = false): string {
-	const g = getGlyphs();
-	const isAscii = g.waveOn === "#";
-	const fillChar = isAscii ? "#" : "█";
-	const emptyChar = isAscii ? "-" : "░";
-	const w = Math.max(4, barWidth);
-	if (percent === undefined || !Number.isFinite(percent)) {
-		return `${paint(emptyChar.repeat(w), PALETTE.border)} ${paint(padPercent ? "—   " : "—", PALETTE.inkMuted)}`;
-	}
-	const clamped = Math.max(0, Math.min(100, percent));
-	const color = clamped >= 85 ? PALETTE.danger : PALETTE.accent;
-	const filledCells = Math.round((clamped / 100) * w);
-	const bar = filledCells > 0
-		? `${paint(fillChar.repeat(Math.min(w, filledCells)), color)}${filledCells < w ? paint(emptyChar.repeat(w - filledCells), PALETTE.border) : ""}`
-		: clamped > 0 && w >= 2
-			? `${paint(g.barTiny, color)}${paint(emptyChar.repeat(w - 1), PALETTE.border)}`
-			: paint(emptyChar.repeat(w), PALETTE.border);
-	const pctStr = padPercent ? `${Math.round(clamped)}%`.padEnd(4, " ") : `${Math.round(clamped)}%`;
-	return `${bar} ${paint(pctStr, color)}`;
+	return renderFillBar(percent, {
+		barWidth,
+		minWidth: 4,
+		showPercent: true,
+		padPercent,
+	});
 }
 
 const clampRatio = (v: number | undefined, lo: number, hi: number, def: number): number =>
@@ -504,6 +494,20 @@ export class LazyPiWorkspaceView implements Component, Focusable {
 	resetCursorBlink(): void {
 		this.s.cursorBlinkVisible = true;
 		if (this.s.cursorBlinkTimer) { clearInterval(this.s.cursorBlinkTimer); this.s.cursorBlinkTimer = undefined; this.syncCursorBlink(true); }
+	}
+
+	openLink(url: string): boolean {
+		if (!url) return false;
+		if (this.callbacks.onOpenUrl) {
+			void Promise.resolve(this.callbacks.onOpenUrl(url))
+				.then((ok) => this.showToast(ok === false ? "Could not open link" : `Opened ${url}`, 2200))
+				.catch(() => this.showToast("Could not open link", 2200));
+			return true;
+		}
+		const res = openExternalUrl(url);
+		if (!res.ok) return false;
+		this.showToast(`Opened ${res.label}`, 2200);
+		return true;
 	}
 
 	copyTextWithToast(text: string): void {

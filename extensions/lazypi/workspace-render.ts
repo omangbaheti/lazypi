@@ -12,7 +12,7 @@ import { getGlyphs, isWindowsTerminal } from "./terminal.ts";
 import { countThreadAttention, resolveCurrentProjectRoot } from "./threads.ts";
 import { type TranscriptLine, buildThinkingLines, buildToolsLines } from "./transcript-renderer.ts";
 import type { Checkpoint, CheckpointFilter, FileDiffRecord, ForkTreeNode, HitRegion, OutputTab, PaneId, ThreadFilter } from "./types.ts";
-import { clampIndex, ensureScrollVisible, fitCell } from "./ui-kit.ts";
+import { clampIndex, ensureScrollVisible, fitCell, renderCollapsibleGroupRow } from "./ui-kit.ts";
 import { parseContextPercentFromMeta, renderContextFillBar, type SessionMeta, type WorkspaceHost } from "./workspace-view.ts";
 
 type TabCandidate<T> = { sep: string; items: readonly [string, T][] };
@@ -221,12 +221,18 @@ function renderThreadsPane(v: WorkspaceHost, width: number, height: number, star
 
 		if (t.kind === "project") {
 			const isCurProj = Boolean(currentProjectRoot && t.projectRoot === currentProjectRoot);
-			const caret = isCollapsed ? g.caretRight : g.caretDown;
 			const rightTag = t.status === "blocked" ? "!wait" : t.status === "working" ? "run" : isCollapsed ? `+${t.childCount}` : `(${t.childCount})`;
 			const rightColor = t.status === "blocked" ? PALETTE.danger : t.status === "working" ? PALETTE.accent : PALETTE.inkMuted;
-			rows.push(isSel && isFocused
-				? paintSelectedRow(fillRow(` ${caret} ${t.name}`, `${rightTag} `, innerW))
-				: fillRow(` ${paint(caret, PALETTE.inkMuted)} ${paint(t.name, isCurProj ? PALETTE.focus : PALETTE.ink)}`, `${paint(rightTag, rightColor)} `, innerW));
+			rows.push(renderCollapsibleGroupRow({
+				label: t.name,
+				collapsed: isCollapsed,
+				selected: isSel,
+				focused: isFocused,
+				labelColor: isCurProj ? PALETTE.focus : PALETTE.ink,
+				rightPlain: `${rightTag} `,
+				rightColor,
+				width: innerW,
+			}));
 			v.hitRegistry.add(1, rowY, innerW, 1, { type: "select_thread", sessionPath: t.sessionPath, activate: false });
 			v.hitRegistry.add(1, rowY, 3, 1, { type: "toggle_thread_collapse", sessionPath: t.sessionPath });
 			continue;
@@ -443,16 +449,31 @@ function renderOutputContentViewport(v: WorkspaceHost, options: {
 		rawContentLines = mutableLines;
 	} else if (allCheckpoints.length === 0) {
 		s.transcriptAnchors = [];
-		const hintRow = (key: string, desc: string) => `  ${paint(key.padEnd(10), PALETTE.ink, PALETTE.bold)}${paint(desc, PALETTE.inkMuted)}`;
-		mutableLines.push(
-			{ line: "" },
-			{ line: `  ${paint("LazyPi", PALETTE.accent, PALETTE.bold)} ${paint("— Keyboard-first workspace for Pi", PALETTE.inkMuted)}` },
-			{ line: "" },
-			{ line: hintRow("i", "Focus prompt box") },
-			{ line: hintRow("/ · @", "Fuzzy commands, models, presets, skills & files") },
-			{ line: hintRow("1–4 · j/k", "Switch panes · browse threads, checkpoints & output") },
-			{ line: hintRow("z · ?", "Zen mode · keybindings") },
-		);
+		const alerts: Array<{ severity: "error" | "warning"; text: string }> = [];
+		if (s.toastMessage && Date.now() < s.toastUntil && s.toastLevel === "error") {
+			alerts.push({ severity: "error", text: s.toastMessage });
+		}
+		if (v.hasThreadTree()) {
+			for (const t of v.getAllThreads()) {
+				if (t.resolved || t.kind === "project") continue;
+				if (t.status === "error") alerts.push({ severity: "error", text: `Thread "${t.name}" errored` });
+				else if (t.status === "blocked") alerts.push({ severity: "warning", text: `Thread "${t.name}" awaiting input` });
+			}
+		}
+		for (const w of v.taskboardHub.getActiveQuotaWarnings()) {
+			alerts.push({ severity: w.severity === "critical" ? "error" : "warning", text: w.message });
+		}
+		const pendingExt = v.extensions.getPendingChangeCount();
+		if (pendingExt > 0) {
+			alerts.push({ severity: "warning", text: `${pendingExt} extension ${pendingExt === 1 ? "change" : "changes"} pending /reload` });
+		}
+		if (alerts.length > 0) {
+			mutableLines.push({ line: "" });
+			for (const alert of alerts) {
+				const color = alert.severity === "error" ? PALETTE.danger : PALETTE.accent;
+				mutableLines.push({ line: `  ${paint("!", color, PALETTE.bold)} ${paint(truncateToWidth(alert.text, Math.max(10, width - 5), "…"), color)}` });
+			}
+		}
 		rawContentLines = mutableLines;
 	} else if (s.outputTab === "transcript") {
 		if (mutableLines.length === 0) {
@@ -639,37 +660,37 @@ function renderNarrowWorkspace(v: WorkspaceHost, width: number, height: number, 
 
 function buildNavInstructions(v: WorkspaceHost, width: number, rowY: number, activeCheckpointId?: string, quotaBar?: string, getQuotaBarCompact?: () => string): { left: string; right: string } {
 	const s = v.s;
-	const k = (cap: string, label: string, accent = false) => `${paint(cap, accent ? PALETTE.focus : PALETTE.ink)} ${paint(label, PALETTE.inkMuted)}`;
+	const k = (cap: string, label: string, accent = false) => `${paint(`[${cap}]`, accent ? PALETTE.focus : PALETTE.ink)} ${paint(label, PALETTE.inkMuted)}`;
 	const ckptRef = activeCheckpointId ? `@${activeCheckpointId}` : "@c01";
 
 	let specs: Array<[string, string]>;
 	if (s.activeFocus === "prompt") {
-		specs = [["Esc", "nav"], ["Enter", "send"], ["Tab", "complete"], ["/", "cmd"], ["@", ckptRef], isWindowsTerminal() ? ["Ctrl+J", "newline"] : ["Alt+Enter", "queue"]];
+		specs = [["/", "cmd"], ["@", ckptRef], isWindowsTerminal() ? ["Ctrl+J", "newline"] : ["Alt+Enter", "queue"]];
 	} else if (s.activeFocus === "extensions") {
 		specs = s.extensionsTab === "skills"
-			? s.extInspectorFocused ? [["Esc", "skills"], ["j/k", "scroll"], ["Space", "cycle"], ["t", "scope"]]
-				: s.selectedSkillGroup !== undefined && v.getSkillSort() === "group" ? [["Space", "fold"], ["C", "fold all"], ["s", "sort"], ["[/]", "tab"]]
-				: [["Space", "cycle"], ["Enter", "read"], ["/", "filter"], ["t", "scope"], ["[/]", "tab"]]
+			? s.extInspectorFocused ? [["Space", "cycle"], ["t", "scope"]]
+				: s.selectedSkillGroup !== undefined && v.getSkillSort() === "group" ? [["Space", "fold"], ["C", "fold all"], ["s", "sort"]]
+				: [["Space", "cycle"], ["/", "filter"], ["t", "scope"], ["s", "sort"], ["+", "manage"]]
 			: s.extensionsTab === "mcp"
-				? s.extInspectorFocused ? [["Esc", "servers"], ["Space", "toggle"], ["e", "mode"], ["t", "scope"]]
-					: [["Space", "toggle"], ["Enter", "tools"], ["/", "filter"], ["[/]", "tab"]]
-				: [["Space", "toggle"], ["/", "filter"], ["[/]", "tab"]];
+				? s.extInspectorFocused ? [["Space", "toggle"], ["e", "mode"], ["t", "scope"]]
+					: [["Space", "toggle"], ["/", "filter"], ["t", "scope"]]
+				: [["Space", "toggle"], ["/", "filter"]];
 	} else if (s.activeFocus === "session" && v.hasThreadTree()) {
 		specs = s.threadFilter === "history"
-			? [["Enter", "reopen"], ["j/k", "select"], ["H", s.lastActiveThreadFilter === "project" ? "project" : "global"], ["[/]", "tab"]]
-			: [["Enter", "focus"], ["n/N", "new/wt"], ["Space", "fold"], ["x", "resolve"], ["[/]", "tab"]];
+			? [["u", "reopen"], ["H", s.lastActiveThreadFilter === "project" ? "project" : "global"]]
+			: [["n/N", "new/wt"], ["Space", "fold"], ["x", "resolve"]];
 	} else if (s.activeFocus === "checkpoints") {
 		specs = s.ckptFilter === "forks"
-			? [["Enter", "switch"], ["j/k", "preview"], ["n/N", "fork"], ["[/]", "tab"]]
-			: [["i", "prompt"], ["j/k", "select"], ["n/N", "fork/wt"], ["m", "pin"], ["[/]", "filter"]];
+			? [["n/N", "fork"], ["r", "rename"]]
+			: [["i", "prompt"], ["n/N", "fork/wt"], ["m", "pin"]];
 	} else if (s.activeFocus === "output" && s.outputTab === "context") {
-		specs = [s.contextDrillPath.length > 0 ? ["Esc", "back"] : ["Enter", "open"], ["j/k", "select"], ["f", s.contextShowWindowFree ? "used" : "window"], ["[/]", "tab"]];
+		specs = [["f", s.contextShowWindowFree ? "used" : "window"]];
 	} else if (s.activeFocus === "output" && s.outputTab === "diff") {
-		specs = s.diffSubFocus === "diff" ? [["Esc", "files"], ["j/k", "scroll"], ["s", "scope"], ["[/]", "tab"]] : [["Enter", "review"], ["j/k", "file"], ["s", "scope"], ["[/]", "tab"]];
+		specs = [["s", "scope"]];
 	} else if (s.zenMode) {
-		specs = [["i", s.subagentMode ? "steer" : "prompt"], ["j/k", "scroll"], ...(s.outputTab === "transcript" ? [["Space", "tool"] as [string, string]] : []), ["[/]", "tab"], s.subagentMode ? ["1", "threads"] : ["/", "cmd"]];
+		specs = [["i", s.subagentMode ? "steer" : "prompt"], ...(s.outputTab === "transcript" ? [["Space", "tool"] as [string, string]] : []), s.subagentMode ? ["1", "threads"] : ["/", "cmd"]];
 	} else {
-		specs = [["i", "prompt"], ["j/k", "move"], ...(s.activeFocus === "output" && s.outputTab === "transcript" ? [["Space", "tool"] as [string, string]] : []), ["[/]", "tab"], ["/", "cmd"]];
+		specs = [["i", "prompt"], ...(s.activeFocus === "output" && s.outputTab === "transcript" ? [["Space", "tool"] as [string, string]] : []), ["/", "cmd"]];
 	}
 
 	const items = specs.map(([cap, lbl], idx) => k(cap, lbl, idx === 0));
@@ -687,7 +708,7 @@ function buildNavInstructions(v: WorkspaceHost, width: number, rowY: number, act
 	};
 
 	const rightBtns: Array<{ text: string; action: HitRegion["action"] }> = [
-		{ text: paint(s.zenMode ? (s.subagentMode ? "z Full" : "z Sidebar") : "z Zen", PALETTE.accent, PALETTE.bold), action: { type: "toggle_zen" } },
+		{ text: paint(s.zenMode ? (s.subagentMode ? "[z] Full" : "[z] Sidebar") : "[z] Zen", PALETTE.accent, PALETTE.bold), action: { type: "toggle_zen" } },
 		...(width >= 64 ? [{ text: k("Ctrl+J", "jump"), action: { type: "open_quickjump" as const } }] : []),
 		{ text: k("?", "help"), action: { type: "open_help" } },
 	];

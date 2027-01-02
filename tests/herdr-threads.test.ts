@@ -665,7 +665,7 @@ test("Subagent Stream Mode, Tab-Leader Shared [1], and UX audit fixes work clean
 	try {
 		assert.ok(subV.isSubagentMode() && subV.isZenMode() && subV.isThreadsDelegated() && !subV.isThreadsMinimized());
 		const sf = stripAnsi(subV.render(68).join("\n"));
-		assert.ok(sf.includes("◆ login-api") && sf.includes("z Full") && !sf.includes("4/8s") && !sf.includes("[1]") && !sf.includes("[2]"));
+		assert.ok(sf.includes("◆ login-api") && sf.includes("[z] Full") && !sf.includes("4/8s") && !sf.includes("[1]") && !sf.includes("[2]"));
 		subV.handleInput("1");
 		assert.ok(sharedFocus.length === 1 && sharedFocus[0]!.filter === undefined && subV.isZenMode());
 		typeKeys(subV, ["g", "H"]);

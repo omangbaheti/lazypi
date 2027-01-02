@@ -1,4 +1,4 @@
-import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { getOsc8LinkAtColumn, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import {
 	clampToPanelRect,
 	extractPanelSelectionText,
@@ -151,6 +151,8 @@ export function handleWorkspaceMouse(v: WorkspaceHost, event: TuiMouseEvent): Tu
 	if (event.type !== "click") return undefined;
 
 	s.panelSelection = undefined;
+	const clickedUrl = getOsc8LinkAtColumn(s.lastRenderedScreen[event.y] ?? "", event.x);
+	if (clickedUrl && v.openLink(clickedUrl)) return { handled: true, render: true };
 	const action = v.hitRegistry.hitTest(event.x, event.y);
 	if (!action) return { handled: true, render: false };
 	dispatchHitAction(v, action);

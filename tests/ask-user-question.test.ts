@@ -155,7 +155,7 @@ test("LazyPiWorkspaceView docks cleanly above bottom ask_user_question overlay a
 	dockHeight = 0;
 	blocked = false;
 	const restoredPlain = renderPlain(view, 120);
-	assert.ok(restoredPlain.includes("z Zen") && !restoredPlain.includes("● Awaiting answer"));
+	assert.ok(restoredPlain.includes("[z] Zen") && !restoredPlain.includes("● Awaiting answer"));
 });
 
 test("lazypi extension wires rpiv:ask-user:* event bus listeners and restores focus after answer", async () => {

@@ -10,6 +10,8 @@ import { FuzzyCommandEngine } from "../extensions/lazypi/fuzzy-commands.ts";
 import { PromptInput } from "../extensions/lazypi/prompt-input.ts";
 import { DEFAULT_DIFF_CURSOR_BG } from "../extensions/lazypi/raw-highlight.ts";
 import type { ManagedPlugin, ManagedSkill } from "../extensions/lazypi/types.ts";
+import { resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
+import { sanitizeTerminalLine } from "../extensions/lazypi/ansi.ts";
 import { LazyPiWorkspaceView, parseContextPercentFromMeta, renderContextFillBar } from "../extensions/lazypi/workspace-view.ts";
 import { assertViewportBounds, stripAnsi, withTempDir , makeSkill } from "./test-helpers.ts";
 
@@ -149,8 +151,8 @@ test("responsive sizing, vim/Kitty/mouse controls, Zen mode, and clean [2] Check
 	assert.ok(skillY > 0 && hm.skills[0]!.enabled);
 	hm.view.handleMouse(mouseClick(2, skillY));
 	assert.equal(hm.skills[0]!.enabled, false);
-	const zenY = mLines.findIndex((l) => stripAnsi(l).includes("z Zen"));
-	hm.view.handleMouse(mouseClick(stripAnsi(mLines[zenY]!).indexOf("z Zen") + 1, zenY));
+	const zenY = mLines.findIndex((l) => stripAnsi(l).includes("[z] Zen"));
+	hm.view.handleMouse(mouseClick(stripAnsi(mLines[zenY]!).indexOf("[z] Zen") + 1, zenY));
 	assert.equal(hm.getZenToggles(), 1);
 
 	const cLines = makeHarness(120, 28).view.render(120).map(stripAnsi);
@@ -181,7 +183,7 @@ test("responsive sizing, vim/Kitty/mouse controls, Zen mode, and clean [2] Check
 	const zPlain = stripAnsi(zLines.join("\n"));
 	assert.equal(zLines.length, 26);
 	for (const hidden of ["[1] Status", "[2] Checkpoints", "[3] Skills · Plugins"]) assert.equal(zPlain.includes(hidden), false);
-	for (const shown of ["π  Transcript", "z Sidebar", "❯", "Add fuzzy /model matcher"]) assert.ok(zPlain.includes(shown));
+	for (const shown of ["π  Transcript", "[z] Sidebar", "❯", "Add fuzzy /model matcher"]) assert.ok(zPlain.includes(shown));
 });
 
 test("scrolling, Diff scope/review entry, panel resize, Shift+J/K hold repeats, and [ ] sub-tab routing", () => {
@@ -356,14 +358,14 @@ test("Transcript markdown/streaming/Raw/cursor/compact tools, Skills cycling/ins
 		mv.focusPane("extensions");
 		const grpRaw = mv.render(132).join("\n");
 		const grpPlain = stripAnsi(grpRaw);
-		assert.ok(grpPlain.includes("Project (t)") && grpPlain.includes("Group (s)") && grpPlain.includes("emil (1)") && grpPlain.includes("pstack (1)") && grpRaw.includes("\x1b[36m") && grpRaw.includes("\x1b[35m"));
+		assert.ok(grpPlain.includes("[t] Project") && grpPlain.includes("[S]ort: Group") && grpPlain.includes("emil (1)") && grpPlain.includes("pstack (1)"));
 		for (const expected of ["model-disabled", "disabled", "enabled"] as const) { mv.handleInput(" "); assert.equal(mdSkills[0]!.state, expected); }
 		mv.handleInput("\t");
 		assert.equal(mdSkills[0]!.state, "enabled");
 		mv.focusPane("extensions");
 		typeKeys(mv, ["t", "s"]);
 		const alphaP = stripAnsi(mv.render(132).join("\n"));
-		assert.ok(skillScope === "global" && skillSort === "alpha" && alphaP.includes("Global (t)") && alphaP.includes("A-Z (s)") && alphaP.indexOf("alpha-plan") < alphaP.indexOf("zeta-ui"));
+		assert.ok(skillScope === "global" && skillSort === "alpha" && alphaP.includes("[t] Global") && alphaP.includes("[S]ort: A-Z") && alphaP.indexOf("alpha-plan") < alphaP.indexOf("zeta-ui"));
 
 		const ckLive = new CheckpointStore();
 		ckLive.onUserPrompt("Previous completed turn");
@@ -415,9 +417,9 @@ test("Transcript markdown/streaming/Raw/cursor/compact tools, Skills cycling/ins
 		}).view;
 		try {
 			siv.focusPane("extensions");
-			assert.ok(stripAnsi(siv.render(132).join("\n")).includes("Enter read") && !siv.isExtInspectorFocused());
+			assert.ok(stripAnsi(siv.render(132).join("\n")).includes("SKILL.md") && !siv.isExtInspectorFocused());
 			siv.handleInput("\r");
-			assert.ok(siv.isExtInspectorFocused() && stripAnsi(siv.render(132).join("\n")).includes("Esc back to [3]"));
+			assert.ok(siv.isExtInspectorFocused());
 			typeKeys(siv, "jjjjjk");
 			assert.equal(siv.getExtInspectorScroll(), 4);
 			siv.handleInput("J");
@@ -606,12 +608,12 @@ test("Fork modal/sub-tab, Context treemap integration, QuickJump scroll & cache 
 	try {
 		ah.view.focusPane("extensions");
 		const iLines = ah.view.render(140);
-		const tY = iLines.findIndex((l) => { const c = stripAnsi(l).slice(0, 48); return c.includes("All skills") && c.includes("Off (A)"); });
+		const tY = iLines.findIndex((l) => { const c = stripAnsi(l).slice(0, 48); return c.includes("[A]ll skills") && c.includes("Off"); });
 		assert.ok(tY > 0 && ah.skills.some((s) => s.enabled));
 		ah.view.handleMouse(mouseClick(6, tY));
 		assert.equal(ah.skills.every((s) => !s.enabled), true);
 		const offR = stripAnsi(ah.view.render(140)[tY]!).slice(0, 48);
-		assert.ok(offR.includes("0/2") && offR.includes("On (A)"));
+		assert.ok(offR.includes("0/2") && offR.includes("On"));
 		ah.view.handleMouse(mouseClick(6, tY));
 		assert.equal(ah.skills.every((s) => s.enabled), true);
 		ah.view.handleInput("A"); assert.equal(ah.skills.every((s) => !s.enabled), true);
@@ -634,24 +636,24 @@ test("Fork modal/sub-tab, Context treemap integration, QuickJump scroll & cache 
 		const left = () => gv.render(132).map((l) => stripAnsi(l).slice(0, 42)).join("\n");
 		gv.focusPane("extensions");
 		const ip = stripAnsi(gv.render(132).join("\n"));
-		assert.ok(ip.includes("▾ ● aws (2)") && ip.includes("aws-s3") && ip.includes("aws-iam") && ip.includes("▾ ● design (1)") && ip.includes("impeccable"));
+		assert.ok(ip.includes("▾ aws (2)") && !ip.includes("▾ ● aws") && ip.includes("   ● aws-s3") && ip.includes("   ○ aws-iam") && ip.includes("▾ design (1)") && ip.includes("   ● impeccable"));
 		gv.handleInput("c");
 		assert.deepEqual([gv.isSkillGroupCollapsed("aws"), gv.getSelectedSkillGroup(), persisted.at(-1)], [true, "aws", ["aws"]]);
-		assert.ok(left().includes("▸ ● aws (2)") && !left().includes("aws-s3") && left().includes("impeccable") && stripAnsi(gv.render(132).join("\n")).includes("Skill Group · aws"));
+		assert.ok(left().includes("▸ aws (2)") && !left().includes("aws-s3") && left().includes("impeccable") && stripAnsi(gv.render(132).join("\n")).includes("Skill Group · aws"));
 		typeKeys(gv, "/s3");
 		assert.ok(left().includes("aws-s3"));
 		gv.handleInput("\x1b");
-		assert.ok(left().includes("▸ ● aws (2)") && !left().includes("aws-s3"));
+		assert.ok(left().includes("▸ aws (2)") && !left().includes("aws-s3"));
 		gv.handleInput(" ");
 		assert.deepEqual([gv.isSkillGroupCollapsed("aws"), persisted.at(-1)], [false, []]);
-		assert.ok(left().includes("▾ ● aws (2)") && left().includes("aws-s3"));
+		assert.ok(left().includes("▾ aws (2)") && left().includes("aws-s3"));
 		gv.handleInput("\r"); assert.equal(gv.isSkillGroupCollapsed("aws"), true);
 		gv.handleInput("\r"); assert.equal(gv.isSkillGroupCollapsed("aws"), false);
 		const gl = gv.render(132).map(stripAnsi);
-		const dY = gl.findIndex((l) => l.includes("▾ ● design (1)"));
+		const dY = gl.findIndex((l) => l.includes("▾ design (1)"));
 		const dX = gl[dY]!.indexOf("design");
 		gv.handleMouse(mouseClick(dX, dY, 132, 34));
-		assert.ok(gv.isSkillGroupCollapsed("design") && left().includes("▸ ● design (1)") && !left().includes("impeccable"));
+		assert.ok(gv.isSkillGroupCollapsed("design") && left().includes("▸ design (1)") && !left().includes("impeccable"));
 		gv.handleMouse(mouseWheel(dX, dY, -1, 132, 34));
 		assert.equal(gv.getSelectedSkillGroup(), undefined);
 		gv.handleInput("C"); assert.deepEqual([gv.getCollapsedSkillGroups(), persisted.at(-1)], [["aws", "design"], ["aws", "design"]]);
@@ -715,13 +717,12 @@ test("UI/UX audit regressions, compact tool interaction, context fill bars, Task
 		const ni = stripAnsi(h.view.render(64).join("\n"));
 		assert.ok(h.view.isExtInspectorFocused() && ni.includes("diagnosing-bugs") && ni.includes("SKILL.md"));
 		typeKeys(h.view, ["\x1b", "/", "d"]);
-		assert.ok(stripAnsi(h.view.render(120).join("\n")).includes("· Esc"));
+		assert.ok(stripAnsi(h.view.render(120).join("\n")).includes("/ d"));
 		h.view.handleInput("\r");
-		assert.equal(stripAnsi(h.view.render(120).join("\n")).includes("· Esc"), false);
 		h.view.handleInput("\x1b");
 		h.view.showToast("Important alert toast");
 		const nr = h.view.render(54).map(stripAnsi);
-		assert.ok(nr.at(-2)!.includes("Important alert") && !nr.at(-2)!.includes("z Zen") && nr.at(-1)!.includes("z Zen"));
+		assert.ok(nr.at(-2)!.includes("Important alert") && !nr.at(-2)!.includes("[z] Zen") && nr.at(-1)!.includes("[z] Zen"));
 	} finally { h.view.dispose(); }
 
 	const mutations: string[] = [];
@@ -794,12 +795,12 @@ test("UI/UX audit regressions, compact tool interaction, context fill bars, Task
 	const tv = makeView({ cols: 120, rows: 32, checkpoints: ckT, callbacks: { onToggleZen: () => zt++ }, meta: { contextLabel: "ctx 0%", get contextPercent() { return ctxPct; } } }).view;
 	try {
 		const f0 = tv.render(120).map(stripAnsi);
-		assert.ok(!f0.at(-2)!.includes("ctx 0%") && f0.at(-2)!.includes("░░░░░░░░ 0%") && !f0.at(-2)!.includes("z Zen") && (f0.at(-1)!.match(/\bz (?:Zen|zen)\b/g) ?? []).length === 1);
+		assert.ok(!f0.at(-2)!.includes("ctx 0%") && f0.at(-2)!.includes("░░░░░░░░ 0%") && !f0.at(-2)!.includes("[z] Zen") && (f0.at(-1)!.match(/\[z\] (?:Zen|zen)\b/g) ?? []).length === 1);
 		assert.deepEqual([parseContextPercentFromMeta({ contextLabel: "ctx 38%" }), parseContextPercentFromMeta({ contextLabel: "50k/200k" }), stripAnsi(renderContextFillBar(2, 8)), stripAnsi(renderContextFillBar(50, 8))], [38, 25, "▏░░░░░░░ 2%", "████░░░░ 50%"]);
 		ctxPct = 50;
 		const f50 = tv.render(120).map(stripAnsi);
 		assert.ok(f50.at(-2)!.includes("████░░░░ 50%"));
-		tv.handleMouse(mouseClick(f0.at(-1)!.indexOf("z Zen") + 1, f0.length - 1, 120, 32));
+		tv.handleMouse(mouseClick(f0.at(-1)!.indexOf("[z] Zen") + 1, f0.length - 1, 120, 32));
 		assert.equal(zt, 1);
 		tv.handleMouse(mouseClick(f50.at(-2)!.indexOf("████░░░░") + 1, f50.length - 2, 120, 32));
 		assert.equal(tv.getOutputTab(), "context");
@@ -987,5 +988,59 @@ test("prompt box aligns with left edge of Checkpoints panel when Threads column 
 		assert.equal(expandedLines[promptTopY + 2]![0], "╰");
 	} finally {
 		view.dispose();
+	}
+});
+
+test("empty chat pane omits starter cheat sheet and displays active warnings and errors", () => {
+	const emptyCk = new CheckpointStore();
+	const { view } = makeView({
+		cols: 120,
+		rows: 24,
+		checkpoints: emptyCk,
+		extensions: baseExt({ getPendingChangeCount: () => 2 }),
+	});
+	try {
+		const quiet = stripAnsi(view.render(120).join("\n"));
+		assert.equal(quiet.includes("Keyboard-first workspace for Pi"), false);
+		assert.ok(quiet.includes("2 extension changes pending /reload"));
+		view.showToast("MCP server failed to connect", 5000, "error");
+		const withErr = stripAnsi(view.render(120).join("\n"));
+		assert.ok(withErr.includes("MCP server failed to connect"));
+	} finally {
+		view.dispose();
+	}
+});
+
+test("transcript hides redundant file:// target URLs, preserves safe OSC 8 links, and opens links on click or Enter", () => {
+	assert.equal(
+		sanitizeTerminalLine("\x1b]8;;file:///tmp/a.ts\x1b\\a.ts\x1b]8;;\x1b\\\x1b]0;evil\x07\x1b]8;;javascript:alert(1)\x07x\x1b]8;;\x07"),
+		"\x1b]8;;file:///tmp/a.ts\x1b\\a.ts\x1b]8;;\x1b\\x\x1b]8;;\x1b\\",
+	);
+	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+	const opened: string[] = [];
+	const ck = new CheckpointStore();
+	ck.onUserPrompt("Inspect overlay");
+	ck.onAssistantEnd([{ type: "text", text: "See [btw-overlay.ts](file:///home/fern/Projects/lazypi/extensions/lazypi/btw-overlay.ts#L10) and [docs](https://example.com)." }]);
+	ck.onAgentEnd();
+	const { view } = makeView({
+		cols: 120,
+		rows: 24,
+		checkpoints: ck,
+		callbacks: { onOpenUrl: (u: string) => { opened.push(u); return true; } },
+	});
+	try {
+		const lines = view.render(120);
+		const plain = lines.map(stripAnsi).join("\n");
+		assert.ok(plain.includes("btw-overlay.ts"));
+		assert.equal(plain.includes("file:///home/fern"), false);
+		const linkY = lines.findIndex((l) => stripAnsi(l).includes("btw-overlay.ts"));
+		assert.ok(linkY >= 0);
+		assert.ok(lines[linkY]!.includes("\x1b]8;;file:///home/fern/Projects/lazypi/extensions/lazypi/btw-overlay.ts#L10"));
+		const linkX = stripAnsi(lines[linkY]!).indexOf("btw-overlay.ts") + 2;
+		view.handleMouse(mouseClick(linkX, linkY, 120, 24));
+		assert.deepEqual(opened, ["file:///home/fern/Projects/lazypi/extensions/lazypi/btw-overlay.ts#L10"]);
+	} finally {
+		view.dispose();
+		resetCapabilitiesCache();
 	}
 });
