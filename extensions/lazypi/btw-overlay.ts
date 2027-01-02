@@ -1,13 +1,13 @@
-import { CURSOR_MARKER, isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, getOsc8LinkAtColumn, isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, fillRow, padRight, paint, renderBoxPane, renderInputText, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import { extractPlainMessageText } from "./checkpoints.ts";
 import { getVerticalScrollCounts } from "./key-match.ts";
 import { TranscriptMarkdownRenderer } from "./markdown.ts";
 import {
 	STREAM_WAVE_POSITIONS, extractPrintableInput, formatStreamingBadge,
-	isKittyKeyRelease, nextCodePointIndex, wrapPromptVisualLines,
+	isKittyKeyRelease, locateCursorInVisualLines, renderMultilinePromptBox, wrapPromptVisualLines,
 } from "./prompt-input.ts";
-import { getGlyphs } from "./terminal.ts";
+import { getGlyphs, openExternalUrl } from "./terminal.ts";
 import { type TranscriptLine, TranscriptSectionCache } from "./transcript-renderer.ts";
 import type { Checkpoint, RawTimelineEntry, ToolCallRecord } from "./types.ts";
 import { HitRegistry, clampIndex, ensureScrollVisible, handleTextFieldKey, type TextFieldState } from "./ui-kit.ts";
@@ -152,19 +152,6 @@ function renderScrolledSingleLineInput(value: string, cursor: number, placeholde
 		(after ? paint(after, PALETTE.ink) : "");
 }
 
-function locateCursorInLines(
-	lines: ReadonlyArray<{ text: string; start: number; end: number; logicalIndex: number }>,
-	cursor: number,
-): { row: number; col: number } {
-	for (let r = 0; r < lines.length; r++) {
-		const line = lines[r]!;
-		const isLast = !lines[r + 1] || lines[r + 1]!.logicalIndex !== line.logicalIndex;
-		if (cursor >= line.start && (cursor < line.end || (isLast && cursor === line.end))) return { row: r, col: cursor - line.start };
-	}
-	const lastRow = Math.max(0, lines.length - 1);
-	return { row: lastRow, col: lines[lastRow]!.text.length };
-}
-
 export function buildBtwContextSnapshot(input: BtwContextSnapshotInput): BtwContextSnapshot {
 	const sessionId = input.sessionId ?? "ephemeral";
 	const threadName = input.threadName ?? "current";
@@ -249,6 +236,8 @@ export class BtwOverlayController {
 	private waveTick = 0;
 	private lastSnapshot: BtwContextSnapshot | null = null;
 	private lastHitRegions: BtwHitRegion[] = [];
+	private lastRenderedLines: string[] = [];
+	private lastRenderOffset = { x: 0, y: 0 };
 	private lastViewportHeight = 10;
 	private lastMaxScroll = 0;
 	private lastTranscriptLines: TranscriptLine[] = [];
@@ -495,7 +484,7 @@ export class BtwOverlayController {
 
 	private moveVisualLineOrHistory(dir: -1 | 1): void {
 		const lines = wrapPromptVisualLines(this.state.inputValue, this.lastWrapWidth);
-		const pos = locateCursorInLines(lines, this.state.inputCursor);
+		const pos = locateCursorInVisualLines(lines, this.state.inputCursor);
 		const targetRow = pos.row + dir;
 		if (targetRow >= 0 && targetRow < lines.length) {
 			const row = lines[targetRow]!;
@@ -632,6 +621,15 @@ export class BtwOverlayController {
 			this.scrollBy(event.button === "wheel_up" ? -3 : 3, true);
 			return true;
 		}
+		if (event.button === "left") {
+			const relY = event.y - this.lastRenderOffset.y;
+			const relX = event.x - this.lastRenderOffset.x;
+			const clickedUrl = relY >= 0 && relX >= 0 ? getOsc8LinkAtColumn(this.lastRenderedLines[relY] ?? "", relX) : undefined;
+			if (clickedUrl) {
+				const res = openExternalUrl(clickedUrl);
+				if (res.ok) { this.setStatus(`Opened ${res.label}`, "info"); return true; }
+			}
+		}
 		const action = event.button === "left" ? this.lastHitRegions.findLast((r) => event.x >= r.x && event.x < r.x + r.width && event.y >= r.y && event.y < r.y + r.height)?.action : undefined;
 		if (!action) return false;
 		if (action.type === "copy") void this.copyLastAnswer();
@@ -695,44 +693,21 @@ export class BtwOverlayController {
 	): string[] {
 		const wrapW = Math.max(8, boxWidth - 5);
 		this.lastWrapWidth = wrapW;
-		const borderColor = focused ? PALETTE.focus : PALETTE.border;
 		const chevron = paint(`${glyphs.promptChevron} `, focused ? PALETTE.focus : PALETTE.inkMuted);
-		const visualLines = wrapPromptVisualLines(this.state.inputValue, wrapW);
-		const curPos = locateCursorInLines(visualLines, this.state.inputCursor);
-		const visibleCount = Math.max(1, Math.min(maxInnerLines, visualLines.length));
-		const scrollTop = visualLines.length > visibleCount ? Math.max(0, Math.min(visualLines.length - visibleCount, curPos.row - visibleCount + 1)) : 0;
-		const body: string[] = [];
-		for (let i = 0; i < visibleCount; i++) {
-			const rowIdx = scrollTop + i;
-			const safeText = sanitizeOutput(visualLines[rowIdx]!.text);
-			let display: string;
-			if (focused && rowIdx === curPos.row) {
-				if (!this.state.inputValue) {
-					display = `${CURSOR_MARKER}${PALETTE.inverse} ${PALETTE.reset}${paint(truncateToWidth("Ask follow-up (/btw)...", Math.max(0, wrapW - 1), ""), PALETTE.inkMuted)}`;
-				} else {
-					const col = Math.min(curPos.col, safeText.length);
-					const end = col < safeText.length ? nextCodePointIndex(safeText, col) : col;
-					display = `${paint(safeText.slice(0, col), PALETTE.ink)}${CURSOR_MARKER}${PALETTE.inverse}${col < safeText.length ? safeText.slice(col, end) : " "}${PALETTE.reset}${paint(safeText.slice(end), PALETTE.ink)}`;
-				}
-			} else if (focused) display = paint(safeText, PALETTE.ink);
-			else if (!this.state.inputValue && rowIdx === 0) display = paint(truncateToWidth("Press i or Tab to type follow-up...", wrapW, "…"), PALETTE.inkMuted);
-			else display = paint(truncateToWidth(safeText, wrapW + 1, "…"), PALETTE.inkSecondary);
-			body.push(fillRow(` ${rowIdx === 0 ? chevron : "  "}${display}`, "", boxWidth));
-		}
-		const leftChip = streaming ? ` ${formatStreamingBadge(livePhase, spinnerFrame, boxWidth < 56)} ` : "";
-		const rightChip = visualLines.length > visibleCount ? ` ${paint(`L${curPos.row + 1}/${visualLines.length}`, PALETTE.inkMuted)} ` : "";
-		const lw = visibleWidth(leftChip);
-		const rw = visibleWidth(rightChip);
-		let ruleLine: string;
-		if (!leftChip && !rightChip) ruleLine = paint("─".repeat(boxWidth), borderColor);
-		else if (lw + rw + 2 <= boxWidth) {
-			const fillW = Math.max(0, boxWidth - (leftChip ? 1 : 0) - lw - rw - (rightChip ? 1 : 0));
-			ruleLine = `${leftChip ? paint("─", borderColor) : ""}${leftChip}${paint("─".repeat(fillW), borderColor)}${rightChip}${rightChip ? paint("─", borderColor) : ""}`;
-		} else {
-			const combined = truncateToWidth(`${leftChip}${rightChip}`, Math.max(1, boxWidth - 2), "…");
-			ruleLine = `${paint("─", borderColor)}${combined}${paint("─".repeat(Math.max(0, boxWidth - visibleWidth(combined) - 1)), borderColor)}`;
-		}
-		return [ruleLine, ...body];
+		return renderMultilinePromptBox({
+			text: this.state.inputValue,
+			cursor: this.state.inputCursor,
+			width: boxWidth,
+			wrapWidth: wrapW,
+			maxInnerLines,
+			focused,
+			borderless: true,
+			placeholder: "Ask follow-up…",
+			firstLinePrefix: ` ${chevron}`,
+			continuationPrefix: "   ",
+			leftChipRich: streaming ? formatStreamingBadge(livePhase, spinnerFrame, boxWidth < 56) : undefined,
+			sanitizeLine: sanitizeOutput,
+		});
 	}
 
 	render(width: number, height: number, options?: BtwRenderOptions): string[] {
@@ -797,7 +772,7 @@ export class BtwOverlayController {
 			if (hasInput) {
 				hits.add(xOffset + 1, promptY + (hasDivider ? 1 : 0), innerW, 1, { type: "focus_input" });
 				const prefix = paint(` ${glyphs.promptChevron} `, this.state.focus === "input" ? PALETTE.accent : PALETTE.inkMuted);
-				const inputBody = renderScrolledSingleLineInput(this.state.inputValue, this.state.inputCursor, "Ask follow-up (/btw)...", this.state.focus === "input", Math.max(0, innerW - visibleWidth(prefix)));
+				const inputBody = renderScrolledSingleLineInput(this.state.inputValue, this.state.inputCursor, "Ask follow-up…", this.state.focus === "input", Math.max(0, innerW - visibleWidth(prefix)));
 				bodyLines.push(padClip(`${prefix}${inputBody}`, innerW));
 			}
 		}
@@ -809,27 +784,26 @@ export class BtwOverlayController {
 				[inNav ? "y" : "Ctrl+Y", "copy", { type: "copy" }],
 				[inNav ? "f" : "Alt+F", "promote", { type: "promote" }],
 				[inNav ? "x" : "Alt+X", "clear", { type: "clear" }],
-				...(streaming ? [["Ctrl+C", "stop", { type: "stop" as const }, PALETTE.danger] as const] : []),
-				["Esc", "hide", { type: "close" }],
 			];
 			const sep = paint(" · ", PALETTE.border);
 			let pos = 1;
 			const parts: string[] = [];
 			for (const [key, label, action, color] of buttons) {
-				const w = visibleWidth(`${key} ${label}`);
+				const cap = `[${key}]`;
+				const w = visibleWidth(`${cap} ${label}`);
 				const need = parts.length ? 3 + w : w;
 				if (pos + need <= innerW) {
 					if (parts.length) pos += 3;
 					hits.add(xOffset + 1 + pos, actionY, w, 1, action);
-					parts.push(`${paint(key, color ?? PALETTE.ink)} ${paint(label, color ?? PALETTE.inkMuted)}`);
+					parts.push(`${paint(cap, color ?? PALETTE.ink)} ${paint(label, color ?? PALETTE.inkMuted)}`);
 					pos += w;
 				}
 			}
 			if (this.state.statusMessage) {
 				const color = this.state.statusKind === "danger" ? PALETTE.danger : this.state.statusKind === "success" ? PALETTE.success : PALETTE.inkMuted;
 				parts.push(paint(sanitizeOutput(this.state.statusMessage), color));
-			} else if (pos + 24 < innerW) {
-				parts.push(paint(inNav ? (this.state.viewMode === "raw" ? "i prompt · r clean" : "i prompt · Space tool · r raw") : "Tab scroll · Alt+R raw", PALETTE.inkMuted));
+			} else if (pos + 16 < innerW) {
+				parts.push(paint(inNav ? (this.state.viewMode === "raw" ? "[r] clean" : "[Space] tool · [r] raw") : "[Alt+R] raw", PALETTE.inkMuted));
 			}
 			bodyLines.push(padClip(` ${parts.join(sep)}`, innerW));
 		}
@@ -837,11 +811,14 @@ export class BtwOverlayController {
 		const viewBadge = this.state.viewMode === "raw" ? paint("Raw", PALETTE.accent) : paint("Clean", PALETTE.inkMuted);
 		const modeBadge = this.state.focus === "input" ? paint("INSERT", PALETTE.accent, PALETTE.bold) : paint("NAV", PALETTE.info, PALETTE.bold);
 		const scrollPct = this.lastMaxScroll > 0 ? `${Math.round((this.state.scrollOffset / this.lastMaxScroll) * 100)}%` : "";
-		return renderBoxPane({
+		const rendered = renderBoxPane({
 			title: "/btw side-chat",
-			rightRich: `${viewBadge} · ${modeBadge} ${paint(this.state.focus === "input" ? "· Tab:NAV" : "· i:prompt", PALETTE.inkMuted)}`,
+			rightRich: `${viewBadge} · ${modeBadge}`,
 			bottomRight: scrollPct ? paint(`${glyphs.caretDown} ${scrollPct}`, PALETTE.inkMuted) : undefined,
 			width: safeW, height: safeH, focused: true, lines: bodyLines,
 		}).slice(0, safeH).map((l) => truncateToWidth(sanitizeOutput(l), safeW, ""));
+		this.lastRenderedLines = rendered;
+		this.lastRenderOffset = { x: xOffset, y: yOffset };
+		return rendered;
 	}
 }

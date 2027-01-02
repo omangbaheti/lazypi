@@ -139,7 +139,7 @@ export function wrapPromptVisualLines(text: string, maxWidth: number): VisualPro
 	return out.length > 0 ? out : [visualLine("", 0, 0, 0)];
 }
 
-function locateCursorInVisualLines(lines: readonly VisualPromptLine[], cursor: number): { row: number; col: number } {
+export function locateCursorInVisualLines(lines: readonly VisualPromptLine[], cursor: number): { row: number; col: number } {
 	for (let r = 0; r < lines.length; r++) {
 		const line = lines[r]!;
 		const next = lines[r + 1];
@@ -167,6 +167,101 @@ export function extractPrintableInput(data: string): string | undefined {
 	}
 	if (data.length > 0 && !data.startsWith("\x1b") && data.charCodeAt(0) >= 32 && data.charCodeAt(0) !== 127) return data;
 	return undefined;
+}
+
+export function renderBorderlessPromptRule(
+	width: number,
+	borderColor: string,
+	leftChip: string,
+	rightChip: string,
+): string {
+	const leftW = visibleWidth(leftChip);
+	const rightW = visibleWidth(rightChip);
+	if (!leftChip && !rightChip) return paint("─".repeat(width), borderColor);
+	if (leftW + rightW + 2 <= width) {
+		const lead = leftChip ? paint("─", borderColor) : "";
+		const trail = rightChip ? paint("─", borderColor) : "";
+		const fillW = Math.max(0, width - (leftChip ? 1 : 0) - leftW - rightW - (rightChip ? 1 : 0));
+		return `${lead}${leftChip}${paint("─".repeat(fillW), borderColor)}${rightChip}${trail}`;
+	}
+	const combined = truncateToWidth(`${leftChip}${rightChip}`, Math.max(1, width - 2), "…");
+	const fillW = Math.max(0, width - visibleWidth(combined) - 1);
+	return `${paint("─", borderColor)}${combined}${paint("─".repeat(fillW), borderColor)}`;
+}
+
+export function renderMultilinePromptBox(opts: {
+	text: string;
+	cursor: number;
+	width: number;
+	wrapWidth: number;
+	maxInnerLines: number;
+	focused: boolean;
+	borderless?: boolean;
+	borderColor?: string;
+	placeholder?: string;
+	firstLinePrefix?: string;
+	continuationPrefix?: string;
+	leftChipRich?: string;
+	rightChipRich?: string;
+	sanitizeLine?: (line: string) => string;
+}): string[] {
+	const borderless = Boolean(opts.borderless);
+	const innerW = borderless ? opts.width : opts.width - 2;
+	const maxInner = Math.max(1, opts.maxInnerLines);
+	const borderColor = opts.borderColor ?? (opts.focused ? PALETTE.focus : PALETTE.border);
+	const visualLines = wrapPromptVisualLines(opts.text, opts.wrapWidth);
+	const curPos = locateCursorInVisualLines(visualLines, opts.cursor);
+	const visibleCount = Math.max(1, Math.min(maxInner, visualLines.length));
+	const scrollTop = visualLines.length > visibleCount
+		? Math.max(0, Math.min(visualLines.length - visibleCount, curPos.row - visibleCount + 1))
+		: 0;
+	const firstPre = opts.firstLinePrefix ?? " ";
+	const contPre = opts.continuationPrefix ?? firstPre;
+	const bodyLines: string[] = [];
+	for (let i = 0; i < visibleCount; i++) {
+		const rowIdx = scrollTop + i;
+		const rawText = visualLines[rowIdx]!.text;
+		const text = opts.sanitizeLine ? opts.sanitizeLine(rawText) : rawText;
+		let lineDisplay: string;
+		if (opts.focused && rowIdx === curPos.row) {
+			if (!opts.text && opts.placeholder) {
+				lineDisplay = `${CURSOR_MARKER}${PALETTE.inverse} ${PALETTE.reset}${paint(truncateToWidth(opts.placeholder, Math.max(0, opts.wrapWidth - 1), ""), PALETTE.inkMuted)}`;
+			} else {
+				const col = Math.min(curPos.col, text.length);
+				const cursorEnd = col < text.length ? nextCodePointIndex(text, col) : col;
+				const cursorChar = text.slice(col, cursorEnd) || " ";
+				lineDisplay = `${paint(text.slice(0, col), PALETTE.ink)}${CURSOR_MARKER}${paint(cursorChar, PALETTE.inverse)}${paint(text.slice(cursorEnd), PALETTE.ink)}`;
+			}
+		} else if (opts.focused) {
+			lineDisplay = paint(text, PALETTE.ink);
+		} else if (!opts.text && rowIdx === 0) {
+			lineDisplay = "";
+		} else {
+			lineDisplay = paint(truncateToWidth(text, opts.wrapWidth + 1, "…"), PALETTE.inkSecondary);
+		}
+		const prefix = rowIdx === 0 ? firstPre : contPre;
+		bodyLines.push(fillRow(`${prefix}${lineDisplay}`, "", innerW));
+	}
+	const bottomRight = visualLines.length > visibleCount ? paint(`L${curPos.row + 1}/${visualLines.length}`, PALETTE.inkMuted) : undefined;
+	if (borderless) {
+		const leftChip = opts.leftChipRich ? ` ${opts.leftChipRich} ` : "";
+		const rightToken = opts.rightChipRich && bottomRight
+			? `${opts.rightChipRich}${paint(" · ", PALETTE.border)}${bottomRight}`
+			: (opts.rightChipRich ?? bottomRight);
+		const rightChip = rightToken ? ` ${rightToken} ` : "";
+		return [renderBorderlessPromptRule(opts.width, borderColor, leftChip, rightChip), ...bodyLines];
+	}
+	return renderBoxPane({
+		title: "",
+		titleRich: opts.leftChipRich,
+		rightRich: opts.rightChipRich,
+		bottomRight,
+		width: opts.width,
+		height: visibleCount + 2,
+		focused: opts.focused,
+		borderColor,
+		lines: bodyLines,
+	});
 }
 
 export interface PromptSubmitEvent { text: string; mode: "send" | "followUp"; }
@@ -379,30 +474,8 @@ export class PromptInput {
 	}): string[] {
 		const width = Math.max(24, options.width);
 		const borderless = Boolean(options.borderless);
-		const innerW = borderless ? width : width - 2;
-		const maxInner = Math.max(1, options.maxInnerLines ?? 8);
-		const borderColor = options.focused ? PALETTE.focus : PALETTE.border;
 		const wrapW = this.computeWrapWidth(width, borderless);
 		this.lastWrapWidth = wrapW;
-		const visualLines = wrapPromptVisualLines(this.text, wrapW);
-		const curPos = locateCursorInVisualLines(visualLines, this.cursor);
-		const visibleCount = Math.max(1, Math.min(maxInner, visualLines.length));
-		const scrollTop = visualLines.length > visibleCount ? Math.max(0, Math.min(visualLines.length - visibleCount, curPos.row - visibleCount + 1)) : 0;
-		const bodyLines: string[] = [];
-		for (let i = 0; i < visibleCount; i++) {
-			const rowIdx = scrollTop + i;
-			const vline = visualLines[rowIdx]!;
-			let lineDisplay: string;
-			if (options.focused && rowIdx === curPos.row) {
-				const leftPart = vline.text.slice(0, curPos.col);
-				const cursorEnd = curPos.col < vline.text.length ? nextCodePointIndex(vline.text, curPos.col) : curPos.col;
-				const cursorChar = vline.text.slice(curPos.col, cursorEnd) || " ";
-				const rightPart = vline.text.slice(cursorEnd);
-				lineDisplay = `${paint(leftPart, PALETTE.ink)}${CURSOR_MARKER}${paint(cursorChar, PALETTE.inverse)}${paint(rightPart, PALETTE.ink)}`;
-			} else if (options.focused) lineDisplay = paint(vline.text, PALETTE.ink);
-			else lineDisplay = paint(truncateToWidth(vline.text, wrapW + 1, "…"), PALETTE.inkSecondary);
-			bodyLines.push(fillRow(` ${lineDisplay}`, "", innerW));
-		}
 		const trimmedDraft = this.text.trimStart();
 		const isExcludedBashDraft = trimmedDraft.startsWith("!!");
 		const bashDraftBadge = trimmedDraft.startsWith("!")
@@ -410,29 +483,16 @@ export class PromptInput {
 			: undefined;
 		const targetBadge = options.targetThreadLabel ? paint(`${getGlyphs().arrowRight} ${options.targetThreadLabel}`, PALETTE.focus) : undefined;
 		const statusBadge = options.streaming && !options.awaitingUserAnswer ? formatStreamingBadge(options.streamingPhase, options.spinnerFrame ?? 0, width < 68) : bashDraftBadge;
-		const titleRich = targetBadge ?? statusBadge;
-		const rightRich = targetBadge ? statusBadge : undefined;
-		const bottomRight = visualLines.length > visibleCount ? paint(`L${curPos.row + 1}/${visualLines.length}`, PALETTE.inkMuted) : undefined;
-		if (borderless) {
-			const leftChip = titleRich ? ` ${titleRich} ` : "";
-			const rightToken = rightRich && bottomRight ? `${rightRich}${paint(" · ", PALETTE.border)}${bottomRight}` : (rightRich ?? bottomRight);
-			const rightChip = rightToken ? ` ${rightToken} ` : "";
-			const leftW = visibleWidth(leftChip);
-			const rightW = visibleWidth(rightChip);
-			let ruleLine: string;
-			if (!leftChip && !rightChip) ruleLine = paint("─".repeat(width), borderColor);
-			else if (leftW + rightW + 2 <= width) {
-				const lead = leftChip ? paint("─", borderColor) : "";
-				const trail = rightChip ? paint("─", borderColor) : "";
-				const fillW = Math.max(0, width - (leftChip ? 1 : 0) - leftW - rightW - (rightChip ? 1 : 0));
-				ruleLine = `${lead}${leftChip}${paint("─".repeat(fillW), borderColor)}${rightChip}${trail}`;
-			} else {
-				const combined = truncateToWidth(`${leftChip}${rightChip}`, Math.max(1, width - 2), "…");
-				const fillW = Math.max(0, width - visibleWidth(combined) - 1);
-				ruleLine = `${paint("─", borderColor)}${combined}${paint("─".repeat(fillW), borderColor)}`;
-			}
-			return [ruleLine, ...bodyLines];
-		}
-		return renderBoxPane({ title: "", titleRich, rightRich, bottomRight, width, height: visibleCount + 2, focused: options.focused, borderColor, lines: bodyLines });
+		return renderMultilinePromptBox({
+			text: this.text,
+			cursor: this.cursor,
+			width,
+			wrapWidth: wrapW,
+			maxInnerLines: Math.max(1, options.maxInnerLines ?? 8),
+			focused: options.focused,
+			borderless,
+			leftChipRich: targetBadge ?? statusBadge,
+			rightChipRich: targetBadge ? statusBadge : undefined,
+		});
 	}
 }
