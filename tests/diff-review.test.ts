@@ -216,8 +216,7 @@ describe("renderDiffReviewViewport", () => {
 		const target = lineRegs.find((r) => r.action.type === "select_line" && r.action.lineIndex === 20)!;
 		assert.ok(target && target.y >= 4 && target.y <= 11);
 		assert.equal(longCtrl.handleHitAction(lineRegs[0]!).type, "handled");
-		const exitReg = sc.hitRegions.find((r) => r.action.type === "exit_review")!;
-		assert.equal(longCtrl.handleHitAction(exitReg).type, "exit_review");
+		assert.equal(longCtrl.handleKey("\x1b").type, "exit_review");
 		assert.equal(longCtrl.getState().active, false);
 
 		const csi = "\x1b[2J\x1b[H";

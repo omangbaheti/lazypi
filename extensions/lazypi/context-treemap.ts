@@ -848,7 +848,7 @@ export function renderContextTreemapViewport(options: ContextTreemapRenderOption
 
 	const quotaLines = isRoot && snapshot.quotaSnapshots?.length ? renderContextQuotaSection(snapshot.quotaSnapshots, Math.max(0, width - 2)) : [];
 	if (!activeItems.length) {
-		out.push(padRight("", width), padRight(paint("  No context usage recorded yet — send a prompt to see breakdown.", PALETTE.inkMuted), width));
+		out.push(padRight("", width), padRight(paint("  No context usage recorded yet.", PALETTE.inkMuted), width));
 		if (quotaLines.length) {
 			out.push(padRight("", width));
 			for (const line of quotaLines) { if (out.length >= height) break; out.push(fitCell(` ${line}`, width)); }
@@ -906,8 +906,8 @@ export function renderContextTreemapViewport(options: ContextTreemapRenderOption
 		if (item.id === PARENT_DIR_ITEM_ID) {
 			const padPrefix = " ".repeat(17 + barWidth);
 			out.push(isSel && isFocused
-				? paintSelectedRow(fillRow(`  ${padPrefix}/..`, " Esc back ", width))
-				: fillRow(`  ${padPrefix}${paint("/..", isSel ? PALETTE.accent : PALETTE.info, PALETTE.bold)}`, paint(" Esc back ", PALETTE.inkMuted), width));
+				? paintSelectedRow(padRight(`  ${padPrefix}/..`, width))
+				: padRight(`  ${padPrefix}${paint("/..", isSel ? PALETTE.accent : PALETTE.info, PALETTE.bold)}`, width));
 			hits.add(startX, rowY, width, 1, { type: "context_zoom_out" });
 			continue;
 		}
@@ -925,13 +925,13 @@ export function renderContextTreemapViewport(options: ContextTreemapRenderOption
 		const sel = activeItems[clampedIndex];
 		out.push(padRight(` ${paint("─".repeat(Math.max(4, width - 2)), PALETTE.border)}`, width));
 		if (sel?.id === PARENT_DIR_ITEM_ID) {
-			out.push(padRight(` ${paint("↑", PALETTE.info, PALETTE.bold)} ${paint("Parent level", PALETTE.ink, PALETTE.bold)}  ${paint("Press Enter or Esc to zoom back out", PALETTE.inkMuted)}`, width), padRight("", width));
+			out.push(padRight(` ${paint("↑", PALETTE.info, PALETTE.bold)} ${paint("Parent level", PALETTE.ink, PALETTE.bold)}`, width), padRight("", width));
 		} else if (sel) {
 			const fileEntry = fileById.get(sel.id);
 			const canZoom = !fileEntry && Boolean(sel.children?.length);
 			const shareWin = formatPercent(sel.tokens, windowTok);
 			const shareUsed = formatPercent(sel.tokens, Math.max(1, totalUsed));
-			const rightRaw = fileEntry ? `${formatFileSources(fileEntry, true)} ` : canZoom ? `Enter open (${sel.children!.length}) ` : breadcrumbs.length ? "Esc back " : "";
+			const rightRaw = fileEntry ? `${formatFileSources(fileEntry, true)} ` : canZoom ? `${sel.children!.length} items ` : "";
 			const statsPlain = `${formatTokenCount(sel.tokens)} tok (${shareWin} of window · ${shareUsed} of used)`;
 			const summaryLabel = fileEntry ? truncatePathLeft(fileEntry.path, Math.max(12, width - 7 - visibleWidth(statsPlain) - visibleWidth(rightRaw))) : sel.label;
 			out.push(fillRow(

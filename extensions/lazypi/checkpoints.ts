@@ -6,7 +6,7 @@ import { normalizeDiffPath } from "./git.ts";
 import { formatPromptForDisplay } from "./skill-tags.ts";
 import { normalizeLineEndings, normalizeWslPath } from "./terminal.ts";
 import type {
-	AgentPingRecord, Checkpoint, CheckpointFilter, DiffHunkLine, FileDiffRecord, PromptCacheSummary,
+	AgentPingRecord, Checkpoint, CheckpointFilter, CodemodeChildCall, DiffHunkLine, FileDiffRecord, PromptCacheSummary,
 	PromptCacheUsage, RawTimelineEntry, SessionCheckpointDiffEntry, SessionCheckpointEntry,
 	SessionPinEntry, ToolCallRecord, UserBashRecord,
 } from "./types.ts";
@@ -212,10 +212,72 @@ export function buildDiffFromToolCall(
 	return null;
 }
 
-function extractTruncatedJsonPath(rawArgs: string): string | undefined {
-	const match = rawArgs.match(/"(?:path|Path)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+function extractTruncatedJsonStringField(rawArgs: string, keysPattern: string): string | undefined {
+	const re = new RegExp(`"(?:${keysPattern})"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`);
+	const match = re.exec(rawArgs);
 	if (!match?.[1]) return undefined;
 	try { return JSON.parse(`"${match[1]}"`) as string; } catch { return match[1]; }
+}
+
+function extractTruncatedJsonPath(rawArgs: string): string | undefined {
+	return extractTruncatedJsonStringField(rawArgs, "path|Path");
+}
+
+function isCodemodeToolName(name: string): boolean {
+	const lower = name.toLowerCase();
+	return lower === "codemode" || lower.endsWith("_codemode");
+}
+
+function describeCodemodeChildTarget(name: string, rawArgs: unknown): string {
+	if (rawArgs && typeof rawArgs === "object") {
+		const target = describeToolTarget(name, rawArgs as Record<string, unknown>);
+		return target.toLowerCase() === name.toLowerCase() ? "" : target;
+	}
+	if (typeof rawArgs !== "string") return "";
+	const trimmed = rawArgs.trim();
+	if (!trimmed || trimmed === "{}") return "";
+	try {
+		const parsed = JSON.parse(trimmed);
+		if (parsed && typeof parsed === "object") {
+			const target = describeToolTarget(name, parsed as Record<string, unknown>);
+			return target.toLowerCase() === name.toLowerCase() ? "" : target;
+		}
+	} catch {}
+	const field = extractTruncatedJsonStringField(trimmed, "path|Path|command|pattern|query|title|name|file_path");
+	if (field) return field.slice(0, 256).replace(/\s+/g, " ").trim().slice(0, 72);
+	const stripped = trimmed.replace(/^\{\s*/, "").replace(/\s*\}$/, "").slice(0, 256).replace(/\s+/g, " ").trim();
+	return stripped.slice(0, 72);
+}
+
+export function extractCodemodeChildCalls(toolName: string, details: unknown): CodemodeChildCall[] | undefined {
+	if (!isCodemodeToolName(toolName)) return undefined;
+	const rawCalls = record(details).calls;
+	if (!Array.isArray(rawCalls) || rawCalls.length === 0) return undefined;
+	const out: CodemodeChildCall[] = [];
+	for (const item of rawCalls) {
+		if (!item || typeof item !== "object") continue;
+		const call = item as Record<string, unknown>;
+		const name = typeof call.name === "string" && call.name.trim() ? call.name.trim() : undefined;
+		if (!name) continue;
+		const rawStatus = typeof call.status === "string" ? call.status.toLowerCase() : "";
+		const status: CodemodeChildCall["status"] =
+			rawStatus === "error" || rawStatus === "failed" ? "error"
+			: rawStatus === "cancelled" || rawStatus === "canceled" ? "cancelled"
+			: rawStatus === "running" || rawStatus === "pending" ? "running"
+			: rawStatus === "ok" || rawStatus === "done" || rawStatus === "completed" ? "ok"
+			: typeof call.durationMs === "number" ? "ok" : "running";
+		const durationMs = typeof call.durationMs === "number" && Number.isFinite(call.durationMs) ? Math.max(1, Math.round(call.durationMs)) : undefined;
+		const errLine = typeof call.error === "string" ? firstNonEmptyLine(call.error) : undefined;
+		out.push({
+			id: typeof call.id === "string" ? call.id : undefined,
+			name,
+			target: describeCodemodeChildTarget(name, call.args),
+			status,
+			durationMs,
+			error: errLine ? short(errLine, 60) : undefined,
+		});
+	}
+	return out.length > 0 ? out : undefined;
 }
 
 export function buildDiffsFromToolCall(
@@ -427,6 +489,8 @@ export class CheckpointStore {
 	private readonly cacheTracker = new PromptCacheTracker();
 	private lastCacheTurnResult: CacheTurnResult | undefined;
 	private toolArgsById = new Map<string, ToolArgs>();
+	private nestedChildStartedAt = new Map<string, number>();
+	private recordedNestedDiffIds = new Set<string>();
 	private revision = 0;
 
 	private touch(ckpt?: Checkpoint, tool?: ToolCallRecord): void {
@@ -460,7 +524,53 @@ export class CheckpointStore {
 
 	private resetTurnText(): void {
 		this.committedAssistantText = this.committedThinkingText = "";
+		this.nestedChildStartedAt.clear();
+		this.recordedNestedDiffIds.clear();
 		this.clearLive();
+	}
+
+	private resolveParentTool(ckpt: Checkpoint, toolCallId: string, parentToolCallId?: string): ToolCallRecord | undefined {
+		if (parentToolCallId) {
+			let probe = parentToolCallId;
+			while (probe) {
+				const hit = ckpt.tools.find((t) => t.id === probe);
+				if (hit) return hit;
+				const slash = probe.lastIndexOf("/");
+				probe = slash > 0 ? probe.slice(0, slash) : "";
+			}
+		}
+		const slash = toolCallId.lastIndexOf("/");
+		if (slash > 0) {
+			let probe = toolCallId.slice(0, slash);
+			while (probe) {
+				const hit = ckpt.tools.find((t) => t.id === probe && isCodemodeToolName(t.name));
+				if (hit) return hit;
+				const nextSlash = probe.lastIndexOf("/");
+				probe = nextSlash > 0 ? probe.slice(0, nextSlash) : "";
+			}
+		}
+		return undefined;
+	}
+
+	private pruneTopLevelChildren(ckpt: Checkpoint, parentId: string, children: readonly CodemodeChildCall[]): void {
+		const childIds = new Set<string>();
+		for (const c of children) if (c.id) childIds.add(c.id);
+		const prefix = `${parentId}/`;
+		const isDup = (id: string) => id !== parentId && (childIds.has(id) || id.startsWith(prefix));
+		if (ckpt.tools.some((t) => isDup(t.id))) {
+			ckpt.tools = ckpt.tools.filter((t) => !isDup(t.id));
+		}
+		if (ckpt.timeline?.some((e) => e.kind === "tool" && isDup(e.toolId))) {
+			ckpt.timeline = ckpt.timeline.filter((e) => !(e.kind === "tool" && isDup(e.toolId)));
+		}
+	}
+
+	private upsertNestedChild(parent: ToolCallRecord, child: CodemodeChildCall): void {
+		const list = parent.children ? [...parent.children] : [];
+		const idx = child.id ? list.findIndex((c) => c.id === child.id) : -1;
+		if (idx >= 0) list[idx] = { ...list[idx]!, ...child };
+		else list.push(child);
+		parent.children = list;
 	}
 
 	getAll(): Checkpoint[] { return this.checkpoints; }
@@ -562,6 +672,8 @@ export class CheckpointStore {
 		}
 		rec.status = isError ? "error" : "ok";
 		rec.output = output;
+		const children = extractCodemodeChildCalls(saved?.name ?? rec.name, msg.details);
+		if (children) rec.children = children;
 		rec.summary = short(firstNonEmptyLine(output) ?? "done", 40);
 	}
 
@@ -823,12 +935,25 @@ export class CheckpointStore {
 		return ckpt;
 	}
 
-	onToolStart(toolCallId: string, toolName: string, args: Record<string, unknown>): Checkpoint {
+	onToolStart(toolCallId: string, toolName: string, args: Record<string, unknown>, parentToolCallId?: string): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		if (toolName === "checkpoint") return ckpt;
-		const asking = isAskUserQuestionTool(toolName), target = describeToolTarget(toolName, args);
+		const asking = isAskUserQuestionTool(toolName);
 		ckpt.streaming = true; ckpt.livePhase = asking ? "waiting_user" : "tool";
 		this.toolArgsById.set(toolCallId, { name: toolName, args });
+		const parentRec = this.resolveParentTool(ckpt, toolCallId, parentToolCallId);
+		if (parentRec || parentToolCallId) {
+			this.nestedChildStartedAt.set(toolCallId, Date.now());
+			if (parentRec) {
+				this.upsertNestedChild(parentRec, { id: toolCallId, name: toolName, target: describeCodemodeChildTarget(toolName, args), status: "running" });
+				if (!parentRec.output && parentRec.children?.length) {
+					parentRec.summary = `${parentRec.children.length} ${parentRec.children.length === 1 ? "call" : "calls"}…`;
+				}
+				this.touch(ckpt, parentRec);
+			}
+			return ckpt;
+		}
+		const target = describeToolTarget(toolName, args);
 		let rec = ckpt.tools.find((t) => t.id === toolCallId);
 		if (!rec) {
 			rec = { ...newTool(toolCallId, toolName, target, Date.now()), summary: asking ? "awaiting answer…" : "running…", args };
@@ -854,23 +979,56 @@ export class CheckpointStore {
 		this.touch(ckpt, rec);
 	}
 
-	onToolUpdate(toolCallId: string, toolName: string, partialResult: unknown): Checkpoint {
+	onToolUpdate(toolCallId: string, toolName: string, partialResult: unknown, parentToolCallId?: string): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		if (toolName === "checkpoint") return ckpt;
-		const rec = ckpt.tools.find((t) => t.id === toolCallId), parsed = extractTextFromContent(record(partialResult).content);
-		if (rec && parsed.text) {
-			rec.output = parsed.text;
-			rec.summary = `… ${short(lastNonEmptyLine(parsed.text) ?? "running…", 36)}`;
+		if (parentToolCallId || this.resolveParentTool(ckpt, toolCallId, parentToolCallId)) return ckpt;
+		const rec = ckpt.tools.find((t) => t.id === toolCallId), partial = record(partialResult), parsed = extractTextFromContent(partial.content);
+		const children = extractCodemodeChildCalls(toolName, partial.details);
+		if (rec && (parsed.text || children)) {
+			if (parsed.text) {
+				rec.output = parsed.text;
+				rec.summary = `… ${short(lastNonEmptyLine(parsed.text) ?? "running…", 36)}`;
+			}
+			if (children) {
+				rec.children = children;
+				this.pruneTopLevelChildren(ckpt, rec.id, children);
+				if (!parsed.text) rec.summary = `${children.length} ${children.length === 1 ? "call" : "calls"}…`;
+			}
 			this.touch(ckpt, rec);
 		}
 		return ckpt;
 	}
 
-	onToolEnd(toolCallId: string, toolName: string, result: unknown, isError: boolean): Checkpoint {
+	onToolEnd(toolCallId: string, toolName: string, result: unknown, isError: boolean, parentToolCallId?: string): Checkpoint {
 		const ckpt = this.ensureActiveTurn();
 		if (toolName === "checkpoint") return ckpt;
-		const rec = ckpt.tools.find((t) => t.id === toolCallId), res = record(result), parsed = extractTextFromContent(res.content);
+		const res = record(result), parsed = extractTextFromContent(res.content);
 		const saved = this.toolArgsById.get(toolCallId);
+		const parentRec = this.resolveParentTool(ckpt, toolCallId, parentToolCallId);
+		if (parentRec || parentToolCallId) {
+			const startedAt = this.nestedChildStartedAt.get(toolCallId);
+			this.nestedChildStartedAt.delete(toolCallId);
+			if (isAskUserQuestionTool(toolName) && ckpt.livePhase === "waiting_user") ckpt.livePhase = "tool";
+			if (parentRec) {
+				const errLine = isError ? firstNonEmptyLine(parsed.text) : undefined;
+				this.upsertNestedChild(parentRec, {
+					id: toolCallId,
+					name: toolName,
+					target: describeCodemodeChildTarget(toolName, saved?.args),
+					status: isError ? "error" : "ok",
+					durationMs: startedAt !== undefined ? Math.max(1, Date.now() - startedAt) : undefined,
+					error: errLine ? short(errLine, 60) : undefined,
+				});
+				if (saved && !isError && !isAskUserQuestionTool(toolName) && (isEditLikeTool(saved.name) || isWriteLikeTool(saved.name))) {
+					this.addDiffs(ckpt, saved, res.details, undefined, true);
+					this.recordedNestedDiffIds.add(toolCallId);
+				}
+				this.touch(ckpt, parentRec);
+			}
+			return ckpt;
+		}
+		const rec = ckpt.tools.find((t) => t.id === toolCallId);
 		if (rec) {
 			rec.durationMs = Math.max(1, Date.now() - rec.startedAt);
 			if (isAskUserQuestionTool(toolName)) {
@@ -880,10 +1038,25 @@ export class CheckpointStore {
 				if (ckpt.livePhase === "waiting_user") ckpt.livePhase = "tool";
 			} else {
 				rec.status = isError ? "error" : "ok"; rec.output = parsed.text;
+				const children = extractCodemodeChildCalls(toolName, res.details);
+				if (children) {
+					rec.children = children;
+					this.pruneTopLevelChildren(ckpt, rec.id, children);
+				}
 				rec.summary = `${short(firstNonEmptyLine(parsed.text) ?? "done", 36)} · ${rec.durationMs}ms`;
 			}
 		}
-		if (saved && !isError && !isAskUserQuestionTool(toolName)) this.addDiffs(ckpt, saved, res.details, rec, true);
+		if (saved && !isError && !isAskUserQuestionTool(toolName)) {
+			let diffDetails = res.details;
+			if (isCodemodeToolName(saved.name) && this.recordedNestedDiffIds.size > 0 && Array.isArray(record(res.details).calls)) {
+				const filteredCalls = (record(res.details).calls as unknown[]).filter((c) => {
+					const id = c && typeof c === "object" ? (c as Record<string, unknown>).id : undefined;
+					return typeof id !== "string" || !this.recordedNestedDiffIds.has(id);
+				});
+				diffDetails = { ...record(res.details), calls: filteredCalls };
+			}
+			this.addDiffs(ckpt, saved, diffDetails, rec, true);
+		}
 		this.touch(ckpt, rec);
 		return ckpt;
 	}

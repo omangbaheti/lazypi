@@ -149,7 +149,7 @@ test("BtwOverlayController handles copy/promote/clear/mouse alignment, error gua
 	await waitFor(() => /Promoted from ephemeral \/btw side-chat/.test(promotedSeed));
 
 	const lines = controller.render(100, 20);
-	for (const [type, label] of [["copy", "y copy"], ["promote", "f promote"], ["clear", "x clear"], ["close", "Esc hide"]] as const) {
+	for (const [type, label] of [["copy", "[y] copy"], ["promote", "[f] promote"], ["clear", "[x] clear"]] as const) {
 		const r = controller.getHitRegions().find((h) => h.action.type === type);
 		assert.ok(r, `expected ${type} hit region`);
 		assert.equal(stripAnsi(lines[r.y]!).slice(r.x, r.x + r.width), label);
@@ -275,7 +275,7 @@ test("BtwOverlayController supports regular-chat UI (thinking, expandable tools)
 	assert.equal(controller.isOpen(), true);
 
 	const wideInsert = stripAnsi(controller.render(100, 24).join("\n"));
-	for (const s of ["INSERT", "Ctrl+Y copy", "Alt+F promote"]) assert.ok(wideInsert.includes(s));
+	for (const s of ["INSERT", "[Ctrl+Y] copy", "[Alt+F] promote"]) assert.ok(wideInsert.includes(s));
 
 	controller.handleKey("\t");
 	assert.equal(controller.getState().focus, "answer");

@@ -9,9 +9,10 @@ import {
 	clampIndex,
 	createTextFieldState,
 	ensureScrollVisible,
-	fitCell,
 	handleTextFieldKey,
 	hitTestRegions,
+	renderScrollablePickerList,
+	renderSearchBarRow,
 } from "./ui-kit.ts";
 
 export type ViewSwitcherCategory = "view" | "mode" | "command" | "session" | "tool";
@@ -164,7 +165,6 @@ export interface DefaultViewHandlers {
 	handoff?: (args?: string) => void | Promise<void>;
 	quota?: (args?: string) => void | Promise<void>;
 	applyPreset?: (args?: string) => void | Promise<void>;
-	emacs?: (args?: string) => void | Promise<void>;
 	presets?: (args?: string) => void | Promise<void>;
 	isActive?: (id: string) => boolean;
 }
@@ -181,7 +181,6 @@ const DEFAULT_VIEW_SPECS: ReadonlyArray<
 	["handoff", "handoff", "Sibling Handoff", "/handoff", ["ho", "sibling"], "session", "Hand off current context into a fresh sibling session", "overlay"],
 	["quota", "quota", "Usage & Quota", "/quota", ["usage", "limits"], "view", "Provider token usage, rate limits, and quota breakdown", "output-mode", "g q"],
 	["apply-preset", "applyPreset", "Apply Preset In-Place", "/apply-preset", ["ap", "preset-apply"], "mode", "Apply a subagent preset model and thinking budget in-place", "overlay"],
-	["emacs", "emacs", "Emacs Companion", "/emacs", ["vterm", "elisp"], "tool", "Sync buffers, jump to definitions, and drive Emacs companion", "overlay"],
 	["presets", "presets", "Presets Modal", "/presets", ["subagents"], "command", "Configure and edit @preset subagent definitions", "overlay"],
 ];
 
@@ -242,7 +241,7 @@ export interface ViewSwitcherKeyAction {
 
 const CATEGORY_LABELS: Record<ViewSwitcherCategoryFilter, string> = { all: "All", view: "Views", mode: "Modes", command: "Commands", session: "Sessions", tool: "Tools" };
 const CATEGORY_PILL_STYLE: Record<ViewSwitcherCategory, readonly [string, string]> = {
-	view: ["view", PALETTE.info], mode: ["mode", PALETTE.magenta], command: ["cmd", PALETTE.accent], session: ["sess", PALETTE.success], tool: ["tool", PALETTE.inkMuted],
+	view: ["view", PALETTE.inkMuted], mode: ["mode", PALETTE.inkMuted], command: ["cmd", PALETTE.inkMuted], session: ["sess", PALETTE.inkMuted], tool: ["tool", PALETTE.inkMuted],
 };
 
 export class ViewSwitcherModalController {
@@ -392,14 +391,6 @@ export class ViewSwitcherModalController {
 		const glyphs = getGlyphs();
 		const innerW = Math.max(0, boxW - 2);
 		const title = "View Switcher";
-		const rightLabel = "Esc";
-		if (boxW >= 4 && boxH >= 1) {
-			const maxRightW = Math.max(0, innerW - Math.min(visibleWidth(` ${title} `), Math.max(6, Math.floor(innerW * 0.55))) - 2);
-			if (maxRightW >= 4) {
-				const renderedRightW = Math.min(visibleWidth(` ${rightLabel} `), maxRightW);
-				hits.add(xOffset + boxW - 1 - renderedRightW, yOffset, renderedRightW, 1, { type: "close" });
-			}
-		}
 
 		const results = this.getResults();
 		const bodyH = Math.max(0, boxH - 2);
@@ -413,22 +404,16 @@ export class ViewSwitcherModalController {
 		const sanitizedQuery = sanitizeTerminalLine(this.field.value);
 
 		if (showSearch) {
-			const promptPrefix = paint(` ${glyphs.promptChevron} `, PALETTE.accent, PALETTE.bold);
-			const countRight = paint(`${results.length} `, PALETTE.inkMuted);
-			const availQueryW = Math.max(1, innerW - visibleWidth(promptPrefix) - visibleWidth(countRight) - 1);
-			let queryRendered: string;
-			if (!sanitizedQuery) {
-				queryRendered = `${paint(" ", PALETTE.inverse)}${paint(truncateToWidth("Type to filter views, modes, or /commands...", Math.max(0, availQueryW - 1), "…"), PALETTE.inkMuted)}`;
-			} else {
-				const cursorIdx = Math.max(0, Math.min(this.field.cursor, sanitizedQuery.length));
-				let start = 0;
-				while (start < cursorIdx && visibleWidth(sanitizedQuery.slice(start, cursorIdx)) + 1 > availQueryW) start++;
-				const before = sanitizedQuery.slice(start, cursorIdx);
-				const at = sanitizedQuery.slice(cursorIdx, cursorIdx + 1) || " ";
-				const after = truncateToWidth(sanitizedQuery.slice(cursorIdx + 1), Math.max(0, availQueryW - visibleWidth(before) - visibleWidth(at)), "");
-				queryRendered = `${paint(before, PALETTE.ink)}${paint(at, PALETTE.inverse)}${paint(after, PALETTE.ink)}`;
-			}
-			bodyLines.push(fillRow(`${promptPrefix}${queryRendered}`, countRight, innerW));
+			bodyLines.push(
+				renderSearchBarRow({
+					query: sanitizedQuery,
+					placeholder: "Type to filter views, modes, or /commands...",
+					width: innerW,
+					rightStyled: paint(`${results.length} `, PALETTE.inkMuted),
+					focused: true,
+					cursor: this.field.cursor,
+				}),
+			);
 		}
 
 		if (showPills) {
@@ -439,7 +424,7 @@ export class ViewSwitcherModalController {
 				const label = CATEGORY_LABELS[cat];
 				const w = visibleWidth(label);
 				if (pillX - 1 < innerW) hits.add(xOffset + pillX, yOffset + pillsY, Math.min(w, innerW - (pillX - 1)), 1, { type: "select_category", category: cat });
-				pillParts.push(this.categoryFilter === cat ? paint(label, PALETTE.accent, PALETTE.bold, PALETTE.underline) : paint(label, PALETTE.inkMuted));
+				pillParts.push(this.categoryFilter === cat ? paint(label, PALETTE.focus, PALETTE.underline) : paint(label, PALETTE.inkMuted));
 				pillX += w + 3;
 			}
 			bodyLines.push(padRight(truncateToWidth(` ${pillParts.join(paint(" · ", PALETTE.border))}`, innerW, ""), innerW));
@@ -447,21 +432,22 @@ export class ViewSwitcherModalController {
 
 		const listStartY = 1 + (showSearch ? 1 : 0) + (showPills ? 1 : 0);
 		if (listHeight > 0) {
-			const listLines: string[] = [];
-			if (results.length === 0) {
-				listLines.push(fitCell(paint("  No matching views or commands", PALETTE.inkMuted), innerW));
-			} else {
-				const slice = results.slice(this.scrollOffset, this.scrollOffset + listHeight);
-				for (let i = 0; i < slice.length; i++) {
-					const absIdx = this.scrollOffset + i;
-					const entry = slice[i]!.entry;
-					const isSelected = absIdx === this.selectedIndex;
+			const listRes = renderScrollablePickerList({
+				items: results,
+				selectedIndex: this.selectedIndex,
+				scrollOffset: this.scrollOffset,
+				maxRows: listHeight,
+				width: innerW,
+				emptyLabel: "No matching views or commands",
+				padToMaxRows: true,
+				formatRow: (result, isSelected, _idx, w) => {
+					const entry = result.entry;
 					const activeDot = entry.isActive?.() ? (isSelected ? glyphs.diamond : paint(glyphs.diamond, PALETTE.success)) : " ";
 					const [shortCat, catColor] = CATEGORY_PILL_STYLE[entry.category];
 					const catPill = isSelected ? `[${shortCat}]` : paint(`[${shortCat}]`, catColor);
 					const safeShortcut = entry.shortcut ? sanitizeTerminalLine(entry.shortcut) : "";
 					const rightCol = `${catPill}${safeShortcut ? (isSelected ? ` ${safeShortcut} ` : ` ${paint(safeShortcut, PALETTE.inkMuted)} `) : " "}`;
-					const leftAvail = Math.max(0, innerW - visibleWidth(rightCol) - 1);
+					const leftAvail = Math.max(0, w - visibleWidth(rightCol) - 1);
 					const safeSlash = entry.slashCommand ? sanitizeTerminalLine(entry.slashCommand) : "";
 					let leftCol = ` ${activeDot} ${highlightQueryChars(sanitizeTerminalLine(entry.title), sanitizedQuery, isSelected)}${safeSlash ? (isSelected ? ` ${safeSlash}` : ` ${paint(safeSlash, PALETTE.info)}`) : ""}`;
 					const baseW = visibleWidth(leftCol);
@@ -470,17 +456,20 @@ export class ViewSwitcherModalController {
 						const desc = truncateToWidth(safeDesc, leftAvail - baseW - 3, "…");
 						leftCol += isSelected ? ` · ${desc}` : paint(` · ${desc}`, PALETTE.inkMuted);
 					}
-					const row = fillRow(leftCol, rightCol, innerW);
-					listLines.push(isSelected ? paintSelectedRow(row) : row);
-					hits.add(xOffset + 1, yOffset + listStartY + i, innerW, 1, { type: "select_row", index: absIdx, entryId: entry.id });
-				}
-			}
-			while (listLines.length < listHeight) listLines.push(padRight("", innerW));
-			bodyLines.push(...listLines);
+					const row = fillRow(leftCol, rightCol, w);
+					return isSelected ? paintSelectedRow(row) : row;
+				},
+				onVisibleRow: (result, absIdx, rowOffset) => {
+					hits.add(xOffset + 1, yOffset + listStartY + rowOffset, innerW, 1, { type: "select_row", index: absIdx, entryId: result.entry.id });
+				},
+			});
+			this.selectedIndex = listRes.selectedIndex;
+			this.scrollOffset = listRes.scrollOffset;
+			bodyLines.push(...listRes.lines);
 		}
 
 		const boxLines = renderBoxPane({
-			title, rightLabel, bottomLeft: paint("↑↓ nav · Enter open · Tab filter · Esc close", PALETTE.inkMuted),
+			title, bottomLeft: paint("[Tab] filter", PALETTE.inkMuted),
 			width: Math.max(4, boxW), height: boxH, focused: true, lines: bodyLines,
 		})
 			.map(stripForcedBg)
@@ -574,7 +563,7 @@ export function formatActiveViewBadge(
 	const overlay = source instanceof ViewOverlayHost ? source.getTopOverlay() ?? null : source.overlay ?? null;
 	const outputMode = source instanceof ViewOverlayHost ? source.getOutputMode() : source.outputMode ?? null;
 	const parts: string[] = [];
-	if (outputMode) parts.push(paint(`[4:${sanitizeTerminalLine(outputMode.badge ?? outputMode.title)}]`, PALETTE.info, PALETTE.bold));
-	if (overlay) parts.push(paint(`[${sanitizeTerminalLine(overlay.title)}]`, PALETTE.accent, PALETTE.bold));
+	if (outputMode) parts.push(paint(`[4:${sanitizeTerminalLine(outputMode.badge ?? outputMode.title)}]`, PALETTE.inkMuted));
+	if (overlay) parts.push(paint(`[${sanitizeTerminalLine(overlay.title)}]`, PALETTE.focus));
 	return parts.join(" ");
 }

@@ -125,8 +125,13 @@ export function highlightJsonLines(json: string): string[] {
 	if (rawLines.length <= MAX_SYNTAX_HIGHLIGHT_LINES) {
 		const piHighlighted = tryPiHighlightCode(json, "json");
 		if (piHighlighted) return piHighlighted;
+		return rawLines.map(highlightJsonLine);
 	}
-	return rawLines.map(highlightJsonLine);
+	const out: string[] = new Array(rawLines.length);
+	for (let i = 0; i < rawLines.length; i++) {
+		out[i] = i < MAX_SYNTAX_HIGHLIGHT_LINES ? highlightJsonLine(rawLines[i]!) : sanitizeTerminalLine(rawLines[i]!);
+	}
+	return out;
 }
 
 function looksLikeUnifiedDiff(toolName: string, text: string): boolean {
@@ -333,12 +338,24 @@ function highlightCodeStage(
 	let out: string[];
 	if (lang === "json") {
 		out = opts.forceJsonFallback
-			? fitLineCount(lines.map((l) => stripForcedBg(sanitizeTerminalLine(highlightJsonLine(l)))), lines)
+			? fitLineCount(
+					lines.map((l, idx) =>
+						idx < MAX_SYNTAX_HIGHLIGHT_LINES
+							? stripForcedBg(sanitizeTerminalLine(highlightJsonLine(l)))
+							: stripForcedBg(sanitizeTerminalLine(l)),
+					),
+					lines,
+				)
 			: highlightJsonLines(joined);
 	} else {
 		const pi = lines.length <= MAX_SYNTAX_HIGHLIGHT_LINES ? tryPiHighlightCode(joined, lang) : null;
 		out = fitLineCount(
-			pi ?? lines.map((l) => stripForcedBg(sanitizeTerminalLine(highlightCodeLineFallback(l, opts.allowReadPrefix)))),
+			pi ??
+				lines.map((l, idx) =>
+					idx < MAX_SYNTAX_HIGHLIGHT_LINES
+						? stripForcedBg(sanitizeTerminalLine(highlightCodeLineFallback(l, opts.allowReadPrefix)))
+						: stripForcedBg(sanitizeTerminalLine(l)),
+				),
 			lines,
 		);
 	}
@@ -498,9 +515,15 @@ export function resolveToolOutputBg(theme?: { getBgAnsi?: (color: "toolPendingBg
 	return safeThemeBg(theme, "toolPendingBg", DEFAULT_TOOL_OUTPUT_BG);
 }
 
+const PLAIN_ASCII_BG_RE = /^[\x20-\x7e]*$/;
+
 export function applyToolOutputBg(styledText: string, boxWidth: number, bgAnsi: string): string {
 	const innerW = Math.max(1, Math.max(1, Math.floor(boxWidth)) - 2);
-	if (!styledText) return applyDiffRowBg(" ".repeat(innerW + 2), bgAnsi);
+	if (!styledText) return bgAnsi ? `${bgAnsi}${" ".repeat(innerW + 2)}\x1b[0m` : " ".repeat(innerW + 2);
+	if (styledText.length <= innerW && PLAIN_ASCII_BG_RE.test(styledText)) {
+		const pad = styledText.length < innerW ? " ".repeat(innerW - styledText.length) : "";
+		return bgAnsi ? `${bgAnsi} ${styledText}${pad} \x1b[0m` : ` ${styledText}${pad} `;
+	}
 	const w0 = visibleWidth(styledText);
 	const fitted = w0 > innerW ? truncateToWidth(styledText, innerW, "") : styledText;
 	const w = w0 > innerW ? visibleWidth(fitted) : w0;

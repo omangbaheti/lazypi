@@ -1,8 +1,8 @@
-import { PALETTE, paint, renderBoxPane, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
+import { PALETTE, paint, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import { PRESET_NAME_RE, clampThinkingLevel, normalizePresetSlug } from "./presets-store.ts";
 import { getGlyphs } from "./terminal.ts";
 import type { PresetModelOption, PresetThinkingLevel, SubagentPreset } from "./types.ts";
-import { fitCell } from "./ui-kit.ts";
+import { fitCell, renderFloatingConfirmBox } from "./ui-kit.ts";
 
 export type ApplicablePreset = SubagentPreset & { visibleSkills?: string[] };
 
@@ -530,7 +530,7 @@ export function renderApplyPresetConfirmBox(
 
 	const lines: string[] = [
 		fitCell(
-			`${paint(`${g.diamond} ${cacheLabel}`, cacheColor, PALETTE.bold)} ${paint(impact.hasChanges ? `${impact.changedFields.length} field(s) will change` : "No session fields will change", PALETTE.inkMuted)}`,
+			`${paint(g.diamond, cacheColor, PALETTE.bold)} ${paint(impact.hasChanges ? `${impact.changedFields.length} field(s) will change` : "No session fields will change", PALETTE.inkMuted)}`,
 			innerW,
 		),
 		...impact.cacheReasons.map((r) => fitCell(paint(`  ${g.caretRight} ${sanitizeInline(r)}`, cacheColor), innerW)),
@@ -539,39 +539,26 @@ export function renderApplyPresetConfirmBox(
 	];
 
 	const changed = ORDERED_FIELDS.filter((k) => impact.diffs[k].changed);
-	if (changed.length === 0) {
-		lines.push(fitCell(paint("All preset fields match the current session.", PALETTE.inkMuted), innerW));
-	} else {
+	if (changed.length > 0) {
 		for (const key of changed) {
 			const diff = impact.diffs[key];
 			const noteStr = diff.note ? paint(` (${sanitizeInline(diff.note)})`, PALETTE.accent) : "";
 			lines.push(
 				fitCell(
-					`${paint(key, PALETTE.info, PALETTE.bold)}: ${paint(formatDiffValue(diff.from), PALETTE.inkMuted)} ${g.arrowRight} ${paint(formatDiffValue(diff.to), PALETTE.bold)}${noteStr}`,
+					`${paint(key, PALETTE.inkMuted)}: ${paint(formatDiffValue(diff.from), PALETTE.inkMuted)} ${g.arrowRight} ${paint(formatDiffValue(diff.to), PALETTE.ink)}${noteStr}`,
 					innerW,
 				),
 			);
 		}
 	}
 
-	const bodyHeight = Math.max(0, boxH - 2);
-	const contentLines: string[] = [];
-	if (bodyHeight > 0) {
-		const maxContent = Math.max(0, bodyHeight - 1);
-		contentLines.push(...lines.slice(0, maxContent));
-		while (contentLines.length < maxContent) contentLines.push(fitCell("", innerW));
-		contentLines.push(fitCell(paint("[Enter] Apply · [r] Revert · [Esc] Cancel", PALETTE.inkMuted), innerW));
-	}
-
-	return renderBoxPane({
+	return renderFloatingConfirmBox({
 		title: `Apply Preset @${sanitizeInline(preset.name)}`,
 		rightLabel: cacheLabel,
-		width: boxW,
-		height: boxH,
-		focused: true,
+		bodyLines: lines,
+		footerLine: paint("[y] Apply · [n] Cancel · [R]evert", PALETTE.inkMuted),
+		width: safeW,
+		height: safeH,
 		borderColor: impact.cacheImpact === "bust" ? PALETTE.danger : PALETTE.accent,
-		lines: contentLines,
-	})
-		.slice(0, safeH)
-		.map((line) => stripForcedBg(sanitizeTerminalLine(line)));
+	}).lines;
 }

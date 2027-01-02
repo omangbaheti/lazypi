@@ -17,7 +17,7 @@ const makeDefaultRegistry = (handlers: Parameters<typeof createDefaultViewEntrie
 
 describe("ViewSwitcherRegistry", () => {
 	it("registers, unregisters, lists, and ranks MRU/fuzzy entries", async () => {
-		const ids = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "emacs", "presets"] as const;
+		const ids = ["review", "kanban", "btw", "handoff", "quota", "apply-preset", "presets"] as const;
 		const called: string[] = [];
 		const registry = makeDefaultRegistry({
 			review: () => called.push("review"),
@@ -26,13 +26,12 @@ describe("ViewSwitcherRegistry", () => {
 			handoff: () => called.push("handoff"),
 			quota: () => called.push("quota"),
 			applyPreset: () => called.push("apply-preset"),
-			emacs: () => called.push("emacs"),
 			presets: () => called.push("presets"),
 		});
-		assert.equal(registry.list().length, 8);
+		assert.equal(registry.list().length, 7);
 		for (const id of ids) assert.ok(registry.has(id));
-		assert.equal(registry.unregister("emacs"), true);
-		assert.equal(registry.has("emacs"), false);
+		assert.equal(registry.unregister("presets"), true);
+		assert.equal(registry.has("presets"), false);
 		assert.equal(registry.unregister("nonexistent"), false);
 
 		await registry.execute("quota");
@@ -109,14 +108,13 @@ describe("ViewSwitcherModalController", () => {
 			["mode", undefined],
 			["command", undefined],
 			["session", "handoff"],
-			["tool", "emacs"],
+			["tool", undefined],
 			["all", undefined],
 		] as const) {
 			modal.handleKey("\t");
 			assert.equal(modal.categoryFilter, cat);
 			if (cat !== "all") assert.ok(modal.getResults().every((r) => r.entry.category === cat));
 			if (expectedId) assert.ok(modal.getResults().some((r) => r.entry.id === expectedId));
-			if (cat === "tool") assert.ok(modal.getResults().some((r) => r.entry.id === "emacs"));
 		}
 
 		modal.handleKey("\x1b[Z");
@@ -205,9 +203,9 @@ describe("ViewSwitcherModalController", () => {
 		assert.ok(modal.scrollOffset > 0);
 
 		const withOffset = modal.render(60, 10, { xOffset: 10, yOffset: 5 });
-		const closeRegion = withOffset.hitRegions.find((r) => r.action.type === "close");
-		assert.ok(closeRegion && closeRegion.y === 5 && closeRegion.x >= 10);
-		assert.equal(modal.handleMouseClick(closeRegion.x, closeRegion.y, withOffset.hitRegions).closed, true);
+		const catRegion = withOffset.hitRegions.find((r) => r.action.type === "select_category");
+		assert.ok(catRegion && catRegion.y >= 5 && catRegion.x >= 10);
+		assert.equal(modal.handleKey("\x1b").closed, true);
 		assert.equal(modal.isOpen, false);
 
 		modal.open("review");

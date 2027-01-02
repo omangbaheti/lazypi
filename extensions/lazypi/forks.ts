@@ -1,6 +1,9 @@
+import { readFile, stat } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import { CheckpointStore } from "./checkpoints.ts";
+import { LruCache } from "./fs-utils.ts";
+import { type LiveStreamSnapshot, mergeLiveStreamCheckpoint, readLiveStreamSnapshotAsync } from "./live-stream-preview.ts";
 import { normalizeWslPath } from "./terminal.ts";
 import { scanSessionsInDir } from "./threads.ts";
 import type { Checkpoint, ForkTreeNode } from "./types.ts";
@@ -64,17 +67,168 @@ export async function listForkTreeForSession(options: { cwd: string; sessionDir?
 	catch { return buildForkTree([], current); }
 }
 
-const previewCache = new Map<string, { modifiedMs: number; checkpoints: Checkpoint[] }>();
-const MAX_PREVIEW_CACHE = 24;
+const previewCache = new LruCache<string, { modifiedMs: number; size?: number; checkpoints: Checkpoint[] }>(32);
+const liveOverlayCache = new LruCache<string, LiveStreamSnapshot>(16);
+const mergedPreviewMemo = new LruCache<string, { base: readonly Checkpoint[]; snapUpdatedAt: number; merged: Checkpoint[] }>(32);
+const inFlightPreviewLoads = new Map<string, Promise<Checkpoint[]>>();
+
+function applyLiveOverlay(sessionPath: string, base: Checkpoint[]): Checkpoint[] {
+	const snap = liveOverlayCache.get(sessionPath);
+	if (!snap) return base;
+	if (!snap.checkpoint.streaming || Date.now() - snap.updatedAt > 15_000) {
+		liveOverlayCache.delete(sessionPath);
+		mergedPreviewMemo.delete(sessionPath);
+		return base;
+	}
+	const prev = mergedPreviewMemo.get(sessionPath);
+	if (prev && prev.base === base && prev.snapUpdatedAt === snap.updatedAt) return prev.merged;
+	const merged = mergeLiveStreamCheckpoint(base, snap);
+	mergedPreviewMemo.set(sessionPath, { base, snapUpdatedAt: snap.updatedAt, merged });
+	return merged;
+}
+
+export function setLivePreviewSnapshot(sessionPath: string, snap: LiveStreamSnapshot | null): boolean {
+	if (!sessionPath) return false;
+	const prev = liveOverlayCache.get(sessionPath);
+	if (!snap) {
+		if (!prev) return false;
+		liveOverlayCache.delete(sessionPath);
+		mergedPreviewMemo.delete(sessionPath);
+		return true;
+	}
+	if (prev && prev.updatedAt === snap.updatedAt && prev.checkpoint.assistantText === snap.checkpoint.assistantText && prev.checkpoint.thinkingText === snap.checkpoint.thinkingText && prev.checkpoint.livePhase === snap.checkpoint.livePhase && prev.checkpoint.tools.length === snap.checkpoint.tools.length) {
+		return false;
+	}
+	liveOverlayCache.set(sessionPath, snap);
+	mergedPreviewMemo.delete(sessionPath);
+	return true;
+}
+
+export function getCachedForkPreviewCheckpoints(sessionPath: string, modifiedMs = 0): Checkpoint[] | undefined {
+	if (!sessionPath) return undefined;
+	const cached = previewCache.get(sessionPath);
+	if (cached && cached.modifiedMs >= modifiedMs) return applyLiveOverlay(sessionPath, cached.checkpoints);
+	const snap = liveOverlayCache.get(sessionPath);
+	if (snap && snap.checkpoint.streaming && Date.now() - snap.updatedAt <= 15_000 && cached) {
+		return applyLiveOverlay(sessionPath, cached.checkpoints);
+	}
+	return undefined;
+}
+
+export function getStaleCachedForkPreviewCheckpoints(sessionPath: string): Checkpoint[] | undefined {
+	if (!sessionPath) return undefined;
+	const cached = previewCache.get(sessionPath);
+	if (cached) return applyLiveOverlay(sessionPath, cached.checkpoints);
+	const snap = liveOverlayCache.get(sessionPath);
+	if (snap && snap.checkpoint.streaming && Date.now() - snap.updatedAt <= 15_000) return applyLiveOverlay(sessionPath, []);
+	return undefined;
+}
+
+async function parseActiveBranchFromJsonl(raw: string): Promise<Array<Record<string, unknown>> | null> {
+	const byId = new Map<string, Record<string, unknown>>();
+	const ordered: Array<Record<string, unknown>> = [];
+	let lastId: string | undefined;
+	let sawHeader = false;
+	let sawStructuredIds = false;
+	let pos = 0;
+	let sliceStart = Date.now();
+	while (pos < raw.length) {
+		const nl = raw.indexOf("\n", pos);
+		const end = nl === -1 ? raw.length : nl;
+		const line = raw.slice(pos, end).trim();
+		pos = nl === -1 ? raw.length : nl + 1;
+		if (line.length > 0) {
+			try {
+				const parsed = JSON.parse(line) as Record<string, unknown>;
+				if (parsed && typeof parsed === "object") {
+					if (parsed.type === "session") {
+						sawHeader = true;
+					} else {
+						ordered.push(parsed);
+						if (typeof parsed.id === "string" && parsed.id) {
+							sawStructuredIds = true;
+							byId.set(parsed.id, parsed);
+							lastId = parsed.id;
+						}
+					}
+				}
+			} catch {}
+		}
+		if (Date.now() - sliceStart >= 8) {
+			await new Promise<void>((r) => setImmediate(r));
+			sliceStart = Date.now();
+		}
+	}
+	if (!sawHeader && ordered.length === 0) return null;
+	if (!sawStructuredIds || !lastId) return ordered;
+	const branch: Array<Record<string, unknown>> = [];
+	const visited = new Set<string>();
+	let curId: string | null | undefined = lastId;
+	while (typeof curId === "string" && curId && !visited.has(curId)) {
+		visited.add(curId);
+		const entry = byId.get(curId);
+		if (!entry) break;
+		branch.push(entry);
+		curId = typeof entry.parentId === "string" ? entry.parentId : null;
+	}
+	branch.reverse();
+	return branch;
+}
+
+export async function loadForkPreviewCheckpointsAsync(sessionPath: string, modifiedMs = 0, force = false): Promise<Checkpoint[]> {
+	if (!sessionPath) return [];
+	if (!force) {
+		const cached = getCachedForkPreviewCheckpoints(sessionPath, modifiedMs);
+		if (cached) return cached;
+	}
+	const flightKey = force ? `${sessionPath}\0force` : `${sessionPath}\0${modifiedMs}`;
+	const existing = inFlightPreviewLoads.get(flightKey);
+	if (existing) return existing;
+	const task = (async (): Promise<Checkpoint[]> => {
+		try {
+			let effectiveMtime = modifiedMs;
+			let fileSize: number | undefined;
+			try {
+				const st = await stat(sessionPath);
+				effectiveMtime = Math.max(modifiedMs, st.mtimeMs);
+				fileSize = st.size;
+				const prev = previewCache.get(sessionPath);
+				if (prev && prev.modifiedMs >= effectiveMtime && (prev.size === undefined || prev.size === fileSize)) {
+					return applyLiveOverlay(sessionPath, prev.checkpoints);
+				}
+			} catch {}
+			const raw = await readFile(sessionPath, "utf8");
+			const entries = await parseActiveBranchFromJsonl(raw);
+			const store = new CheckpointStore();
+			if (entries) {
+				store.loadFromSessionEntries(entries);
+			} else {
+				const sm = SessionManager.open(sessionPath);
+				store.loadFromSessionEntries(sm.getBranch() as unknown as Array<Record<string, unknown>>);
+			}
+			const checkpoints = store.getAll();
+			previewCache.set(sessionPath, { modifiedMs: effectiveMtime, size: fileSize, checkpoints });
+			const liveSnap = await readLiveStreamSnapshotAsync(sessionPath);
+			setLivePreviewSnapshot(sessionPath, liveSnap);
+			return applyLiveOverlay(sessionPath, checkpoints);
+		} catch {
+			return [];
+		} finally {
+			inFlightPreviewLoads.delete(flightKey);
+		}
+	})();
+	inFlightPreviewLoads.set(flightKey, task);
+	return task;
+}
 
 export function loadForkPreviewCheckpoints(sessionPath: string, modifiedMs = 0): Checkpoint[] {
 	if (!sessionPath) return [];
-	const cached = previewCache.get(sessionPath); if (cached && cached.modifiedMs === modifiedMs) return cached.checkpoints;
+	const cached = getCachedForkPreviewCheckpoints(sessionPath, modifiedMs);
+	if (cached) return cached;
 	try {
 		const sm = SessionManager.open(sessionPath); const store = new CheckpointStore();
 		store.loadFromSessionEntries(sm.getBranch() as unknown as Array<Record<string, unknown>>);
 		const checkpoints = store.getAll();
-		if (!previewCache.has(sessionPath) && previewCache.size >= MAX_PREVIEW_CACHE) { const oldest = previewCache.keys().next().value; if (oldest !== undefined) previewCache.delete(oldest); }
 		previewCache.set(sessionPath, { modifiedMs, checkpoints });
 		return checkpoints;
 	} catch { return []; }

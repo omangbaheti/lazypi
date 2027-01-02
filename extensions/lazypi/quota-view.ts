@@ -22,7 +22,7 @@ import {
 	type QuotaWindow,
 } from "./quota-tracker.ts";
 import { getGlyphs } from "./terminal.ts";
-import { HitRegistry, clampIndex, ensureScrollVisible, fitCell, type RectHitRegion } from "./ui-kit.ts";
+import { HitRegistry, clampIndex, ensureScrollVisible, fitCell, renderFillBar, type RectHitRegion } from "./ui-kit.ts";
 
 export type QuotaModalHitAction =
 	| { type: "select_provider"; providerId: string }
@@ -59,9 +59,9 @@ const SEVERITY_COLOR: Record<QuotaSeverity, string> = {
 };
 
 const SEVERITY_BADGE: Partial<Record<QuotaSeverity, string>> = {
-	exhausted: paint("[EXHAUSTED]", PALETTE.danger, PALETTE.bold),
-	critical: paint("[CRIT]", PALETTE.danger, PALETTE.bold),
-	warning: paint("[WARN]", PALETTE.accent, PALETTE.bold),
+	exhausted: paint("[EXHAUSTED]", PALETTE.danger),
+	critical: paint("[CRIT]", PALETTE.danger),
+	warning: paint("[WARN]", PALETTE.accent),
 };
 
 export function renderQuotaFillBar(
@@ -69,25 +69,10 @@ export function renderQuotaFillBar(
 	barWidth = 8,
 	severity?: QuotaSeverity,
 ): string {
-	const glyphs = getGlyphs();
-	const isAscii = glyphs.waveOn === "#";
-	const fillChar = isAscii ? "#" : "█";
-	const emptyChar = isAscii ? "-" : "░";
-	const w = Math.max(1, barWidth);
-	if (remainingPercent == null || !Number.isFinite(remainingPercent)) {
-		return paint(emptyChar.repeat(w), PALETTE.border);
-	}
-	const clamped = Math.max(0, Math.min(100, remainingPercent));
-	const color = SEVERITY_COLOR[severity ?? classifyQuotaSeverity(clamped)] ?? PALETTE.inkMuted;
-	const filled = Math.round((clamped / 100) * w);
-	if (filled > 0) {
-		const n = Math.min(w, filled);
-		return `${paint(fillChar.repeat(n), color)}${n < w ? paint(emptyChar.repeat(w - n), PALETTE.border) : ""}`;
-	}
-	if (clamped > 0 && w >= 2) {
-		return `${paint(glyphs.barTiny, color)}${paint(emptyChar.repeat(w - 1), PALETTE.border)}`;
-	}
-	return paint(emptyChar.repeat(w), PALETTE.border);
+	const color = remainingPercent != null && Number.isFinite(remainingPercent)
+		? SEVERITY_COLOR[severity ?? classifyQuotaSeverity(Math.max(0, Math.min(100, remainingPercent)))] ?? PALETTE.inkMuted
+		: undefined;
+	return renderFillBar(remainingPercent, { barWidth, minWidth: 1, color });
 }
 
 export function formatActiveFiveHourQuotaBar(
@@ -150,7 +135,7 @@ export function renderContextQuotaSection(
 	const safeW = Math.floor(width);
 	const now = opts?.now ?? Date.now();
 	const glyphs = getGlyphs();
-	const lines = [fitLine(paint(`${glyphs.diamond} Provider Quota`, PALETTE.info, PALETTE.bold), safeW)];
+	const lines = [fitLine(paint(`${glyphs.diamond} Provider Quota`, PALETTE.ink, PALETTE.bold), safeW)];
 	if (snapshots.length === 0) {
 		lines.push(fitLine(paint("  No quota providers configured", PALETTE.inkMuted), safeW));
 		return lines;
@@ -265,11 +250,27 @@ export class QuotaModalController {
 		}
 		const scroll = getVerticalScrollCounts(key, key.length === 1 ? key : undefined);
 		if (key === "ArrowDown" || matchesKey(key, "down") || matchesKey(key, "j") || scroll.lowerJCount > 0) {
-			if (visible.length > 0) this.selectedIndex = (this.selectedIndex + 1) % visible.length;
+			if (visible.length > 0) this.selectedIndex = clampIndex(this.selectedIndex + 1, visible.length);
 			return true;
 		}
 		if (key === "ArrowUp" || matchesKey(key, "up") || matchesKey(key, "k") || scroll.lowerKCount > 0) {
-			if (visible.length > 0) this.selectedIndex = (this.selectedIndex - 1 + visible.length) % visible.length;
+			if (visible.length > 0) this.selectedIndex = clampIndex(this.selectedIndex - 1, visible.length);
+			return true;
+		}
+		if (key === "g" || matchesKey(key, "g") || matchesKey(key, "home")) {
+			this.selectedIndex = 0;
+			return true;
+		}
+		if (key === "G" || matchesKey(key, "shift+g") || matchesKey(key, "end")) {
+			if (visible.length > 0) this.selectedIndex = visible.length - 1;
+			return true;
+		}
+		if (matchesKey(key, "ctrl+d") || matchesKey(key, "pageDown")) {
+			if (visible.length > 0) this.selectedIndex = clampIndex(this.selectedIndex + 5, visible.length);
+			return true;
+		}
+		if (matchesKey(key, "ctrl+u") || matchesKey(key, "pageUp")) {
+			if (visible.length > 0) this.selectedIndex = clampIndex(this.selectedIndex - 5, visible.length);
 			return true;
 		}
 		if (key === "Enter" || key === "\r" || key === "\n" || key === " " || matchesKey(key, "enter") || matchesKey(key, "return") || matchesKey(key, "space")) {
@@ -344,7 +345,7 @@ export class QuotaModalController {
 		if (visible.length === 0 && innerW > 0) {
 			bodyRows.push({
 				line: fitLine(
-					paint(this.showUnsupported ? "No providers available. Press r to refresh." : "No active providers. Press u to show unsupported.", PALETTE.inkMuted),
+					paint(this.showUnsupported ? "No providers available." : "No active providers.", PALETTE.inkMuted),
 					innerW,
 				),
 			});
@@ -426,11 +427,11 @@ export class QuotaModalController {
 			}
 		}
 
-		const unsupportedLabel = `u ${this.showUnsupported ? "hide" : "show"} unsupported`;
+		const unsupportedLabel = `[u] ${this.showUnsupported ? "hide" : "show"} unsupported`;
 		const rendered = renderBoxPane({
 			title: "Provider Quota & Headroom",
 			rightLabel: `${visible.length}/${this.snapshots.length} providers`,
-			bottomLeft: `j/k nav · Enter buckets · r refresh · ${unsupportedLabel} · q close`,
+			bottomLeft: `[r] refresh · ${unsupportedLabel}`,
 			width: safeW,
 			height: safeH,
 			focused: true,
@@ -445,9 +446,8 @@ export class QuotaModalController {
 		if (safeH >= 2 && rendered.length === safeH) {
 			const bottomPlain = rendered[safeH - 1]!.replace(ANSI_SGR_RE, "");
 			const footerActions: Array<[string, QuotaModalHitAction]> = [
-				["r refresh", { type: "refresh" }],
+				["[r] refresh", { type: "refresh" }],
 				[unsupportedLabel, { type: "toggle_unsupported" }],
-				["q close", { type: "close" }],
 			];
 			for (const [label, action] of footerActions) {
 				const idx = bottomPlain.indexOf(label);

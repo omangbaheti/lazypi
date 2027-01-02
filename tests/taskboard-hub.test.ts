@@ -54,7 +54,6 @@ test("Ctrl+P View Switcher dispatches to Quota and slash commands/aliases route 
 	const messages: string[] = [];
 	const hub = new TaskboardHub({
 		onHandoff: (args) => { called.push(`handoff:${args ?? ""}`); },
-		onEmacs: (args) => { called.push(`emacs:${args ?? ""}`); },
 		getPresetAdapter: () => adapter,
 		getPresets: () => [fastPreset],
 		getQuotaSnapshots: sampleQuotas,
@@ -88,8 +87,7 @@ test("Ctrl+P View Switcher dispatches to Quota and slash commands/aliases route 
 	assert.equal(hub.isDiffReviewActive(), false);
 
 	assert.equal(await hub.dispatchSlashCommand("/handoff focus on tests"), true);
-	assert.equal(await hub.dispatchSlashCommand("/emacs status"), true);
-	assert.deepEqual(called, ["handoff:focus on tests", "emacs:status"]);
+	assert.deepEqual(called, ["handoff:focus on tests"]);
 	for (const unknown of ["/foo bar", "/model", "plain text"]) {
 		assert.equal(await hub.dispatchSlashCommand(unknown), false, unknown);
 	}
@@ -129,10 +127,8 @@ test("Diff Review toggles, submits once (no double-submit), exits via mouse, and
 	assert.equal(hub.handleKey("S"), true);
 	assert.equal(submitted.length, 1);
 
-	const rendered = hub.renderDiffReview(files, 80, 20, 2, 3);
-	const exitHit = rendered.hitRegions.find((r) => r.action.type === "exit_review")!;
-	assert.ok(exitHit);
-	assert.equal(hub.handleMouse(mouse({ x: exitHit.x, y: exitHit.y })), true);
+	hub.renderDiffReview(files, 80, 20, 2, 3);
+	assert.equal(hub.handleKey("\x1b"), true);
 	assert.equal(hub.isDiffReviewActive(), false);
 
 	const sharedFile: FileDiffRecord = {
@@ -234,9 +230,7 @@ test("compositeActiveModal stays bounded, dims backdrop, hit-tests mouse, and Vi
 	hub.openViewSwitcher();
 	const screen = makeScreen(90, 28);
 	hub.compositeActiveModal(screen, 90, 28);
-	const boxW = Math.floor(90 * 0.84);
-	const boxH = Math.floor(28 * 0.8);
-	assert.equal(hub.handleMouse(mouse({ x: Math.floor((90 - boxW) / 2) + boxW - 4, y: Math.floor((28 - boxH) / 2) })), true);
+	assert.equal(hub.handleKey("\x1b"), true);
 	assert.equal(hub.isAnyModalOpen(), false);
 
 	hub.openQuota();

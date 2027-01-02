@@ -1,5 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { compositeTuiLine, isKeyRelease, matchesKey, truncateToWidth, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, truncateToWidth, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
 import { PALETTE, dimBackdropScreen, paint, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
 import { BtwOverlayController, type BtwAskFn, type BtwContextSnapshotInput, type BtwCopyFn, type BtwMouseEvent, type BtwPromoteFn } from "./btw-overlay.ts";
 import { DiffReviewController, type DiffReviewHitRegion, type DiffReviewKeyAction, type DiffReviewScopeInfo, type DiffReviewViewportResult, renderDiffReviewViewport } from "./diff-review.ts";
@@ -7,11 +7,11 @@ import type { OrgKanbanOptions } from "./org-kanban.ts";
 import { OrgKanbanController } from "./org-kanban-view.ts";
 import { type ApplicablePreset, InPlacePresetManager, type PresetSessionAdapter, formatActivePresetBadge, formatApplyPresetFeedback, parseApplyPresetCommand } from "./preset-apply.ts";
 import { STREAM_WAVE_POSITIONS } from "./prompt-input.ts";
-import { type ProviderQuotaSnapshot, formatCompactQuotaIndicator } from "./quota-tracker.ts";
+import { type ProviderQuotaSnapshot, type QuotaWarning, formatCompactQuotaIndicator, getQuotaWarnings } from "./quota-tracker.ts";
 import { QuotaModalController, type QuotaModalOptions } from "./quota-view.ts";
 import { getGlyphs } from "./terminal.ts";
 import type { FileDiffRecord, PresetModelOption } from "./types.ts";
-import { hitTestRegions } from "./ui-kit.ts";
+import { blitBoxIntoScreen, hitTestRegions } from "./ui-kit.ts";
 import { ViewOverlayHost, ViewSwitcherModalController, ViewSwitcherRegistry, type ViewSwitcherHitRegion, createDefaultViewEntries, dispatchSlashCommand, parseSlashDispatch } from "./view-switcher.ts";
 
 export type ActiveTaskboardModalKind = "view-switcher" | "org-kanban" | "btw" | "quota";
@@ -22,7 +22,6 @@ export interface TaskboardHubDeps {
 	onStatusMessage?: (message: string) => void;
 	showToast?: (message: string, level?: "info" | "warning" | "error") => void;
 	onHandoff?: (args?: string) => void | Promise<void>;
-	onEmacs?: (args?: string) => void | Promise<void>;
 	onPresets?: (args?: string) => void | Promise<void>;
 	onDiffReviewToggled?: (active: boolean) => void;
 	isNavMode?: () => boolean;
@@ -149,7 +148,6 @@ export class TaskboardHub {
 				handoff: this.deps.onHandoff ? async (args) => { await this.deps.onHandoff?.(args); } : undefined,
 				quota: () => { this.openQuota(); },
 				applyPreset: async (args) => { await this.applyPresetByCommand(args); },
-				emacs: this.deps.onEmacs ? async (args) => { await this.deps.onEmacs?.(args); } : undefined,
 				presets: this.deps.onPresets ? async (args) => { await this.deps.onPresets?.(args); } : undefined,
 				isActive: (id) => id === "review" ? this.isDiffReviewActive() : id === "apply-preset" ? (this._presetApplyManager?.isActive() ?? false) : ACTIVE_VIEW_MAP[id] !== undefined && this.activeModal === ACTIVE_VIEW_MAP[id],
 			}));
@@ -371,10 +369,11 @@ export class TaskboardHub {
 		this.lastModalOffset = { x: xOffset, y: yOffset };
 		const lines = this.modals[this.activeModal].render(boxW, boxH, xOffset, yOffset, spinnerFrame);
 		dimBackdropScreen(screen);
-		for (let i = 0; i < Math.min(lines.length, boxH); i++) {
-			const row = yOffset + i;
-			if (row >= 0 && row < screen.length) screen[row] = compositeTuiLine(screen[row]!, stripForcedBg(sanitizeTerminalLine(lines[i] ?? "")), xOffset, boxW, width);
-		}
+		blitBoxIntoScreen(screen, lines, xOffset, yOffset, boxW, width, {
+			stripBg: true,
+			sanitize: true,
+			maxHeight: boxH,
+		});
 	}
 
 	public renderDiffReview(files: FileDiffRecord[], width: number, height: number, startX: number, startY: number): DiffReviewViewportResult {
@@ -388,6 +387,11 @@ export class TaskboardHub {
 		const lines = this.renderDiffReview(files, width, height, 0, 0).lines.map((l) => sanitizeTerminalLine(l));
 		while (lines.length < height) lines.push(" ".repeat(Math.max(0, width)));
 		return lines.slice(0, height);
+	}
+
+	public getActiveQuotaWarnings(): QuotaWarning[] {
+		const snapshots = this.deps.getQuotaSnapshots?.() ?? [];
+		return snapshots.length > 0 ? getQuotaWarnings(snapshots) : [];
 	}
 
 	public getStatusBarExtras(maxWidth: number, opts?: { includeQuota?: boolean; includeBtw?: boolean; spinnerFrame?: number }): string {

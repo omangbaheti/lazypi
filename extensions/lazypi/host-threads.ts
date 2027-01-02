@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { shellQuoteSessionPath } from "./herdr-bridge.ts";
 import { getSm, type HostState } from "./host-overlay.ts";
+import { readLiveStreamSnapshotAsync, resolveLiveStreamDir, resolveLiveStreamFileName } from "./live-stream-preview.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
 import type { DiscoveredSubagentLink, PersistedThreadStore, SharedThreadsLeaderInfo, ThreadUiSyncState } from "./threads.ts";
 import type { Checkpoint, ForkTreeNode, ThreadNode } from "./types.ts";
@@ -30,6 +31,10 @@ export function createThreadsController(s: HostState) {
 	let artifactWatcher: FSWatcher | undefined, artifactScriptsWatcher: FSWatcher | undefined;
 	let watchedArtifactsDir: string | undefined, watchedScriptsDir: string | undefined;
 	let artifactDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+	let previewWatcher: FSWatcher | undefined, previewWatchPath: string | undefined;
+	let previewWatchDebounce: ReturnType<typeof setTimeout> | undefined;
+	let livePreviewDirWatcher: FSWatcher | undefined, livePreviewParentWatcher: FSWatcher | undefined;
+	let livePreviewDebounce: ReturnType<typeof setTimeout> | undefined;
 	let pendingSwitchSessionPath: string | undefined;
 	const consumedPrompts = new Set<string>();
 	const pendingSubagents = new Map<string, DiscoveredSubagentLink>();
@@ -276,6 +281,101 @@ export function createThreadsController(s: HostState) {
 		void refreshThreads(ctx ?? s.lastCtx, { currentProjectOnly: true });
 	};
 
+	const stopPreviewWatcher = () => {
+		if (previewWatchDebounce) { clearTimeout(previewWatchDebounce); previewWatchDebounce = undefined; }
+		if (livePreviewDebounce) { clearTimeout(livePreviewDebounce); livePreviewDebounce = undefined; }
+		if (previewWatcher) { try { previewWatcher.close(); } catch {} previewWatcher = undefined; }
+		if (livePreviewDirWatcher) { try { livePreviewDirWatcher.close(); } catch {} livePreviewDirWatcher = undefined; }
+		if (livePreviewParentWatcher) { try { livePreviewParentWatcher.close(); } catch {} livePreviewParentWatcher = undefined; }
+		previewWatchPath = undefined;
+	};
+
+	const syncLiveSidecarForHovered = (sessionPath: string) => {
+		void Promise.all([ensureFm(), readLiveStreamSnapshotAsync(sessionPath)]).then(([mod, snap]) => {
+			if (s.isShutDown || previewWatchPath !== sessionPath) return;
+			const changed = mod.setLivePreviewSnapshot(sessionPath, snap);
+			if (!snap) {
+				void mod.loadForkPreviewCheckpointsAsync(sessionPath, 0, true).then(() => {
+					if (!s.isShutDown && previewWatchPath === sessionPath) s.view?.notifyForkPreviewUpdated();
+				});
+				return;
+			}
+			if (changed) s.view?.notifyForkPreviewUpdated();
+		});
+	};
+
+	const attachLiveDirWatcher = (sessionPath: string) => {
+		if (livePreviewDirWatcher || s.isShutDown || previewWatchPath !== sessionPath) return;
+		const liveDir = resolveLiveStreamDir(sessionPath);
+		if (!existsSync(liveDir)) return;
+		const targetFile = resolveLiveStreamFileName(sessionPath);
+		try {
+			livePreviewDirWatcher = watch(liveDir, (_ev, name) => {
+				if (s.isShutDown || previewWatchPath !== sessionPath) return;
+				if (name && String(name) !== targetFile) return;
+				if (livePreviewDebounce) clearTimeout(livePreviewDebounce);
+				livePreviewDebounce = setTimeout(() => {
+					livePreviewDebounce = undefined;
+					if (!s.isShutDown && previewWatchPath === sessionPath) syncLiveSidecarForHovered(sessionPath);
+				}, 80);
+				livePreviewDebounce.unref?.();
+			});
+			(livePreviewDirWatcher as unknown as { unref?: () => void }).unref?.();
+		} catch {
+			livePreviewDirWatcher = undefined;
+		}
+	};
+
+	const setHoveredPreviewWatch = (sessionPath: string | undefined, isWorking: boolean) => {
+		if (!isWorking || !sessionPath || s.isShutDown || !existsSync(sessionPath)) {
+			stopPreviewWatcher();
+			return;
+		}
+		if (previewWatchPath === sessionPath && (previewWatcher || livePreviewDirWatcher)) return;
+		stopPreviewWatcher();
+		previewWatchPath = sessionPath;
+		syncLiveSidecarForHovered(sessionPath);
+		attachLiveDirWatcher(sessionPath);
+		if (!livePreviewDirWatcher) {
+			const parentDir = dirname(sessionPath);
+			if (existsSync(parentDir)) {
+				try {
+					livePreviewParentWatcher = watch(parentDir, (_ev, name) => {
+						if (s.isShutDown || previewWatchPath !== sessionPath) return;
+						if (!name || String(name) === ".lazypi-live") {
+							attachLiveDirWatcher(sessionPath);
+							if (livePreviewDirWatcher) {
+								try { livePreviewParentWatcher?.close(); } catch {}
+								livePreviewParentWatcher = undefined;
+								syncLiveSidecarForHovered(sessionPath);
+							}
+						}
+					});
+					(livePreviewParentWatcher as unknown as { unref?: () => void }).unref?.();
+				} catch {
+					livePreviewParentWatcher = undefined;
+				}
+			}
+		}
+		try {
+			previewWatcher = watch(sessionPath, () => {
+				if (s.isShutDown || previewWatchPath !== sessionPath) return;
+				if (previewWatchDebounce) clearTimeout(previewWatchDebounce);
+				previewWatchDebounce = setTimeout(() => {
+					previewWatchDebounce = undefined;
+					if (s.isShutDown || previewWatchPath !== sessionPath) return;
+					void ensureFm().then((mod) => mod.loadForkPreviewCheckpointsAsync(sessionPath, 0, true)).then(() => {
+						if (!s.isShutDown && previewWatchPath === sessionPath) s.view?.notifyForkPreviewUpdated();
+					});
+				}, 250);
+				previewWatchDebounce.unref?.();
+			});
+			(previewWatcher as unknown as { unref?: () => void }).unref?.();
+		} catch {
+			previewWatcher = undefined;
+		}
+	};
+
 	const startThreadPolling = () => {
 		if (s.isShutDown) return;
 		ensureArtifactWatcher();
@@ -454,6 +554,10 @@ export function createThreadsController(s: HostState) {
 		onBulkResolveThreads: (p) => { void bulkResolveThreads(p); },
 		getForkTree: () => forkTree,
 		getForkPreviewCheckpoints: (p: string, ms: number): Checkpoint[] => (fm ? fm.loadForkPreviewCheckpoints(p, ms) : []),
+		getCachedForkPreviewCheckpoints: (p: string, ms: number): Checkpoint[] | undefined => (fm ? fm.getCachedForkPreviewCheckpoints(p, ms) : undefined),
+		getStaleCachedForkPreviewCheckpoints: (p: string): Checkpoint[] | undefined => (fm ? fm.getStaleCachedForkPreviewCheckpoints(p) : undefined),
+		loadForkPreviewCheckpointsAsync: async (p: string, ms: number): Promise<Checkpoint[]> => (await ensureFm()).loadForkPreviewCheckpointsAsync(p, ms),
+		onPreviewThreadTargetChanged: (p, working) => setHoveredPreviewWatch(p, working),
 		onRefreshForks: () => { void refreshForks(); },
 		onSwitchFork: triggerPendingSessionSwitch,
 		onRenameFork: (p, newName, isCurrent) => {
@@ -472,6 +576,6 @@ export function createThreadsController(s: HostState) {
 		syncUiFromThreadStore, refreshThreads, refreshForks, startThreadPolling, stopThreadPolling,
 		ensureArtifactWatcher, onSubagentToolStart, onSubagentToolEnd, onSubagentPing,
 		executeParallelForkInHerdr, executeCreateFreshThread, getWorkspaceCallbacks,
-		dispose: () => { stopThreadPolling(); queuedThreadRefresh = undefined; threadRefreshSeq++; forkRefreshSeq++; tm?.flushDiskSessionIndex(); },
+		dispose: () => { stopPreviewWatcher(); stopThreadPolling(); queuedThreadRefresh = undefined; threadRefreshSeq++; forkRefreshSeq++; tm?.flushDiskSessionIndex(); },
 	};
 }

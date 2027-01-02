@@ -60,10 +60,11 @@ export function buildPiMarkdownTheme(theme?: Theme): MarkdownTheme {
 			: (t: string) => paint(t, ...fallback);
 	const codeFallback = makeCodeFallback(theme);
 	const highlightCache = new LruCache<string, string[]>(MAX_HIGHLIGHT_CACHE_ENTRIES, MAX_HIGHLIGHT_CACHE_BYTES, estimateLinesBytes);
+	const baseLinkUrl = fg("mdLinkUrl", PALETTE.inkMuted);
 	return {
 		heading: fg("mdHeading", PALETTE.accent, PALETTE.bold),
 		link: fg("mdLink", PALETTE.info, PALETTE.underline),
-		linkUrl: fg("mdLinkUrl", PALETTE.inkMuted),
+		linkUrl: (t) => (/^ \(file:\/\/[^)]+\)$/i.test(t) ? "" : baseLinkUrl(t)),
 		code: fg("mdCode", "\x1b[35m"),
 		codeBlock: fg("mdCodeBlock", PALETTE.ink),
 		codeBlockBorder: fg("mdCodeBlockBorder", PALETTE.inkMuted),

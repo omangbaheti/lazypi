@@ -5,26 +5,40 @@ const RESET = "\x1b[0m";
 const SGR_SEQUENCE_RE = /\x1b\[([0-9;:]*)m/g;
 const NON_SGR_ESCAPE_RE =
 	/\x1b_pi:c\x07|\x1b\[[0-9;:]*m|\x1b\][\s\S]*?(?:\x07|\x1b\\)|\x1b[PX^_][\s\S]*?(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+const SAFE_OSC8_RE = /^\x1b\]8;;(?:(?:https?:\/\/|file:\/\/|mailto:)[^\x00-\x1f\x7f]{1,2048})?(?:\x07|\x1b\\)$/i;
+const FIRST_OSC8_URL_RE = /\x1b\]8;[^;]*;((?:https?:\/\/|file:\/\/|mailto:)[^\x00-\x1f\x7f]{1,2048})(?:\x07|\x1b\\)/i;
 const UNSAFE_C0_RE = /[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g;
 const INTERNAL_RESET_RE = /\x1b\[0?m/g;
 const STRIP_ALL_SGR_AND_CURSOR_RE = /\x1b_pi:c\x07|\x1b\[[0-9;:]*m/g;
 const CURSOR_MARKER_SENTINEL = "\uE000PI_CUR\uE001";
 
+const HAS_BG_SGR_RE = /\x1b\[(?:[0-9;:]*;)?(?:4[0-8]|10[0-7])(?:[;:m])/;
+
 export function stripForcedBg(text: string): string {
-	if (!text.includes("\x1b[") || (!text.includes("48;") && !text.includes("48:"))) return text;
+	if (!text.includes("\x1b[") || !HAS_BG_SGR_RE.test(text)) return text;
 	return text.replace(SGR_SEQUENCE_RE, (_full, paramsStr: string) => {
 		if (!paramsStr) return "\x1b[m";
 		const tokens = paramsStr.split(";");
 		const kept: string[] = [];
 		for (let i = 0; i < tokens.length; i++) {
 			const tok = tokens[i]!;
+			if (tok === "38" || tok === "58") {
+				const mode = tokens[i + 1];
+				const span = mode === "5" ? 3 : mode === "2" ? 5 : 1;
+				for (let k = 0; k < span && i + k < tokens.length; k++) kept.push(tokens[i + k]!);
+				i += span - 1;
+				continue;
+			}
 			if (tok === "48") {
 				const mode = tokens[i + 1];
 				if (mode === "5") i += 2;
 				else if (mode === "2") i += 4;
 				continue;
 			}
-			if (!tok.startsWith("48:")) kept.push(tok);
+			if (tok.startsWith("48:")) continue;
+			const n = Number(tok);
+			if (Number.isInteger(n) && ((n >= 40 && n <= 47) || (n >= 100 && n <= 107))) continue;
+			kept.push(tok);
 		}
 		return kept.length > 0 ? `\x1b[${kept.join(";")}m` : "";
 	});
@@ -36,7 +50,11 @@ export function sanitizeTerminalLine(line: string): string {
 	const hasCursorMarker = out.includes("\x1b_pi:c\x07");
 	if (hasCursorMarker) out = out.replaceAll("\x1b_pi:c\x07", CURSOR_MARKER_SENTINEL);
 	if (out.includes("\x1b")) {
-		out = out.replace(NON_SGR_ESCAPE_RE, (seq) => (seq.startsWith("\x1b[") && seq.endsWith("m") ? seq : ""));
+		out = out.replace(NON_SGR_ESCAPE_RE, (seq) => {
+			if (seq.startsWith("\x1b[") && seq.endsWith("m")) return seq;
+			if (SAFE_OSC8_RE.test(seq)) return seq.endsWith("\x07") ? `${seq.slice(0, -1)}\x1b\\` : seq;
+			return "";
+		});
 	}
 	if (out.includes("\r")) out = out.replace(/\r/g, "");
 	if (UNSAFE_C0_RE.test(out)) {
@@ -46,9 +64,14 @@ export function sanitizeTerminalLine(line: string): string {
 	return hasCursorMarker ? out.replaceAll(CURSOR_MARKER_SENTINEL, "\x1b_pi:c\x07") : out;
 }
 
+export function extractFirstOsc8Link(line: string): string | undefined {
+	if (!line || !line.includes("\x1b]8;")) return undefined;
+	return FIRST_OSC8_URL_RE.exec(line)?.[1];
+}
+
 export const PALETTE = {
 	border: "\x1b[2m", ink: "", inkSecondary: "", inkMuted: "\x1b[2m",
-	accent: "\x1b[33m", success: "\x1b[32m", danger: "\x1b[31m", info: "\x1b[36m", magenta: "\x1b[35m",
+	focus: "\x1b[32m", accent: "\x1b[33m", success: "\x1b[32m", danger: "\x1b[31m", info: "\x1b[36m", magenta: "\x1b[35m",
 	bold: "\x1b[1m", dim: "\x1b[2m", italic: "\x1b[3m", underline: "\x1b[4m", strike: "\x1b[9m", inverse: "\x1b[7m",
 	reset: RESET,
 } as const;
@@ -60,7 +83,12 @@ export function paint(text: string, ...codes: string[]): string {
 }
 
 export function paintSelectedRow(row: string): string {
-	const style = `${PALETTE.inverse}${PALETTE.bold}`;
+	const style = PALETTE.inverse;
+	return `${style}${row.replace(INTERNAL_RESET_RE, `${RESET}${style}`)}${RESET}`;
+}
+
+export function paintInactiveSelectedRow(row: string): string {
+	const style = `${PALETTE.dim}${PALETTE.inverse}`;
 	return `${style}${row.replace(INTERNAL_RESET_RE, `${RESET}${style}`)}${RESET}`;
 }
 
@@ -147,11 +175,12 @@ function formatBoxBorder(
 
 export function renderBoxPane(opts: BoxFrameOptions): string[] {
 	const width = Math.max(4, opts.width);
-	const borderFg = opts.borderColor ?? (opts.focused ? PALETTE.accent : PALETTE.border);
-	const titleFg = opts.titleColor ?? (opts.focused ? PALETTE.accent : PALETTE.ink);
-	const rightFg = opts.focused ? PALETTE.accent : PALETTE.inkMuted;
+	const borderFg = opts.borderColor ?? (opts.focused ? PALETTE.focus : PALETTE.border);
+	const titleFg = opts.titleColor ?? (opts.focused ? PALETTE.focus : PALETTE.inkMuted);
+	const rightFg = PALETTE.inkMuted;
 	const innerW = width - 2;
-	const rawTitle = opts.titleRich ? ` ${opts.titleRich} ` : opts.title ? ` ${PALETTE.bold}${titleFg}${opts.title}${RESET} ` : "";
+	const titleWeight = opts.focused ? PALETTE.bold : "";
+	const rawTitle = opts.titleRich ? ` ${opts.titleRich} ` : opts.title ? ` ${titleWeight}${titleFg}${opts.title}${RESET} ` : "";
 	const rawRight = opts.rightRich ? ` ${opts.rightRich} ` : opts.rightLabel ? ` ${rightFg}${opts.rightLabel}${RESET} ` : "";
 	const topLine = formatBoxBorder(rawTitle, rawRight, innerW, 0.55, 6, borderFg, "╭", "╮");
 	if (opts.collapsed || opts.height <= 1) return [topLine];

@@ -1,4 +1,5 @@
 import { matchesKey } from "@earendil-works/pi-tui";
+import { extractFirstOsc8Link } from "./ansi.ts";
 import {
 	CHECKPOINT_FILTERS,
 	EXTENSIONS_TABS,
@@ -313,7 +314,7 @@ function handleExtensionsKey(v: WorkspaceHost, data: string, ch: string | undefi
 	};
 
 	if (s.extensionsTab === "skills" && s.extInspectorFocused) {
-		if (matchesKey(data, "escape")) { s.extInspectorFocused = false; v.tui.requestRender(); return; }
+		if (matchesKey(data, "escape") || ch === "q") { s.extInspectorFocused = false; v.tui.requestRender(); return; }
 		if (lowerJCount > 0) { s.extInspectorScroll = Math.min(s.lastExtInspectorMaxScroll, s.extInspectorScroll + lowerJCount); v.tui.requestRender(); return; }
 		if (lowerKCount > 0) { s.extInspectorScroll = Math.max(0, s.extInspectorScroll - lowerKCount); v.tui.requestRender(); return; }
 		if (ch === "g" || ch === "G") { s.extInspectorScroll = ch === "g" ? 0 : s.lastExtInspectorMaxScroll; v.tui.requestRender(); return; }
@@ -324,7 +325,7 @@ function handleExtensionsKey(v: WorkspaceHost, data: string, ch: string | undefi
 			return;
 		}
 		if (ch === "t") v.toggleSkillScope();
-		else if (ch === "s") v.toggleSkillSort();
+		else if (ch === "s" || ch === "S") v.toggleSkillSort();
 		else if (ch === "A") v.toggleAllSkills();
 		else if (ch === "a" || ch === "n") {
 			const enable = ch === "a";
@@ -337,7 +338,7 @@ function handleExtensionsKey(v: WorkspaceHost, data: string, ch: string | undefi
 	if (s.extensionsTab === "mcp" && s.extInspectorFocused) {
 		const srv = v.getSelectedMcpServer();
 		const tools = srv?.tools ?? [];
-		if (matchesKey(data, "escape")) { s.extInspectorFocused = false; v.tui.requestRender(); return; }
+		if (matchesKey(data, "escape") || ch === "q") { s.extInspectorFocused = false; v.tui.requestRender(); return; }
 		if (lowerJCount > 0) { if (tools.length > 0) s.mcpToolCursor = Math.min(tools.length - 1, s.mcpToolCursor + lowerJCount); v.tui.requestRender(); return; }
 		if (lowerKCount > 0) { s.mcpToolCursor = Math.max(0, s.mcpToolCursor - lowerKCount); v.tui.requestRender(); return; }
 		if (ch === "g" || ch === "G") { s.mcpToolCursor = ch === "g" ? 0 : Math.max(0, tools.length - 1); v.tui.requestRender(); return; }
@@ -364,6 +365,7 @@ function handleExtensionsKey(v: WorkspaceHost, data: string, ch: string | undefi
 		return;
 	}
 
+	if (matchesKey(data, "escape")) { v.focusPane("prompt"); return; }
 	const items = v.getFilteredExtensions();
 	if (lowerJCount > 0) { v.moveExtensionsCursor(items, lowerJCount); v.tui.requestRender(); return; }
 	if (lowerKCount > 0) { v.moveExtensionsCursor(items, -lowerKCount); v.tui.requestRender(); return; }
@@ -394,9 +396,32 @@ function handleExtensionsKey(v: WorkspaceHost, data: string, ch: string | undefi
 		}
 		if (ch === "C" && v.getSkillSort() === "group") { v.toggleAllSkillGroupsCollapse(items); return; }
 		if (ch === "t") { v.toggleSkillScope(); return; }
-		if (ch === "s") { v.toggleSkillSort(); return; }
+		if (ch === "s" || ch === "S") { v.toggleSkillSort(); return; }
 		if (ch === "A") { v.toggleAllSkills(); return; }
 		if (ch === "u") { if (s.selectedSkillGroup === undefined) resetSkillOverride(); return; }
+		if (ch === "+" || ch === "i") {
+			v.openSkillsModal({ tab: "add", scope: v.getSkillScope() === "project" ? "project" : "user" });
+			return;
+		}
+		if (ch === "L") {
+			v.openSkillsModal({ tab: "lockfile", scope: v.getSkillScope() === "project" ? "project" : "user" });
+			return;
+		}
+		if (ch === "U") {
+			v.openSkillsModal({ tab: "lockfile", scope: v.getSkillScope() === "project" ? "project" : "user", autoCheck: true });
+			return;
+		}
+		if ((ch === "x" || matchesKey(data, "delete")) && s.selectedSkillGroup === undefined) {
+			const target = items[s.extCursor];
+			if (target) {
+				v.openSkillsModal({
+					tab: "lockfile",
+					scope: target.scope === "project" ? "project" : "user",
+					confirmRemoveSkill: target.name,
+				});
+			}
+			return;
+		}
 	}
 	if (s.extensionsTab === "mcp") {
 		if (ch === "t") { v.toggleMcpScope(); return; }
@@ -457,7 +482,7 @@ function handleOutputKey(v: WorkspaceHost, data: string, ch: string | undefined)
 	}
 
 	if (s.outputTab === "diff") {
-		if (ch === "s") {
+		if (ch === "s" || ch === "t") {
 			s.diffScope = s.diffScope === "all" ? "checkpoint" : "all";
 			s.diffFileIdx = 0;
 			s.diffListScroll = 0;
@@ -528,6 +553,10 @@ function handleOutputKey(v: WorkspaceHost, data: string, ch: string | undefined)
 	if (ch === "r") { v.setOutputTab(s.outputTab === "raw" ? "transcript" : "raw"); v.tui.requestRender(); return; }
 	if (s.outputTab === "transcript" && (ch === " " || matchesKey(data, "space") || matchesKey(data, "enter"))) {
 		const curLine = s.lastTranscriptLines[s.transcriptCursor];
+		if (matchesKey(data, "enter") && curLine && curLine.toolIndex === undefined) {
+			const url = extractFirstOsc8Link(curLine.line);
+			if (url && v.openLink(url)) { v.tui.requestRender(); return; }
+		}
 		if (curLine?.checkpointId && curLine.toolIndex !== undefined) {
 			const headerIdx = v.findToolHeaderLine(curLine.checkpointId, curLine.toolIndex);
 			if (v.toggleToolExpandedById(curLine.checkpointId, curLine.toolIndex)) {
@@ -788,6 +817,7 @@ export function handleWorkspaceInput(v: WorkspaceHost, data: string): void {
 	}
 
 	if (v.isPresetsModalOpen()) { v.resetCursorBlink(); v.presetsModal.handleInput(data); v.tui.requestRender(); return; }
+	if (v.isSkillsModalOpen()) { v.resetCursorBlink(); v.skillsModal.handleInput(data); v.tui.requestRender(); return; }
 	if (v.taskboardHub.isAnyModalOpen()) { v.resetCursorBlink(); v.taskboardHub.handleKey(data); v.tui.requestRender(); return; }
 	if (v.taskboardHub.isDiffReviewActive()) {
 		v.resetCursorBlink();
@@ -947,6 +977,7 @@ export function handleWorkspaceInput(v: WorkspaceHost, data: string): void {
 	else if (s.activeFocus === "extensions") handleExtensionsKey(v, data, ch);
 	else if (s.activeFocus === "output") handleOutputKey(v, data, ch);
 	else if (s.activeFocus === "session") {
+		if (matchesKey(data, "escape")) { s.lastWorkspacePane = s.zenMode ? "output" : "checkpoints"; v.focusPane("prompt"); return; }
 		if (v.hasThreadTree()) handleThreadsKey(v, data, ch);
 		else if (ch === "j" || matchesKey(data, "down")) v.focusPane("checkpoints");
 		else if (ch === "l" || matchesKey(data, "right")) v.focusPane("output");

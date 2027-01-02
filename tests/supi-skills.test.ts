@@ -62,3 +62,34 @@ test("resolveSkillGroups discovers extensible groups from frontmatter, lockfile,
 		assert.equal(resolved.get("acme-lint")?.group, "acme"); const distinctGroups = new Set([...resolved.values()].map((v) => v.group)); assert.equal(new Set(assignGroupColors(distinctGroups).values()).size, distinctGroups.size);
 	});
 });
+
+test("resolveSkillGroups reads ~/skills-lock.json and project skills-lock.json with owner/repo for generic repo names", async () => {
+	await withTempDir("lazypi-v2-lock-", (root) => {
+		const homeDir = join(root, "home"); const cwd = join(root, "project");
+		mkdirSync(homeDir, { recursive: true }); mkdirSync(cwd, { recursive: true });
+		writeFileSync(join(homeDir, "skills-lock.json"), JSON.stringify({
+			version: 2,
+			skills: {
+				"design-taste-frontend": { source: "Leonxlnx/taste-skill", sourceType: "github" },
+				"code-review": { source: "mattpocock/skills", sourceType: "github" },
+			},
+		}));
+		writeFileSync(join(cwd, "skills-lock.json"), JSON.stringify({
+			version: 2,
+			skills: {
+				"vercel-optimize": { source: "vercel-labs/agent-skills", sourceType: "github" },
+			},
+		}));
+		const resolved = resolveSkillGroups(
+			[
+				{ name: "design-taste-frontend", scope: "global", source: "auto", filePath: "" },
+				{ name: "code-review", scope: "global", source: "auto", filePath: "" },
+				{ name: "vercel-optimize", scope: "project", source: "auto", filePath: "" },
+			] as any,
+			{ cwd, homeDir },
+		);
+		assert.equal(resolved.get("design-taste-frontend")?.group, "taste-skill");
+		assert.equal(resolved.get("code-review")?.group, "mattpocock/skills");
+		assert.equal(resolved.get("vercel-optimize")?.group, "vercel-labs/agent-skills");
+	});
+});

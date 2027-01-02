@@ -10,8 +10,10 @@ import { configureHerdrForLazyPi, HerdrBridge } from "./herdr-bridge.ts";
 import { type AutoCompactionWarningInfo, type HarnessCompactionDropOptions, type HarnessCompactionDropWarning, type HostState, createOverlayHost, detectHarnessCompactionDrop, formatAutoCompactionWarning, formatCwdLabel, getSm } from "./host-overlay.ts";
 import { THINKING_LEVELS, createHostServices, createLazyOrgKanbanTool, maybeHasHandoffTrigger } from "./host-services.ts";
 import { createThreadsController, detectSubagentContextFast } from "./host-threads.ts";
+import { LiveStreamPublisher } from "./live-stream-preview.ts";
 import { loadLazyPiConfig, saveLazyPiConfig } from "./persistence.ts";
 import { PRESET_CONTEXT_MARKER, SubagentPresetStore, extractReferencedPresets, formatPresetContextBlock, toPresetModelOption } from "./presets-store.ts";
+import type { SkillsModalOpenOptions } from "./skills-modal.ts";
 import type { PromptSubmitEvent } from "./prompt-input.ts";
 import { expandSkillTagMentions, formatPromptForDisplay, parseSkillTagMentions } from "./skill-tags.ts";
 import { expandThreadTagMentions, parseThreadTagMentions } from "./thread-tags.ts";
@@ -25,7 +27,6 @@ const TASKBOARD_COMMANDS: ReadonlyArray<[string, string]> = [
 	["btw", "Open LazyPi /btw side-chat overlay"], ["aside", "Alias for /btw side-chat overlay"],
 	["handoff", "Distill context and spawn a clean sibling handoff session"],
 	["quota", "Open LazyPi Provider Quota tracker"], ["apply-preset", "Apply a preset in-place to the current session (--revert to undo)"],
-	["emacs", "Emacs Companion IPC status & jump"],
 	["views", "Open LazyPi Taskboard View Switcher"],
 ];
 const LAZYPI_SUBCOMMANDS: ReadonlyArray<[string, string]> = [
@@ -56,6 +57,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	let autocompleteInstalled = false, editorHookInstalled = false, inputGuardInstalled = false;
 	let pendingForkRequest: { checkpointId: string; entryId: string; name: string } | undefined;
 	let pendingPresetsModalArg: string | undefined;
+	let pendingSkillsModalOpts: SkillsModalOpenOptions | undefined;
 	let shutdownGen = 0, gitRefreshSeq = 0, lastStreamRenderAt = 0, streamRenderIntervalMs = 50;
 	let mountTimer: ReturnType<typeof setTimeout> | undefined, refreshImmediate: ReturnType<typeof setImmediate> | undefined;
 	let gitRefreshTimer: ReturnType<typeof setTimeout> | undefined, streamRenderTimer: ReturnType<typeof setTimeout> | undefined;
@@ -120,6 +122,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 	const overlay = createOverlayHost(state);
 	const services = createHostServices(state);
 	const threads = createThreadsController(state);
+	const livePublisher = new LiveStreamPublisher();
+	const publishLivePreview = (ctx?: ExtensionContext) => {
+		const sessionPath = getSm(ctx ?? state.lastCtx)?.getSessionFile?.();
+		const latest = state.checkpoints.getLatest();
+		if (sessionPath && latest?.streaming) livePublisher.schedule(sessionPath, latest);
+	};
 
 	const ensureExtensions = async (): Promise<ExtensionsManager> => {
 		if (!state.extensions) {
@@ -264,6 +272,29 @@ export default function lazypi(pi: ExtensionAPI): void {
 		} catch (err) { state.notifyBoth(`Fork failed: ${err instanceof Error ? err.message : String(err)}`, "error", ctx); }
 	};
 
+	const parseSkillsCommandArgs = (args?: string): SkillsModalOpenOptions => {
+		const raw = (args ?? "").trim();
+		if (!raw) return { tab: "add" };
+		const lower = raw.toLowerCase();
+		if (lower === "lock" || lower === "lockfile" || lower === "list") return { tab: "lockfile" };
+		if (lower === "check" || lower === "update") return { tab: "lockfile", autoCheck: true };
+		if (lower.startsWith("add ")) return { tab: "add", initialQuery: raw.slice(4).trim() };
+		if (lower.startsWith("find ") || lower.startsWith("search ")) return { tab: "add", initialQuery: raw.replace(/^(?:find|search)\s+/i, "").trim() };
+		return { tab: "add", initialQuery: raw };
+	};
+
+	const openSkillsPopup = async (args: string | undefined, ctx: ExtensionContext) => {
+		await (await ensureExtensions()).refresh(ctx);
+		if (!ctx.hasUI || ctx.mode !== "tui") {
+			ctx.ui?.notify?.("Skills Manager requires interactive LazyPi TUI", "info");
+			return;
+		}
+		await ensureOverlayModules();
+		const opts = parseSkillsCommandArgs(args);
+		if (!state.lazyPiEnabled || !state.overlayMounted) { pendingSkillsModalOpts = opts; setLazyPiEnabled(true, ctx); }
+		if (state.view) { pendingSkillsModalOpts = undefined; state.view.openSkillsModal(opts); state.requestRender(); }
+	};
+
 	const openPresetsPopup = async (args: string | undefined, ctx: ExtensionContext) => {
 		state.presetStore.reload(ctx.cwd);
 		await (await ensureExtensions()).refresh(ctx);
@@ -293,11 +324,12 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (/^\/btw(?:\s|$)/i.test(text)) { if (state.view) await state.view.dispatchTaskboardSlash(text); else ctx.ui?.notify?.("BTW overlay requires LazyPi UI", "info"); return; }
 		if (maybeHasHandoffTrigger(text) && (await services.executeHandoff(text, ctx))) return;
 		if (/^\/(?:apply-preset|preset-apply)(?:\s|$)/i.test(text)) { await services.handleApplyPresetCommand(text.replace(/^\/(?:apply-preset|preset-apply)\s*/i, "").trim(), ctx); return; }
-		if (text.startsWith("/") && !/^\/(?:presets|lazypi)(?:\s|$)/i.test(text) && state.view) {
+		if (text.startsWith("/") && !/^\/(?:presets|skills|lazypi)(?:\s|$)/i.test(text) && state.view) {
 			await services.prepareForSlash(text.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "");
 			if (await state.view.dispatchTaskboardSlash(text)) return;
 		}
 		if (/^\/presets(?:\s|$)/i.test(text)) { await openPresetsPopup(text.slice(8).trim(), ctx); return; }
+		if (/^\/skills(?:\s|$)/i.test(text)) { await openSkillsPopup(text.slice(7).trim(), ctx); return; }
 		if (/^\/lazypi(?:\s|$)/i.test(text)) {
 			const sub = text.slice(7).trim();
 			if (/^(?:fork(?:\s|$)|fork-pending$|switch-pending$)/i.test(sub)) { submitViaEditorOrUser(text); return; }
@@ -432,6 +464,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 					},
 				});
 				if (pendingPresetsModalArg !== undefined) { const arg = pendingPresetsModalArg; pendingPresetsModalArg = undefined; state.view.openPresetsModal(arg); }
+				if (pendingSkillsModalOpts !== undefined) { const opts = pendingSkillsModalOpts; pendingSkillsModalOpts = undefined; state.view.openSkillsModal(opts); }
 				threads.syncUiFromThreadStore(ctx, false);
 				return state.view;
 			},
@@ -537,9 +570,20 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.registerTool(createLazyOrgKanbanTool(() => state.lastCtx?.cwd ?? process.cwd()) as unknown as Parameters<ExtensionAPI["registerTool"]>[0]);
 
 	for (const [name, description] of TASKBOARD_COMMANDS) {
-		pi.registerCommand(name, { description, handler: async (args, ctx) => { state.lastCtx = ctx; const a = (args ?? "").trim(); await runLazyPiCommand(a ? `${name} ${a}` : name, ctx); } });
+		const extra = name === "apply-preset" ? {
+			getArgumentCompletions: (prefix: string) => {
+				const c = prefix.trim().toLowerCase().replace(/^@/, "");
+				const items = [
+					...state.presetStore.getAll().map((p) => ({ value: p.name, label: p.name, description: `${p.model || "inherit"} (${p.thinking})` })),
+					{ value: "--revert", label: "--revert", description: "Revert active applied preset to baseline" },
+				].filter((it) => !c || it.value.toLowerCase().includes(c));
+				return items.length > 0 ? items : null;
+			},
+		} : {};
+		pi.registerCommand(name, { description, ...extra, handler: async (args, ctx) => { state.lastCtx = ctx; const a = (args ?? "").trim(); await runLazyPiCommand(a ? `${name} ${a}` : name, ctx); } });
 	}
 	pi.registerCommand("presets", { description: "Configure LazyPi subagent presets (@name) in a popup modal", handler: async (args, ctx) => { state.lastCtx = ctx; await openPresetsPopup(args, ctx); } });
+	pi.registerCommand("skills", { description: "Add, search, update, or remove skills in LazyPi (npx skills)", handler: async (args, ctx) => { state.lastCtx = ctx; await openSkillsPopup(args, ctx); } });
 	pi.registerCommand("lazypi", {
 		description: "Open LazyPi TUI or run subcommand (on | off | zen | presets | context | raw | fork | forks | skills | plugins | mcp | checkpoints | reload)",
 		getArgumentCompletions: (prefix) => {
@@ -602,6 +646,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_tree", async (_e, ctx) => {
+		livePublisher.clear();
 		state.lastCtx = ctx; overlay.resetObservedContextBaseline(false, ctx.sessionManager?.getSessionId?.());
 		restoreSessionState(ctx); state.view?.onCheckpointsChanged(); await refreshAll(ctx);
 	});
@@ -667,6 +712,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 	pi.on("agent_end", async (_e, ctx) => {
 		state.lastCtx = ctx; state.isStreaming = false; state.askUser.clear(); state.checkpoints.onAgentEnd();
+		livePublisher.clear(getSm(ctx)?.getSessionFile?.());
 		overlay.checkHarnessContextCompactionDrop(ctx); state.flushStreamRender(); state.updateZenStatusBar(ctx);
 		void overlay.finalizeTurnGitDiff(ctx); void refreshGitNow(ctx); void threads.refreshThreads(ctx);
 	});
@@ -675,6 +721,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 		if (msg?.role === "user") {
 			const ckpt = state.checkpoints.onUserPrompt(extractPlainMessageText(msg.content));
 			overlay.bindTurnGitBaseline(ckpt.id, state.lastCtx?.cwd); state.view?.onNewTurnStarted(); state.updateZenStatusBar();
+			publishLivePreview();
 		} else if (msg?.role === "custom" && isAgentPingMessage(msg)) {
 			const pingMeta = parseAgentPingMeta(msg);
 			if (pingMeta) {
@@ -683,11 +730,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 				void overlay.captureAgentPingCheckpointDiff(ckpt.id, pingMeta.ping, state.lastCtx);
 				state.view?.onNewTurnStarted(); state.updateZenStatusBar(); state.flushStreamRender();
 			}
-		} else if (msg?.role === "assistant") { state.checkpoints.onAssistantStart(msg.content); state.flushStreamRender(); }
+		} else if (msg?.role === "assistant") { state.checkpoints.onAssistantStart(msg.content); publishLivePreview(); state.flushStreamRender(); }
 	});
 	pi.on("message_update", async (ev) => {
 		const msg = ev.message as unknown as Record<string, unknown>;
-		if (msg?.role === "assistant") { state.checkpoints.onAssistantUpdate(msg.content, ev.assistantMessageEvent as unknown as Record<string, unknown> | undefined); state.scheduleStreamRender(); }
+		if (msg?.role === "assistant") { state.checkpoints.onAssistantUpdate(msg.content, ev.assistantMessageEvent as unknown as Record<string, unknown> | undefined); publishLivePreview(); state.scheduleStreamRender(); }
 	});
 	pi.on("message_end", async (ev) => {
 		const msg = ev.message as unknown as Record<string, unknown>;
@@ -698,6 +745,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 			model: typeof msg.model === "string" ? msg.model : state.lastCtx?.model?.id,
 			thinkingLevel: pi.getThinkingLevel(), timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
 		});
+		publishLivePreview();
 		const ct = state.checkpoints.getLastCacheTurnResult();
 		if (ct?.isMiss && ct.breakEvent) state.view?.showToast(`! Cache miss (${Math.round(ct.hitRate * 100)}% hit) · ${ct.breakEvent.detail}`, 5000);
 		state.flushStreamRender();
@@ -709,7 +757,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	pi.on("tool_execution_start", async (ev) => {
 		const args = (ev.args && typeof ev.args === "object" ? ev.args : {}) as Record<string, unknown>;
 		if (isAskUserQuestionTool(ev.toolName)) state.askUser.onToolStart(ev.toolCallId, args);
-		state.checkpoints.onToolStart(ev.toolCallId, ev.toolName, args); state.scheduleStreamRender();
+		state.checkpoints.onToolStart(ev.toolCallId, ev.toolName, args, ev.parentToolCallId); publishLivePreview(); state.scheduleStreamRender();
 		const l = ev.toolName.toLowerCase();
 		if (l === "edit" || l === "write" || l === "bash" || l.includes("edit") || l.includes("write")) {
 			overlay.markTurnModifyingTool();
@@ -722,11 +770,11 @@ export default function lazypi(pi: ExtensionAPI): void {
 			threads.ensureArtifactWatcher(state.lastCtx);
 		}
 	});
-	pi.on("tool_execution_update", async (ev) => { state.checkpoints.onToolUpdate(ev.toolCallId, ev.toolName, ev.partialResult); state.scheduleStreamRender(); });
+	pi.on("tool_execution_update", async (ev) => { state.checkpoints.onToolUpdate(ev.toolCallId, ev.toolName, ev.partialResult, ev.parentToolCallId); publishLivePreview(); state.scheduleStreamRender(); });
 	pi.on("tool_execution_end", async (ev, ctx) => {
 		state.lastCtx = ctx;
 		if (isAskUserQuestionTool(ev.toolName)) state.askUser.onToolEnd(ev.toolCallId);
-		state.checkpoints.onToolEnd(ev.toolCallId, ev.toolName, ev.result, ev.isError); state.scheduleStreamRender();
+		state.checkpoints.onToolEnd(ev.toolCallId, ev.toolName, ev.result, ev.isError, ev.parentToolCallId); publishLivePreview(ctx); state.scheduleStreamRender();
 		const l = ev.toolName.toLowerCase();
 		if (l === "edit" || l === "write" || l === "bash" || l.includes("edit") || l.includes("write")) {
 			overlay.markTurnModifyingTool();
@@ -756,7 +804,7 @@ export default function lazypi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
-		state.isShutDown = true; shutdownGen++; gitRefreshSeq++;
+		state.isShutDown = true; shutdownGen++; gitRefreshSeq++; livePublisher.clearSync();
 		for (const t of [mountTimer, gitRefreshTimer, streamRenderTimer]) if (t) clearTimeout(t);
 		if (refreshImmediate) clearImmediate(refreshImmediate);
 		mountTimer = gitRefreshTimer = streamRenderTimer = refreshImmediate = undefined;

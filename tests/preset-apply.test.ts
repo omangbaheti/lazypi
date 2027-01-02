@@ -11,7 +11,11 @@ import {
 	parseApplyPresetCommand,
 	renderApplyPresetConfirmBox,
 } from "../extensions/lazypi/preset-apply.ts";
-import type { PresetModelOption } from "../extensions/lazypi/types.ts"; import { assertNoForcedRgb, assertViewportBounds, stripAnsi } from "./test-helpers.ts";
+import { createHostServices } from "../extensions/lazypi/host-services.ts";
+import { PresetsModalController } from "../extensions/lazypi/presets-modal.ts";
+import { SubagentPresetStore } from "../extensions/lazypi/presets-store.ts";
+import type { PresetModelOption } from "../extensions/lazypi/types.ts";
+import { assertNoForcedRgb, assertViewportBounds, stripAnsi, withTempDir } from "./test-helpers.ts";
 
 function makeBaseState(overrides: Partial<PresetSessionState> = {}): PresetSessionState {
 	return {
@@ -207,7 +211,7 @@ test("renderApplyPresetConfirmBox renders diffs, cache warning, keybindings, zer
 		assert.equal(line.includes("48;2;"), false, "must not contain forced RGB background"); assert.equal(line.includes("48;5;"), false, "must not contain forced 256-color background");
 	}
 	const plain = lines.map(stripAnsi).join("\n");
-	for (const pattern of [/Apply Preset @reviewer/, /CACHE BUST/, /model:/, /thinking:/, /tools:/, /\[Enter\] Apply · \[r\] Revert · \[Esc\] Cancel/]) {
+	for (const pattern of [/Apply Preset @reviewer/, /CACHE BUST/, /model:/, /thinking:/, /tools:/, /\[y\] Apply · \[n\] Cancel · \[R\]evert/]) {
 		assert.match(plain, pattern);
 	}
 
@@ -227,4 +231,118 @@ test("renderApplyPresetConfirmBox renders diffs, cache warning, keybindings, zer
 	for (const line of sanitized) assert.equal(visibleWidth(line), 72);
 
 	const narrow = renderApplyPresetConfirmBox(preset, impact, 20, 6); assert.equal(narrow.length, 6); assertViewportBounds(narrow, 20, 6, "narrow");
+});
+
+test("PresetsModalController.open('--apply') opens apply confirmation on Enter and executes onApplyPresetInPlace", async () => {
+	await withTempDir("lazypi-presets-apply-modal-", (root) => {
+		const store = new SubagentPresetStore({ cwd: root, agentDir: root });
+		store.savePreset({
+			name: "fast",
+			model: "antigravity/gemini-4-carbon",
+			thinking: "low",
+			skills: [],
+			visibleSkills: [],
+			tools: ["read"],
+			mcpServers: [],
+			scope: "project",
+		});
+		const applied: string[] = [];
+		const modal = new PresetsModalController({
+			store,
+			getAvailableModels: () => [{ id: "gemini-4-carbon", provider: "antigravity", fullId: "antigravity/gemini-4-carbon", label: "Gemini 4 Carbon", reasoning: true, supportedThinkingLevels: ["low", "medium", "high"] }],
+			getAvailableSkills: () => [],
+			getAvailableTools: () => [{ name: "read", description: "Read files" }],
+			getAvailableMcpServers: () => [],
+			onApplyPresetInPlace: async (preset) => {
+				applied.push(preset.name);
+				return { applied: true, message: `Applied ${preset.name}` };
+			},
+			getCurrentSessionState: () => makeBaseState(),
+			showToast: () => {},
+		});
+
+		const renderModal = () => {
+			const screen = Array.from({ length: 26 }, () => " ".repeat(90));
+			modal.composite(screen, 90, 26);
+			return screen.map(stripAnsi).join("\n");
+		};
+
+		modal.open("--apply");
+		const listView = renderModal();
+		assert.match(listView, /Apply Preset/);
+		assert.match(listView, /\[A\]pply · \[E\]dit/);
+
+		modal.handleInput("\r");
+		const confirmView = renderModal();
+		assert.match(confirmView, /Apply Preset @fast/);
+
+		modal.handleInput("\r");
+		assert.deepEqual(applied, ["fast"]);
+
+		modal.open("");
+		const editListView = renderModal();
+		assert.match(editListView, /\[E\]dit · \[D\]elete/);
+	});
+});
+
+test("createHostServices handleApplyPresetCommand supports picker --apply, prefix match, MCP tool filtering, and --revert", async () => {
+	await withTempDir("lazypi-host-apply-preset-", async (root) => {
+		const store = new SubagentPresetStore({ cwd: root, agentDir: root });
+		store.savePreset({
+			name: "deep-review",
+			model: "",
+			thinking: "high",
+			systemPrompt: "Review carefully",
+			skills: ["code-review"],
+			visibleSkills: [],
+			tools: [],
+			mcpServers: ["doop"],
+			scope: "project",
+		});
+
+		let thinking = "medium";
+		let activeTools = ["read", "edit", "mcp__doop__run", "mcp__other__ping"];
+		const allTools = activeTools.map((name) => ({ name }));
+		const popupArgs: string[] = [];
+		const notifications: string[] = [];
+		const prefixMutations: string[] = [];
+
+		const hostState: any = {
+			pi: {
+				getThinkingLevel: () => thinking,
+				setThinkingLevel: (lvl: string) => { thinking = lvl; },
+				getActiveTools: () => activeTools,
+				setActiveTools: (tools: string[]) => { activeTools = [...tools]; },
+				getAllTools: () => allTools,
+				setModel: async () => true,
+			},
+			lastCtx: { cwd: root, hasUI: true, model: { provider: "anthropic", id: "claude-sonnet-4-5" } },
+			presetStore: store,
+			checkpoints: { recordPrefixMutation: (reason: string) => prefixMutations.push(reason) },
+			extensions: { getMcpServers: () => [{ name: "doop", enabled: true }, { name: "other", enabled: true }] },
+			getAvailablePresetModels: () => [],
+			resolveFuzzyModel: async () => undefined,
+			openPresetsPopup: async (args: string) => { popupArgs.push(args); },
+			notifyBoth: (msg: string) => { notifications.push(msg); },
+			requestRender: () => {},
+		};
+
+		const services = createHostServices(hostState);
+		await services.handleApplyPresetCommand("", hostState.lastCtx);
+		assert.deepEqual(popupArgs, ["--apply"]);
+
+		await services.handleApplyPresetCommand("deep", hostState.lastCtx);
+		assert.equal(thinking, "high");
+		assert.deepEqual(activeTools, ["read", "edit", "mcp__doop__run"]);
+		assert.equal(services.getPresetOverrides().appliedSystemPrompt, "Review carefully");
+		assert.deepEqual(services.getPresetOverrides().appliedMcpServers, ["doop"]);
+		assert.ok(prefixMutations.includes("preset:deep-review"));
+
+		await services.handleApplyPresetCommand("--revert", hostState.lastCtx);
+		assert.equal(thinking, "medium");
+		assert.deepEqual(activeTools, ["read", "edit", "mcp__doop__run", "mcp__other__ping"]);
+		assert.equal(services.getPresetOverrides().appliedSystemPrompt, undefined);
+		assert.equal(services.getPresetOverrides().appliedMcpServers, undefined);
+		assert.ok(notifications.some((m) => /revert/i.test(m)));
+	});
 });

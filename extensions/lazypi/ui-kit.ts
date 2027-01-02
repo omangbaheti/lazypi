@@ -1,5 +1,6 @@
 import { compositeTuiLine, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { dimBackdropScreen, padRight, stripForcedBg } from "./ansi.ts";
+import { PALETTE, dimBackdropScreen, fillRow, padRight, paint, paintSelectedRow, renderBoxPane, renderInputText, sanitizeTerminalLine, stripForcedBg } from "./ansi.ts";
+import { getGlyphs } from "./terminal.ts";
 import {
 	extractBracketedPasteText,
 	extractPrintableInput,
@@ -270,9 +271,30 @@ export function handleTextFieldKey(
 	return "ignored";
 }
 
+export function blitBoxIntoScreen(
+	screen: string[],
+	boxLines: readonly string[],
+	x: number,
+	y: number,
+	boxWidth: number,
+	totalWidth: number,
+	opts?: { stripBg?: boolean; sanitize?: boolean; clampToBoxWidth?: boolean; maxHeight?: number },
+): void {
+	const limit = Math.min(boxLines.length, opts?.maxHeight ?? boxLines.length);
+	for (let i = 0; i < limit; i++) {
+		const row = y + i;
+		if (row < 0 || row >= screen.length) continue;
+		let line = boxLines[i] ?? "";
+		if (opts?.sanitize) line = sanitizeTerminalLine(line);
+		if (opts?.clampToBoxWidth) line = padRight(truncateToWidth(line, boxWidth), boxWidth);
+		if (opts?.stripBg) line = stripForcedBg(line);
+		screen[row] = compositeTuiLine(screen[row]!, line, x, boxWidth, totalWidth);
+	}
+}
+
 export function compositeCenteredModal(
 	screen: string[],
-	boxLines: string[],
+	boxLines: readonly string[],
 	width: number,
 	height: number,
 ): { lines: string[]; x: number; y: number; boxWidth: number; boxHeight: number } {
@@ -280,11 +302,307 @@ export function compositeCenteredModal(
 	const boxWidth = boxLines.length > 0 ? Math.min(width, visibleWidth(boxLines[0]!)) : 0;
 	const x = Math.max(0, Math.floor((width - boxWidth) / 2));
 	const y = Math.max(0, Math.floor((height - boxHeight) / 2));
-	const dimmed = dimBackdropScreen(screen, width, height);
-	const out = dimmed.slice();
-	for (let row = 0; row < boxHeight && y + row < out.length; row++) {
-		const mid = stripForcedBg(padRight(truncateToWidth(boxLines[row]!, boxWidth), boxWidth));
-		out[y + row] = compositeTuiLine(out[y + row]!, mid, x, boxWidth, width);
-	}
+	const out = dimBackdropScreen(screen, width, height).slice();
+	blitBoxIntoScreen(out, boxLines, x, y, boxWidth, width, {
+		stripBg: true,
+		clampToBoxWidth: true,
+		maxHeight: boxHeight,
+	});
 	return { lines: out, x, y, boxWidth, boxHeight };
+}
+
+export function blitCenteredModalBox(
+	screen: string[],
+	boxLines: readonly string[],
+	totalWidth: number,
+	termHeight: number,
+	opts?: { dimBackdrop?: boolean; stripBg?: boolean; sanitize?: boolean; clampToBoxWidth?: boolean },
+): { x: number; y: number; boxWidth: number; boxHeight: number } {
+	const boxHeight = Math.min(termHeight, boxLines.length);
+	const boxWidth = boxLines.length > 0 ? Math.min(totalWidth, visibleWidth(boxLines[0]!)) : 0;
+	const x = Math.max(0, Math.floor((totalWidth - boxWidth) / 2));
+	const y = Math.max(0, Math.floor((termHeight - boxHeight) / 2));
+	if (opts?.dimBackdrop !== false) {
+		const dimmed = dimBackdropScreen(screen, totalWidth, termHeight);
+		for (let i = 0; i < dimmed.length && i < screen.length; i++) screen[i] = dimmed[i]!;
+	}
+	blitBoxIntoScreen(screen, boxLines, x, y, boxWidth, totalWidth, {
+		stripBg: opts?.stripBg ?? true,
+		sanitize: opts?.sanitize ?? false,
+		clampToBoxWidth: opts?.clampToBoxWidth ?? true,
+		maxHeight: boxHeight,
+	});
+	return { x, y, boxWidth, boxHeight };
+}
+
+export function renderFillBar(
+	percent: number | null | undefined,
+	opts?: {
+		barWidth?: number;
+		minWidth?: number;
+		color?: string;
+		showPercent?: boolean;
+		padPercent?: boolean;
+		emptyPercentLabel?: string;
+	},
+): string {
+	const g = getGlyphs();
+	const isAscii = g.waveOn === "#";
+	const fillChar = isAscii ? "#" : "█";
+	const emptyChar = isAscii ? "-" : "░";
+	const w = Math.max(opts?.minWidth ?? 1, opts?.barWidth ?? 8);
+	if (percent == null || !Number.isFinite(percent)) {
+		const emptyBar = paint(emptyChar.repeat(w), PALETTE.border);
+		if (!opts?.showPercent) return emptyBar;
+		const emptyLbl = opts.emptyPercentLabel ?? (opts.padPercent ? "—   " : "—");
+		return `${emptyBar} ${paint(emptyLbl, PALETTE.inkMuted)}`;
+	}
+	const clamped = Math.max(0, Math.min(100, percent));
+	const color = opts?.color ?? (clamped >= 85 ? PALETTE.danger : PALETTE.accent);
+	const filled = Math.round((clamped / 100) * w);
+	const bar = filled > 0
+		? `${paint(fillChar.repeat(Math.min(w, filled)), color)}${filled < w ? paint(emptyChar.repeat(w - filled), PALETTE.border) : ""}`
+		: clamped > 0 && w >= 2
+			? `${paint(g.barTiny, color)}${paint(emptyChar.repeat(w - 1), PALETTE.border)}`
+			: paint(emptyChar.repeat(w), PALETTE.border);
+	if (!opts?.showPercent) return bar;
+	const pctStr = opts.padPercent ? `${Math.round(clamped)}%`.padEnd(4, " ") : `${Math.round(clamped)}%`;
+	return `${bar} ${paint(pctStr, color)}`;
+}
+
+export interface InlineConfirmRowResult {
+	line: string;
+	yesHit: { x: number; width: number };
+	noHit: { x: number; width: number };
+}
+
+export function renderInlineConfirmRow(opts: {
+	prompt: string;
+	yesLabel: string;
+	noLabel: string;
+	width: number;
+	originX: number;
+	align?: "left" | "right";
+	promptColor?: string;
+	yesColor?: string;
+	emphasizeYes?: boolean;
+}): InlineConfirmRowResult {
+	const promptColor = opts.promptColor ?? PALETTE.danger;
+	const yesColor = opts.yesColor ?? PALETTE.danger;
+	const yesStyled = opts.emphasizeYes
+		? `${PALETTE.inverse}${yesColor}${PALETTE.bold}${opts.yesLabel}${PALETTE.reset}`
+		: paint(opts.yesLabel, yesColor, PALETTE.bold);
+	const noStyled = paint(opts.noLabel, PALETTE.inkMuted);
+	if (opts.align === "right") {
+		const promptTxt = ` ${paint(opts.prompt, promptColor, PALETTE.bold)}`;
+		const rightBtns = `${yesStyled}  ${noStyled} `;
+		const rightW = visibleWidth(rightBtns);
+		return {
+			line: fillRow(promptTxt, rightBtns, opts.width),
+			yesHit: { x: opts.originX + Math.max(0, opts.width - rightW), width: opts.yesLabel.length },
+			noHit: { x: opts.originX + Math.max(0, opts.width - opts.noLabel.length - 1), width: opts.noLabel.length },
+		};
+	}
+	const prefix = ` ${paint(opts.prompt, promptColor, PALETTE.bold)}  `;
+	const yesX = opts.originX + visibleWidth(prefix);
+	return {
+		line: padRight(`${prefix}${yesStyled}  ${noStyled}`, opts.width),
+		yesHit: { x: yesX, width: opts.yesLabel.length },
+		noHit: { x: yesX + opts.yesLabel.length + 2, width: opts.noLabel.length },
+	};
+}
+
+export function renderFloatingConfirmBox(opts: {
+	title: string;
+	rightLabel?: string;
+	bodyLines: readonly string[];
+	width: number;
+	height: number;
+	borderColor?: string;
+	yesLabel?: string;
+	noLabel?: string;
+	yesColor?: string;
+	footerLine?: string;
+	xOffset?: number;
+	yOffset?: number;
+}): {
+	lines: string[];
+	yesHit?: { x: number; y: number; width: number };
+	noHit?: { x: number; y: number; width: number };
+} {
+	const safeW = Math.floor(opts.width);
+	const safeH = Math.floor(opts.height);
+	if (safeW <= 0 || safeH <= 0) return { lines: [] };
+	const boxW = Math.max(4, safeW);
+	const boxH = Math.max(2, safeH);
+	const innerW = Math.max(0, boxW - 2);
+	const bodyHeight = Math.max(0, boxH - 2);
+	const hasActionBar = Boolean(opts.yesLabel || opts.noLabel || opts.footerLine);
+	const contentLines: string[] = [];
+	let yesHit: { x: number; y: number; width: number } | undefined;
+	let noHit: { x: number; y: number; width: number } | undefined;
+	if (bodyHeight > 0) {
+		const maxContent = hasActionBar ? Math.max(0, bodyHeight - 1) : bodyHeight;
+		contentLines.push(...opts.bodyLines.slice(0, maxContent));
+		while (contentLines.length < maxContent) contentLines.push(fitCell("", innerW));
+		if (hasActionBar) {
+			const footerY = (opts.yOffset ?? 0) + 1 + contentLines.length;
+			if (opts.footerLine !== undefined) {
+				contentLines.push(fitCell(opts.footerLine, innerW));
+			} else {
+				const yesLabel = opts.yesLabel ?? "";
+				const noLabel = opts.noLabel ?? "";
+				const left = yesLabel ? ` ${paint(yesLabel, opts.yesColor ?? PALETTE.success, PALETTE.bold)}` : "";
+				const right = noLabel ? `${paint(noLabel, PALETTE.inkMuted)} ` : "";
+				contentLines.push(fillRow(left, right, innerW));
+				if (yesLabel) yesHit = { x: (opts.xOffset ?? 0) + 2, y: footerY, width: yesLabel.length };
+				if (noLabel) noHit = { x: (opts.xOffset ?? 0) + 1 + Math.max(0, innerW - noLabel.length - 1), y: footerY, width: noLabel.length };
+			}
+		}
+	}
+	const lines = renderBoxPane({
+		title: opts.title,
+		rightLabel: opts.rightLabel,
+		width: boxW,
+		height: boxH,
+		focused: true,
+		borderColor: opts.borderColor ?? PALETTE.focus,
+		lines: contentLines,
+	})
+		.slice(0, safeH)
+		.map((line) => stripForcedBg(sanitizeTerminalLine(line)));
+	return { lines, yesHit, noHit };
+}
+
+export function renderSelectableRow(
+	selected: boolean,
+	leftPlain: string,
+	rightPlain: string,
+	leftStyled: string,
+	rightStyled: string,
+	width: number,
+): string {
+	if (selected) {
+		return paintSelectedRow(
+			rightPlain ? fillRow(leftPlain, rightPlain, width) : padRight(truncateToWidth(leftPlain, width, "…"), width),
+		);
+	}
+	return rightStyled ? fillRow(leftStyled, rightStyled, width) : padRight(truncateToWidth(leftStyled, width, "…"), width);
+}
+
+export function renderSearchBarRow(opts: {
+	query: string;
+	placeholder: string;
+	width: number;
+	rightStyled?: string;
+	focused?: boolean;
+	cursor?: number;
+	cursorVisible?: boolean;
+	prefixGlyph?: string;
+	prefixColor?: string;
+	prefixBold?: boolean;
+}): string {
+	const g = getGlyphs();
+	const focused = opts.focused ?? true;
+	const glyph = opts.prefixGlyph ?? g.promptChevron;
+	const glyphColor = opts.prefixColor ?? (focused ? PALETTE.focus : PALETTE.inkMuted);
+	const promptPrefix = opts.prefixBold
+		? ` ${paint(glyph, glyphColor, PALETTE.bold)} `
+		: ` ${paint(glyph, glyphColor)} `;
+	const rightStyled = opts.rightStyled ?? "";
+	if (opts.cursor !== undefined) {
+		const availW = Math.max(1, opts.width - visibleWidth(promptPrefix) - visibleWidth(rightStyled) - 1);
+		let queryRendered: string;
+		if (!opts.query) {
+			queryRendered = focused
+				? `${paint(" ", PALETTE.inverse)}${paint(truncateToWidth(opts.placeholder, Math.max(0, availW - 1), "…"), PALETTE.inkMuted)}`
+				: paint(truncateToWidth(opts.placeholder, availW, "…"), PALETTE.inkMuted);
+		} else {
+			const cursorIdx = Math.max(0, Math.min(opts.cursor, opts.query.length));
+			let start = 0;
+			while (start < cursorIdx && visibleWidth(opts.query.slice(start, cursorIdx)) + 1 > availW) start++;
+			const before = opts.query.slice(start, cursorIdx);
+			const at = opts.query.slice(cursorIdx, cursorIdx + 1) || " ";
+			const after = truncateToWidth(opts.query.slice(cursorIdx + 1), Math.max(0, availW - visibleWidth(before) - visibleWidth(at)), "");
+			queryRendered = focused
+				? `${paint(before, PALETTE.ink)}${paint(at, PALETTE.inverse)}${paint(after, PALETTE.ink)}`
+				: paint(truncateToWidth(opts.query, availW, "…"), PALETTE.ink);
+		}
+		return fillRow(`${promptPrefix}${queryRendered}`, rightStyled, opts.width);
+	}
+	return fillRow(
+		`${promptPrefix}${renderInputText(opts.query, opts.placeholder, focused, opts.cursorVisible ?? true)}`,
+		rightStyled,
+		opts.width,
+	);
+}
+
+export function renderScrollablePickerList<T>(opts: {
+	items: readonly T[];
+	selectedIndex: number;
+	scrollOffset?: number;
+	maxRows: number;
+	width: number;
+	emptyLabel?: string;
+	padToMaxRows?: boolean;
+	formatRow: (item: T, isSelected: boolean, index: number, width: number) => string;
+	onVisibleRow?: (item: T, index: number, rowOffset: number) => void;
+}): { lines: string[]; selectedIndex: number; scrollOffset: number; visibleCount: number } {
+	const maxRows = Math.max(1, opts.maxRows);
+	const clampedIdx = clampIndex(opts.selectedIndex, opts.items.length);
+	const scrollStart = opts.scrollOffset !== undefined
+		? ensureScrollVisible(clampedIdx, opts.scrollOffset, maxRows, opts.items.length)
+		: Math.max(0, Math.min(clampedIdx - maxRows + 1, Math.max(0, opts.items.length - maxRows)));
+	const lines: string[] = [];
+	if (opts.items.length === 0) {
+		if (opts.emptyLabel) lines.push(fitCell(paint(`  ${opts.emptyLabel}`, PALETTE.inkMuted), opts.width));
+		if (opts.padToMaxRows) {
+			while (lines.length < maxRows) lines.push(padRight("", opts.width));
+		}
+		return { lines, selectedIndex: 0, scrollOffset: 0, visibleCount: 0 };
+	}
+	const visibleCount = Math.min(maxRows, opts.items.length - scrollStart);
+	for (let i = 0; i < visibleCount; i++) {
+		const idx = scrollStart + i;
+		const item = opts.items[idx]!;
+		lines.push(opts.formatRow(item, idx === clampedIdx, idx, opts.width));
+		opts.onVisibleRow?.(item, idx, i);
+	}
+	if (opts.padToMaxRows) {
+		while (lines.length < maxRows) lines.push(padRight("", opts.width));
+	}
+	return { lines, selectedIndex: clampedIdx, scrollOffset: scrollStart, visibleCount };
+}
+
+export function renderCollapsibleGroupRow(opts: {
+	label: string;
+	collapsed: boolean;
+	selected: boolean;
+	focused?: boolean;
+	width: number;
+	countText?: string;
+	labelColor?: string;
+	labelBold?: boolean;
+	rightPlain?: string;
+	rightStyled?: string;
+	rightColor?: string;
+}): string {
+	const g = getGlyphs();
+	const caret = opts.collapsed ? g.caretRight : g.caretDown;
+	const countSuffix = opts.countText ? ` ${opts.countText}` : "";
+	const leftPlain = ` ${caret} ${opts.label}${countSuffix}`;
+	const labelPainted = opts.labelBold
+		? paint(opts.label, opts.labelColor ?? PALETTE.ink, PALETTE.bold)
+		: paint(opts.label, opts.labelColor ?? PALETTE.ink);
+	const leftStyled = ` ${paint(caret, PALETTE.inkMuted)} ${labelPainted}${opts.countText ? ` ${paint(opts.countText, PALETTE.inkMuted)}` : ""}`;
+	const rightPlain = opts.rightPlain ?? "";
+	const rightStyled = opts.rightStyled ?? (rightPlain ? paint(rightPlain, opts.rightColor ?? PALETTE.inkMuted) : "");
+	return renderSelectableRow(
+		(opts.focused ?? true) && opts.selected,
+		leftPlain,
+		rightPlain,
+		leftStyled,
+		rightStyled,
+		opts.width,
+	);
 }

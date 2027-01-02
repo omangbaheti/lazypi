@@ -1,3 +1,7 @@
+import { spawn } from "node:child_process";
+import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
+
 export interface LazyPiGlyphs {
 	waveOn: string; waveOff: string; star: string; fork: string; returnKey: string; promptChevron: string;
 	modelOff: string; pencil: string; check: string; cross: string; diamond: string; play: string;
@@ -105,4 +109,64 @@ export function normalizeWslPath(filePath: string, platform: NodeJS.Platform = p
 	const driveMatch = filePath.match(/^([A-Za-z]):([\\/].*)$/);
 	if (driveMatch) { const drive = driveMatch[1]!.toLowerCase(); const rest = driveMatch[2]!.replace(/\\/g, "/"); return `/mnt/${drive}${rest}`; }
 	return filePath;
+}
+
+export interface OpenExternalUrlResult {
+	ok: boolean;
+	label: string;
+	target?: string;
+}
+
+function spawnDetached(cmd: string, args: string[], onError?: () => void): void {
+	try {
+		const child = spawn(cmd, args, { stdio: "ignore", detached: true, windowsHide: true });
+		child.on("error", () => onError?.());
+		child.unref();
+	} catch {
+		onError?.();
+	}
+}
+
+export function openExternalUrl(rawUrl: string): OpenExternalUrlResult {
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl.trim());
+	} catch {
+		return { ok: false, label: rawUrl };
+	}
+	if (!/^(?:https?|mailto|file):$/i.test(parsed.protocol)) return { ok: false, label: rawUrl };
+
+	const launchPlatform = (target: string) => {
+		if (process.platform === "darwin") spawnDetached("open", [target]);
+		else if (process.platform === "win32") spawnDetached("cmd", ["/c", "start", "", target]);
+		else spawnDetached("xdg-open", [target]);
+	};
+
+	if (parsed.protocol === "file:") {
+		let filePath: string;
+		try {
+			filePath = fileURLToPath(new URL(`${parsed.origin}${parsed.pathname}`));
+		} catch {
+			return { ok: false, label: rawUrl };
+		}
+		const lineMatch = /^#L(\d+)/i.exec(parsed.hash);
+		const lineNum = lineMatch ? Number(lineMatch[1]) : undefined;
+		const label = `${basename(filePath) || filePath}${lineNum ? `:${lineNum}` : ""}`;
+		const editor = (process.env.VISUAL || process.env.EDITOR || "").toLowerCase();
+		if (process.platform !== "win32" && lineNum && editor.includes("emacs")) {
+			const child = spawn("emacsclient", ["-n", `+${lineNum}`, filePath], { stdio: "ignore", detached: true, windowsHide: true });
+			let fellBack = false;
+			const fallback = () => { if (!fellBack) { fellBack = true; launchPlatform(filePath); } };
+			child.on("error", fallback);
+			child.on("exit", (code) => { if (code && code !== 0) fallback(); });
+			child.unref();
+		} else {
+			launchPlatform(filePath);
+		}
+		return { ok: true, label, target: filePath };
+	}
+
+	const label = parsed.protocol === "mailto:" ? parsed.pathname : parsed.hostname || rawUrl;
+	launchPlatform(parsed.href);
+	return { ok: true, label, target: parsed.href };
 }

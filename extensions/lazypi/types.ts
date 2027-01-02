@@ -47,9 +47,19 @@ export interface FileDiffRecord {
 	added: number; removed: number; lines: DiffHunkLine[];
 }
 
+export interface CodemodeChildCall {
+	id?: string;
+	name: string;
+	target: string;
+	status: "running" | "ok" | "error" | "cancelled";
+	durationMs?: number;
+	error?: string;
+}
+
 export interface ToolCallRecord {
 	id: string; name: string; target: string; status: "running" | "ok" | "error" | "cancelled";
 	summary: string; output: string; startedAt: number; durationMs?: number; expanded: boolean; args?: Record<string, unknown>;
+	children?: CodemodeChildCall[];
 	version?: number;
 }
 
@@ -191,7 +201,7 @@ export interface HitRegion {
 		| { type: "accept_thread_picker"; sessionPath: string } | { type: "jump_attention_thread" }
 		| { type: "select_ext_tab"; tab: ExtensionsTab } | { type: "select_ext_row"; index: number; toggle: boolean }
 		| { type: "toggle_skill_scope" } | { type: "toggle_skill_sort" } | { type: "toggle_skill_group"; group: string }
-		| { type: "toggle_all_skills" } | { type: "toggle_mcp_scope" }
+		| { type: "toggle_all_skills" } | { type: "open_skills_modal" } | { type: "toggle_mcp_scope" }
 		| { type: "select_mcp_tool"; serverName: string; toolIndex: number; toggle: boolean } | { type: "focus_ext_inspector" }
 		| { type: "select_output_tab"; tab: OutputTab } | { type: "select_context_tile"; index: number; zoom: boolean }
 		| { type: "toggle_context_window_mode" } | { type: "context_zoom_out" } | { type: "select_transcript_line"; lineIndex: number }
