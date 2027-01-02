@@ -576,7 +576,7 @@ export class DiffReviewController {
 		if (!data || isKeyRelease(data)) return { type: "none" };
 		if (this.state.composer?.active) return this.handleComposerKey(data);
 		if (matchesKey(data, "shift+s") || data === "S") return this.submitBatch();
-		if (matchesKey(data, "s") && data !== "S") return { type: "toggle_scope" };
+		if ((matchesKey(data, "s") && data !== "S") || matchesKey(data, "t")) return { type: "toggle_scope" };
 		if (this.state.focus === "files") {
 			if (matchesKey(data, "q")) { this.setActive(false); return { type: "exit_review" }; }
 			if (matchAny(data, ["escape", "enter", "return", "l", "right", "tab", "f"])) this.setFocus("diff");
@@ -631,7 +631,7 @@ function renderComposerLines(composer: DiffReviewComposerState, innerWidth: numb
 	const contentWidth = Math.max(1, boxWidth - 2 - innerPadX * 2);
 	let display: string;
 	if (!safeText.length) {
-		display = renderInputText("", "Type review comment...", true, true, PALETTE.ink);
+		display = renderInputText("", "", true, true, PALETTE.ink);
 	} else {
 		const ch = safeText[cursor] ?? " ";
 		const chW = Math.max(1, visibleWidth(ch));
@@ -778,8 +778,7 @@ function renderFilesSidePanel(
 	return clipBox(
 		renderBoxPane({
 			title: `Files (${files.length})`,
-			bottomLeft: width > 10 ? truncateToWidth("[Enter/l] review", width - 6, "…") : undefined,
-			width, height, focused: true, lines: rows,
+				width, height, focused: true, lines: rows,
 		}),
 		width,
 		height,
@@ -950,12 +949,12 @@ export function renderDiffReviewViewport(options: RenderDiffReviewViewportOption
 		: options.scopeInfo.scope === "checkpoint" && options.scopeInfo.checkpointLabel
 			? `${sanitize(options.scopeInfo.checkpointLabel)} (${options.scopeInfo.checkpointCount ?? allFiles.length})`
 			: `All (${options.scopeInfo.allCount ?? allFiles.length})`;
-	const scopeHint = options.scopeInfo ? " · [s] scope" : "";
+	const scopeHint = options.scopeInfo ? "[s] scope" : "";
 	const footer = filesExpanded
-		? `[j/k] file${scopeHint} · [Enter/l/Tab] review · [Esc] back · [S] send all (${pendingCount}) · [q] exit`
+		? [scopeHint, `[S] send all (${pendingCount})`].filter(Boolean).join(" · ")
 		: innerW >= 88
-			? `[f/h/Tab] files${scopeHint} · [j/k] line · [[/]] hunk · [c] comment · [v] range · [S] send all (${pendingCount}) · [Esc] exit`
-			: `[c] comment${scopeHint} · [v] range · [d] del · [S] send all (${pendingCount}) · [Esc] exit`;
+			? ["[f] files", scopeHint, "[[/]] hunk", "[c] comment", "[v] range", `[S] send all (${pendingCount})`].filter(Boolean).join(" · ")
+			: ["[c] comment", scopeHint, "[v] range", "[d] del", `[S] send all (${pendingCount})`].filter(Boolean).join(" · ");
 	const safePath = currentFile ? sanitize(currentFile.file.path) : "";
 	const statusLine = currentFile && currentHunk
 		? `${safePath} · Hunk ${currentHunk.hunkIndex + 1}/${currentFile.hunks.length} · ${pendingCount} pending`
@@ -996,7 +995,6 @@ export function renderDiffReviewViewport(options: RenderDiffReviewViewportOption
 	addLabelHitRegions(hits, bounded[bounded.length - 1], diffX, yOffset + bounded.length - 1, width, [
 		["[s] scope", { type: "toggle_scope" }],
 		[`[S] send all (${pendingCount})`, { type: "submit_batch" }],
-		["[Esc] exit", { type: "exit_review" }],
 	]);
 	const lines = sideLines ? clipBox(joinColumns(sideLines, bounded, sideWidth, width, gap), totalWidth, height) : bounded;
 	return { lines, hitRegions: hits.all(), statusLine, pendingCount };

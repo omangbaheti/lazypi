@@ -383,7 +383,7 @@ describe("Quota views & regression fixes", () => {
 		const fModal = new QuotaModalController({ snapshots: footerSnaps, nowFn: () => NOW });
 		const fLines = fModal.render(100, 12, { xOffset: 4, yOffset: 2 });
 		const bottomPlain = stripAnsi(fLines.at(-1)!);
-		for (const [type, label] of [["refresh", "r refresh"], ["toggle_unsupported", "u hide unsupported"], ["close", "q close"]] as const) {
+		for (const [type, label] of [["refresh", "[r] refresh"], ["toggle_unsupported", "[u] hide unsupported"]] as const) {
 			const r = fModal.getHitRegions().find((h) => h.action.type === type)!;
 			assert.equal(r.y, 13);
 			assert.equal(bottomPlain.slice(r.x - 4, r.x - 4 + r.width), label);

@@ -3,7 +3,7 @@ import { PALETTE, fillRow, formatRelativeAge, padRight, paint, paintSelectedRow,
 import type { PanelContentRect } from "./mouse.ts";
 import { getGlyphs, isWindowsTerminal } from "./terminal.ts";
 import type { Checkpoint, CheckpointFilter, ExtensionsTab, FuzzyCommandSuggestion, HitRegion, InputFocus, OutputTab, ThreadNode } from "./types.ts";
-import { clampIndex, compositeCenteredModal } from "./ui-kit.ts";
+import { blitCenteredModalBox, clampIndex, renderScrollablePickerList, renderSearchBarRow } from "./ui-kit.ts";
 
 export interface ActiveSubmenuBounds {
 	innerX: number;
@@ -35,8 +35,7 @@ export function highlightQueryChars(text: string, query: string, isSelected: boo
 }
 
 function blitCenteredModal(screen: string[], box: string[], totalWidth: number, termHeight: number, hitRegions?: HitRegion[]) {
-	const res = compositeCenteredModal(screen, box, totalWidth, termHeight);
-	for (let i = 0; i < res.lines.length && i < screen.length; i++) screen[i] = res.lines[i]!;
+	const res = blitCenteredModalBox(screen, box, totalWidth, termHeight);
 	if (hitRegions) {
 		hitRegions.push(
 			{ x: 0, y: 0, width: totalWidth, height: termHeight, action: { type: "close_modal" } },
@@ -174,19 +173,30 @@ function compositeSearchPickerModal<T>(options: {
 	const innerW = modalW - 2;
 	const maxRows = Math.max(1, modalH - 4);
 	const clampedIdx = clampIndex(selectedIdx, matches.length);
-	const rows: string[] = [
-		fillRow(` ${paint(getGlyphs().promptChevron, PALETTE.accent, PALETTE.bold)} ${renderInputText(query, placeholder, true, cursorVisible)}`, paint(matches.length > 0 ? `${clampedIdx + 1}/${matches.length} ` : "0 ", PALETTE.inkMuted), innerW),
-		paint("─".repeat(innerW), PALETTE.border),
-	];
-	const scrollStart = Math.max(0, Math.min(clampedIdx - maxRows + 1, Math.max(0, matches.length - maxRows)));
-	const visibleCount = Math.min(maxRows, matches.length - scrollStart);
-	if (matches.length === 0) rows.push(padRight(`  ${paint(emptyLabel, PALETTE.inkMuted)}`, innerW));
 	const visibleItems: T[] = [];
-	for (let i = 0; i < visibleCount; i++) {
-		const item = matches[scrollStart + i]!;
-		visibleItems.push(item);
-		rows.push(formatRow(item, scrollStart + i === clampedIdx, innerW));
-	}
+	const listRes = renderScrollablePickerList({
+		items: matches,
+		selectedIndex: clampedIdx,
+		maxRows,
+		width: innerW,
+		emptyLabel,
+		formatRow: (item, isSel, _idx, w) => formatRow(item, isSel, w),
+		onVisibleRow: (item) => { visibleItems.push(item); },
+	});
+	const rows: string[] = [
+		renderSearchBarRow({
+			query,
+			placeholder,
+			width: innerW,
+			rightStyled: paint(matches.length > 0 ? `${clampedIdx + 1}/${matches.length} ` : "0 ", PALETTE.inkMuted),
+			focused: true,
+			cursorVisible,
+			prefixColor: PALETTE.accent,
+			prefixBold: true,
+		}),
+		paint("─".repeat(innerW), PALETTE.border),
+		...listRes.lines,
+	];
 	const box = renderBoxPane({ title, rightLabel: "Enter · Esc", width: modalW, height: modalH, focused: true, lines: rows });
 	const { startCol, startRow } = blitCenteredModal(screen, box, totalWidth, termHeight, hitRegions);
 	for (let i = 0; i < visibleItems.length; i++) {
@@ -294,7 +304,7 @@ export function compositeForkModal(options: {
 	if (isNewThread) {
 		const dirFocused = activeField === "dir";
 		deferredHits.push({ rowOffset: rows.length, action: { type: "focus_fork_field", field: "dir" } });
-		rows.push(fillRow(`${fieldPrefix("Dir", dirFocused)}${renderInputText(baseDir, "Search directory…", dirFocused, cursorVisible)}`, dirFocused && dirMatches.length > 0 ? paint("Tab complete ", PALETTE.inkMuted) : "", innerW));
+		rows.push(fillRow(`${fieldPrefix("Dir", dirFocused)}${renderInputText(baseDir, "Search directory…", dirFocused, cursorVisible)}`, "", innerW));
 		if (dirFocused && dirMatches.length > 0) {
 			rows.push(paint("─".repeat(innerW), PALETTE.border));
 			const maxVisible = Math.min(6, dirMatches.length);
@@ -317,7 +327,7 @@ export function compositeForkModal(options: {
 			{ rowOffset: rows.length, colOffset: 8, width: sameRaw.length, action: { type: "set_fork_worktree", worktree: false } },
 			{ rowOffset: rows.length, colOffset: 9 + sameRaw.length, width: wtRaw.length, action: { type: "set_fork_worktree", worktree: true } },
 		);
-		rows.push(fillRow(`${fieldPrefix("Mode", modeFocused)}${pill(sameRaw, !worktree)} ${pill(wtRaw, worktree)}`, modeFocused ? paint("Tab toggle ", PALETTE.inkMuted) : "", innerW));
+		rows.push(fillRow(`${fieldPrefix("Mode", modeFocused)}${pill(sameRaw, !worktree)} ${pill(wtRaw, worktree)}`, "", innerW));
 	}
 
 	const modalH = Math.min(termHeight - 4, rows.length + 2);
@@ -327,7 +337,7 @@ export function compositeForkModal(options: {
 		: worktree ? (checkpoint ? `Worktree Fork ${checkpoint.id}` : "Worktree Fork")
 		: checkpoint ? `Fork Checkpoint ${checkpoint.id}` : "Fork Session";
 	const box = renderBoxPane({
-		title, rightLabel: isRename ? "Enter · Esc" : isNewThread ? "↑↓ field · Tab mode · Enter" : "Tab mode · Enter · Esc",
+		title, rightLabel: isRename ? undefined : "[Tab] mode",
 		width: modalW, height: modalH, focused: true, lines: rows,
 	});
 	const { startCol, startRow } = blitCenteredModal(screen, box, totalWidth, termHeight, hitRegions);

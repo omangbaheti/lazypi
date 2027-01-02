@@ -227,6 +227,24 @@ export class OrgKanbanController {
 			}
 			return true;
 		}
+		if (key === "g" || matchesKey(key, "g") || matchesKey(key, "home")) {
+			if (this.getVisibleCards(this.selectedColumnIndex).length > 0) this.selectedCardByColumn.set(this.selectedColumnIndex, 0);
+			return true;
+		}
+		if (key === "G" || matchesKey(key, "shift+g") || matchesKey(key, "end")) {
+			const len = this.getVisibleCards(this.selectedColumnIndex).length;
+			if (len > 0) this.selectedCardByColumn.set(this.selectedColumnIndex, len - 1);
+			return true;
+		}
+		if (matchesKey(key, "ctrl+d") || matchesKey(key, "pageDown")) {
+			const len = this.getVisibleCards(this.selectedColumnIndex).length;
+			if (len > 0) this.selectedCardByColumn.set(this.selectedColumnIndex, Math.min(len - 1, this.getSelectedCardIndex() + 5));
+			return true;
+		}
+		if (matchesKey(key, "ctrl+u") || matchesKey(key, "pageUp")) {
+			if (this.getVisibleCards(this.selectedColumnIndex).length > 0) this.selectedCardByColumn.set(this.selectedColumnIndex, Math.max(0, this.getSelectedCardIndex() - 5));
+			return true;
+		}
 		if (key === "Enter" || key === "\r" || key === "\n" || matchesKey(key, "enter")) {
 			if (this.getSelectedCard()) this.detailOpen = !this.detailOpen;
 			return true;
@@ -422,7 +440,7 @@ export class OrgKanbanController {
 		const boxed = renderBoxPane({
 			title: "Org Kanban",
 			rightLabel: `${cardCount} ${cardCount === 1 ? "card" : "cards"}`,
-			bottomLeft: paint("h/l col · j/k card · H/L move · Enter detail · a add · Esc close", PALETTE.inkMuted),
+			bottomLeft: paint("[H/L] move · [a] add · [c] comment · [/] filter", PALETTE.inkMuted),
 			width: safeWidth,
 			height: safeHeight,
 			focused: true,

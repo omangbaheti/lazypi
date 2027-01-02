@@ -203,9 +203,9 @@ describe("ViewSwitcherModalController", () => {
 		assert.ok(modal.scrollOffset > 0);
 
 		const withOffset = modal.render(60, 10, { xOffset: 10, yOffset: 5 });
-		const closeRegion = withOffset.hitRegions.find((r) => r.action.type === "close");
-		assert.ok(closeRegion && closeRegion.y === 5 && closeRegion.x >= 10);
-		assert.equal(modal.handleMouseClick(closeRegion.x, closeRegion.y, withOffset.hitRegions).closed, true);
+		const catRegion = withOffset.hitRegions.find((r) => r.action.type === "select_category");
+		assert.ok(catRegion && catRegion.y >= 5 && catRegion.x >= 10);
+		assert.equal(modal.handleKey("\x1b").closed, true);
 		assert.equal(modal.isOpen, false);
 
 		modal.open("review");
