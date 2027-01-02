@@ -1,19 +1,41 @@
 import {
-	CURSOR_MARKER, compositeTuiLine, fuzzyMatch, matchesKey, truncateToWidth, visibleWidth,
+	CURSOR_MARKER, fuzzyMatch, matchesKey, truncateToWidth, visibleWidth,
 	type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import {
-	PALETTE, fillRow, joinColumns, padRight, paint, paintSelectedRow, renderBoxPane, renderInputText, wrapPlain,
+	PALETTE, fillRow, joinColumns, padRight, paint, paintSelectedRow, renderBoxPane, renderInputText,
 } from "./ansi.ts";
 import { readSkillMarkdownBody } from "./extensions-pane.ts";
 import { LruCache } from "./fs-utils.ts";
-import { HitRegistry, clampIndex, createTextFieldState, ensureScrollVisible, handleTextFieldKey } from "./ui-kit.ts";
+import {
+	HitRegistry,
+	blitBoxIntoScreen,
+	clampIndex,
+	createTextFieldState,
+	ensureScrollVisible,
+	handleTextFieldKey,
+	renderInlineConfirmRow,
+	renderScrollablePickerList,
+	renderSearchBarRow,
+} from "./ui-kit.ts";
 import { analyzePresetApplyImpact, renderApplyPresetConfirmBox, type PresetApplyImpact, type PresetSessionState } from "./preset-apply.ts";
 import { TranscriptMarkdownRenderer } from "./markdown.ts";
 import { ALL_THINKING_LEVELS, clampThinkingLevel, cyclePresetSkillState, SubagentPresetStore, validatePresetName } from "./presets-store.ts";
 import { extractBracketedPasteText, extractPrintableInput, isKittyKeyRelease } from "./prompt-input.ts";
 import { GROUP_COLOR_PALETTE } from "./skill-groups.ts";
-import { formatSkillStateLabel } from "./supi-skills-store.ts";
+import {
+	buildSharedSkillDisplayRows,
+	computeSharedSkillScroll,
+	renderSharedSkillDetailLines,
+	renderSharedSkillFilterBar,
+	renderSharedSkillGroupHeaderRow,
+	renderSharedSkillGroupInspectorLines,
+	renderSharedSkillItemRow,
+	resolveSharedSkillCursor,
+	type SharedSkillDisplayRow,
+	type SkillListEntry,
+	type SkillVisualState,
+} from "./skills-list-view.ts";
 import { getGlyphs, normalizeLineEndings } from "./terminal.ts";
 import type {
 	PresetConfigScope, PresetModelOption, PresetSkillState, PresetThinkingLevel, SkillInvocationState, SubagentPreset,
@@ -70,9 +92,7 @@ interface PickerRowItem {
 	isCustom?: boolean;
 	isUnavailable?: boolean;
 }
-type SkillDisplayRow =
-	| { kind: "header"; group: string; color: string; itemIds: string[]; firstItemIdx: number; onCount: number; visibleCount: number; collapsed: boolean }
-	| { kind: "item"; itemIdx: number; item: PickerRowItem };
+type SkillDisplayRow = SharedSkillDisplayRow<PickerRowItem>;
 interface DeferredHit { rowStart: number; rowSpan: number; x: number; width: number; onClick: () => void; }
 
 const FORM_FIELDS: readonly FormField[] = ["name", "scope", "model", "thinking", "skills", "tools", "mcpServers", "systemPrompt", "actions"];
@@ -137,12 +157,7 @@ function fuzzyFilterSort(items: PickerRowItem[], q: string, grouped: boolean): P
 		.map((x) => x.item);
 }
 
-function blitBox(screen: string[], box: string[], col: number, row: number, boxW: number, totalW: number): void {
-	for (let i = 0; i < box.length; i++) {
-		const r = row + i;
-		if (r >= 0 && r < screen.length) screen[r] = compositeTuiLine(screen[r]!, box[i]!, col, boxW, totalW);
-	}
-}
+
 
 function runActionResult<T extends { message?: string }>(
 	fn: () => Promise<T | void> | T | void,
@@ -160,25 +175,21 @@ function runActionResult<T extends { message?: string }>(
 }
 
 function buildConfirmRow(name: string, originX: number, innerW: number, onYes: () => void, onNo: () => void) {
-	const yesLabel = " Delete (y) ";
-	const noLabel = " Cancel (n) ";
-	const prefix = ` ${paint(`Delete @${name}?`, PALETTE.danger, PALETTE.bold)}  `;
-	const yesX = originX + visibleWidth(prefix);
+	const res = renderInlineConfirmRow({
+		prompt: `Delete @${name}?`,
+		yesLabel: " [y] Delete ",
+		noLabel: " [n] Cancel ",
+		width: innerW,
+		originX,
+		emphasizeYes: true,
+	});
 	return {
-		line: padRight(`${prefix}${PALETTE.inverse}${PALETTE.danger}${PALETTE.bold}${yesLabel}${PALETTE.reset}  ${paint(noLabel, PALETTE.inkMuted)}`, innerW),
+		line: res.line,
 		hits: [
-			{ x: yesX, width: yesLabel.length, onClick: onYes },
-			{ x: yesX + yesLabel.length + 2, width: noLabel.length, onClick: onNo },
+			{ ...res.yesHit, onClick: onYes },
+			{ ...res.noHit, onClick: onNo },
 		],
 	};
-}
-
-function skillStatsTokens(onCount: number, visCount: number, modelOff: string) {
-	const plain: string[] = [];
-	const styled: string[] = [];
-	if (onCount > 0) { plain.push(`${onCount}●`); styled.push(paint(`${onCount}●`, PALETTE.success, PALETTE.bold)); }
-	if (visCount > 0) { plain.push(`${visCount}${modelOff}`); styled.push(paint(`${visCount}${modelOff}`, PALETTE.accent)); }
-	return { plain: plain.join(" "), styled: styled.join(" ") };
 }
 
 export class PresetsModalController {
@@ -204,6 +215,7 @@ export class PresetsModalController {
 	private formNote: string | undefined;
 	private pickerKind: PickerKind = "model";
 	private pickerQuery = "";
+	private pickerFilterMode = false;
 	private pickerCursor = 0;
 	private pickerScroll = 0;
 	private pickerSelected = new Set<string>();
@@ -362,6 +374,7 @@ export class PresetsModalController {
 	private openPicker(kind: PickerKind): void {
 		this.pickerKind = kind;
 		this.pickerQuery = "";
+		this.pickerFilterMode = false;
 		this.pickerCursor = 0;
 		this.pickerScroll = 0;
 		this.pickerFocus = "list";
@@ -459,57 +472,30 @@ export class PresetsModalController {
 		this.deps.onCollapsedSkillGroupsChange?.(this.getCollapsedSkillGroups());
 	}
 
+	private toSkillVisualState(state: PresetSkillState): SkillVisualState {
+		return state === "on" ? "enabled" : state === "visible" ? "model-disabled" : "disabled";
+	}
+
+	private toPickerSkillEntries(items: readonly PickerRowItem[]): SkillListEntry<PickerRowItem>[] {
+		return items.map((it) => ({
+			id: it.id,
+			name: it.label,
+			group: it.group ?? "local",
+			description: it.detail === "skill" ? "" : it.detail,
+			state: this.toSkillVisualState(this.getSkillPickerState(it.id)),
+			color: it.groupColor ?? resolveSkillGroupColor(it.group ?? "local"),
+			unavailable: it.isUnavailable,
+			filePath: it.filePath,
+			raw: it,
+		}));
+	}
+
 	private buildSkillPickerDisplayRows(items: readonly PickerRowItem[]): SkillDisplayRow[] {
-		if (this.skillsSortMode !== "group") return items.map((item, itemIdx) => ({ kind: "item", itemIdx, item }));
-		const hasQuery = this.pickerQuery.trim().length > 0;
-		const groupIds = new Map<string, string[]>();
-		for (const it of items) {
-			const grp = it.group ?? "local";
-			const list = groupIds.get(grp);
-			if (list) list.push(it.id);
-			else groupIds.set(grp, [it.id]);
-		}
-		const out: SkillDisplayRow[] = [];
-		let lastGroup: string | undefined;
-		let lastCollapsed = false;
-		for (let idx = 0; idx < items.length; idx++) {
-			const it = items[idx]!;
-			const grp = it.group ?? "local";
-			if (grp !== lastGroup) {
-				const ids = groupIds.get(grp) ?? [];
-				let onCount = 0;
-				let visibleCount = 0;
-				for (const id of ids) {
-					const st = this.getSkillPickerState(id);
-					if (st === "on") onCount++;
-					else if (st === "visible") visibleCount++;
-				}
-				const collapsed = !hasQuery && this.collapsedSkillGroups.has(grp);
-				out.push({ kind: "header", group: grp, color: it.groupColor ?? resolveSkillGroupColor(grp), itemIds: ids, firstItemIdx: idx, onCount, visibleCount, collapsed });
-				lastGroup = grp;
-				lastCollapsed = collapsed;
-			}
-			if (!lastCollapsed) out.push({ kind: "item", itemIdx: idx, item: it });
-		}
-		return out;
+		return buildSharedSkillDisplayRows(this.toPickerSkillEntries(items), this.skillsSortMode, this.collapsedSkillGroups, this.pickerQuery);
 	}
 
 	private resolveSkillCursorDisplayIdx(items: readonly PickerRowItem[], displayRows: readonly SkillDisplayRow[]) {
-		const clamped = clampIndex(this.pickerCursor, items.length);
-		let selectedGroup = this.skillsSortMode === "group" ? this.selectedSkillGroup : undefined;
-		let idx = selectedGroup !== undefined ? displayRows.findIndex((r) => r.kind === "header" && r.group === selectedGroup) : -1;
-		if (idx < 0) selectedGroup = undefined;
-		if (idx < 0) idx = displayRows.findIndex((r) => r.kind === "item" && r.itemIdx === clamped);
-		if (idx < 0 && items[clamped]) {
-			const grp = items[clamped]!.group ?? "local";
-			idx = displayRows.findIndex((r) => r.kind === "header" && r.group === grp);
-			if (idx >= 0) selectedGroup = grp;
-		}
-		if (idx < 0) {
-			idx = 0;
-			if (displayRows[0]?.kind === "header") selectedGroup = displayRows[0].group;
-		}
-		return { cursorDisplayIdx: idx, selectedGroup };
+		return resolveSharedSkillCursor(this.toPickerSkillEntries(items), displayRows, this.skillsSortMode, this.pickerCursor, this.selectedSkillGroup);
 	}
 
 	private moveSkillPickerCursor(items: readonly PickerRowItem[], delta: number, wrap: boolean): void {
@@ -608,8 +594,8 @@ export class PresetsModalController {
 	}
 
 	private handleApplyConfirmInput(data: string, ch: string | undefined): void {
-		if (matchesKey(data, "escape")) { this.view = "list"; this.resetTransientState(); }
-		else if (isEnter(data) && this.applyConfirmPreset) this.executeApplyPresetInPlace(this.applyConfirmPreset);
+		if (isConfirmNo(data, ch)) { this.view = "list"; this.resetTransientState(); }
+		else if (isConfirmYes(data, ch) && this.applyConfirmPreset) this.executeApplyPresetInPlace(this.applyConfirmPreset);
 		else if ((ch === "r" || ch === "R") && this.deps.onRevertAppliedPreset && this.deps.getAppliedPresetName?.()) {
 			this.view = "list";
 			this.resetTransientState();
@@ -625,20 +611,24 @@ export class PresetsModalController {
 			return;
 		}
 		if (matchesKey(data, "escape") || ch === "q") return this.close();
-		if (ch === "a" && this.deps.onApplyPresetInPlace) {
+		if ((ch === "a" || ch === "A") && this.deps.onApplyPresetInPlace) {
 			const sel = presets[this.listCursor];
 			if (sel) this.openApplyConfirm(sel);
 			else this.deps.showToast?.("No preset selected to apply");
 			return;
 		}
-		if (ch === "R" && this.deps.onRevertAppliedPreset && this.deps.getAppliedPresetName?.()) return this.executeRevertAppliedPreset();
-		if (ch === "n" || ch === "a") return this.startCreateForm();
+		if ((ch === "r" || ch === "R") && this.deps.onRevertAppliedPreset && this.deps.getAppliedPresetName?.()) return this.executeRevertAppliedPreset();
+		if (ch === "n" || ch === "N" || ch === "a" || ch === "A") return this.startCreateForm();
 		if (!presets.length) { if (isEnter(data)) this.startCreateForm(); return; }
-		if (isNext(data) || ch === "j") this.listCursor = (this.listCursor + 1) % presets.length;
-		else if (isPrev(data) || ch === "k") this.listCursor = (this.listCursor - 1 + presets.length) % presets.length;
+		if (isNext(data) || ch === "j") this.listCursor = clampIndex(this.listCursor + 1, presets.length);
+		else if (isPrev(data) || ch === "k") this.listCursor = clampIndex(this.listCursor - 1, presets.length);
+		else if (ch === "g" || matchesKey(data, "home")) this.listCursor = 0;
+		else if (ch === "G" || matchesKey(data, "end")) this.listCursor = presets.length - 1;
+		else if (matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) this.listCursor = clampIndex(this.listCursor + 5, presets.length);
+		else if (matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) this.listCursor = clampIndex(this.listCursor - 5, presets.length);
 		else if (isEnter(data)) { const sel = presets[this.listCursor]; if (sel) { if (this.applyMode && this.deps.onApplyPresetInPlace) this.openApplyConfirm(sel); else this.startEditForm(sel); } }
-		else if (ch === "e") { const sel = presets[this.listCursor]; if (sel) this.startEditForm(sel); }
-		else if (ch === "d" || matchesKey(data, "delete") || matchesKey(data, "backspace") || data === "\x7f") {
+		else if (ch === "e" || ch === "E") { const sel = presets[this.listCursor]; if (sel) this.startEditForm(sel); }
+		else if (ch === "d" || ch === "D" || ch === "x" || matchesKey(data, "delete") || matchesKey(data, "backspace") || data === "\x7f") {
 			const sel = presets[this.listCursor];
 			if (sel) this.confirmDeleteName = sel.name;
 		}
@@ -751,7 +741,36 @@ export class PresetsModalController {
 	private handlePickerInput(data: string, ch: string | undefined): void {
 		const rows = this.getPickerRows();
 		const isSkills = this.pickerKind === "skills";
+		if (matchesKey(data, "ctrl+s") && this.pickerKind !== "model") {
+			this.pickerFilterMode = false;
+			this.commitPicker();
+			return;
+		}
 		if (isSkills) {
+			if (this.pickerFilterMode) {
+				if (matchesKey(data, "escape")) {
+					this.pickerQuery = "";
+					this.pickerFilterMode = false;
+					this.pickerCursor = 0;
+					this.selectedSkillGroup = undefined;
+					return;
+				}
+				if (isEnter(data)) {
+					this.pickerFilterMode = false;
+					return;
+				}
+				if (isNext(data) || isPrev(data)) {
+					this.moveSkillPickerCursor(rows, isNext(data) ? 1 : -1, false);
+					return;
+				}
+				const field = createTextFieldState(this.pickerQuery);
+				if (handleTextFieldKey(field, data, { multiline: false }) === "edited") {
+					this.pickerQuery = field.value;
+					this.pickerCursor = 0;
+					this.selectedSkillGroup = undefined;
+				}
+				return;
+			}
 			if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
 				if (this.splitPreviewVisible) this.pickerFocus = this.pickerFocus === "list" ? "preview" : "list";
 				return;
@@ -761,7 +780,7 @@ export class PresetsModalController {
 			if (this.splitPreviewVisible && matchesKey(data, "pageUp")) return this.scrollSkillPreview(-page);
 			if (this.pickerFocus === "preview") {
 				const half = Math.max(3, Math.floor(this.lastSkillPreviewViewportH / 2));
-				if (matchesKey(data, "escape") || matchesKey(data, "left") || ch === "h") this.pickerFocus = "list";
+				if (matchesKey(data, "escape") || ch === "q" || matchesKey(data, "left") || ch === "h") this.pickerFocus = "list";
 				else if (ch === "j" || isNext(data)) this.scrollSkillPreview(1);
 				else if (ch === "k" || isPrev(data)) this.scrollSkillPreview(-1);
 				else if (ch === "J" || matchesKey(data, "shift+down")) this.scrollSkillPreview(page);
@@ -771,32 +790,78 @@ export class PresetsModalController {
 				else if (ch === "g" || matchesKey(data, "home")) this.skillPreviewScroll = 0;
 				else if (ch === "G" || matchesKey(data, "end")) this.skillPreviewScroll = this.lastSkillPreviewMaxScroll;
 				else if (ch === " ") this.toggleSelectedSkillOrGroup(rows);
+				else if (ch === "s" || ch === "S") this.toggleSortMode();
+				else if (ch === "A" || matchesKey(data, "ctrl+a")) this.cycleSkillGroupIds(rows.map((r) => r.id));
 				else if (matchesKey(data, "ctrl+g")) this.cycleTargetSkillGroup(rows);
-				else if (isEnter(data)) this.commitPicker();
+				else if (isEnter(data)) {
+					if (this.skillsSortMode === "group" && this.selectedSkillGroup !== undefined) this.toggleSkillGroupCollapse(this.selectedSkillGroup, true);
+					else this.pickerFocus = "list";
+				}
 				return;
 			}
-			if (matchesKey(data, "shift+down")) return this.scrollSkillPreview(3);
-			if (matchesKey(data, "shift+up")) return this.scrollSkillPreview(-3);
+			if (matchesKey(data, "shift+down") || ch === "J") return this.scrollSkillPreview(3);
+			if (matchesKey(data, "shift+up") || ch === "K") return this.scrollSkillPreview(-3);
+			if (matchesKey(data, "escape") || ch === "q") { this.view = "form"; return; }
+			if (ch === "/") { this.pickerFilterMode = true; return; }
+			if (isNext(data) || ch === "j") { this.moveSkillPickerCursor(rows, 1, false); return; }
+			if (isPrev(data) || ch === "k") { this.moveSkillPickerCursor(rows, -1, false); return; }
+			if (matchesKey(data, "ctrl+d")) { this.moveSkillPickerCursor(rows, 6, false); return; }
+			if (matchesKey(data, "ctrl+u")) { this.moveSkillPickerCursor(rows, -6, false); return; }
+			if (ch === "g" || matchesKey(data, "home")) {
+				const dRows = this.buildSkillPickerDisplayRows(rows);
+				this.pickerCursor = 0;
+				this.selectedSkillGroup = dRows[0]?.kind === "header" ? dRows[0].group : undefined;
+				this.pickerScroll = 0;
+				return;
+			}
+			if (ch === "G" || matchesKey(data, "end")) {
+				const dRows = this.buildSkillPickerDisplayRows(rows);
+				const last = dRows[dRows.length - 1];
+				if (last?.kind === "header") { this.selectedSkillGroup = last.group; this.pickerCursor = last.firstItemIdx; }
+				else if (last?.kind === "item") { this.selectedSkillGroup = undefined; this.pickerCursor = last.itemIdx; }
+				return;
+			}
+			if (this.skillsSortMode === "group" && !this.pickerQuery.trim()) {
+				if (matchesKey(data, "left") || ch === "h") {
+					const grp = this.selectedSkillGroup ?? rows[clampIndex(this.pickerCursor, rows.length)]?.group ?? "local";
+					if (!this.collapsedSkillGroups.has(grp)) this.toggleSkillGroupCollapse(grp, true);
+					else this.selectedSkillGroup = grp;
+					return;
+				}
+				if ((matchesKey(data, "right") || ch === "l") && this.selectedSkillGroup !== undefined) {
+					if (this.collapsedSkillGroups.has(this.selectedSkillGroup)) this.toggleSkillGroupCollapse(this.selectedSkillGroup, true);
+					else this.moveSkillPickerCursor(rows, 1, false);
+					return;
+				}
+				if (ch === "c") {
+					const grp = this.selectedSkillGroup ?? rows[clampIndex(this.pickerCursor, rows.length)]?.group ?? "local";
+					if (rows.length > 0) this.toggleSkillGroupCollapse(grp, true);
+					return;
+				}
+			}
+			if (ch === " ") { this.toggleSelectedSkillOrGroup(rows); return; }
+			if (ch === "C" || matchesKey(data, "ctrl+e")) { if (this.skillsSortMode === "group") this.toggleAllSkillGroupsCollapse(rows); return; }
+			if (matchesKey(data, "ctrl+g")) return this.cycleTargetSkillGroup(rows);
+			if (ch === "s" || ch === "S") return this.toggleSortMode();
+			if (ch === "A" || matchesKey(data, "ctrl+a")) { this.cycleSkillGroupIds(rows.map((r) => r.id)); return; }
+			if (isEnter(data)) {
+				if (this.skillsSortMode === "group" && this.selectedSkillGroup !== undefined) {
+					this.toggleSkillGroupCollapse(this.selectedSkillGroup, true);
+					return;
+				}
+				if (this.splitPreviewVisible) {
+					this.pickerFocus = "preview";
+					return;
+				}
+				return this.commitPicker();
+			}
+			return;
 		}
 		if (matchesKey(data, "escape")) { this.view = "form"; return; }
 		if (isNext(data) || isPrev(data)) {
 			const delta = isNext(data) ? 1 : -1;
-			if (isSkills) this.moveSkillPickerCursor(rows, delta, true);
-			else if (rows.length) this.pickerCursor = (this.pickerCursor + delta + rows.length) % rows.length;
+			if (rows.length) this.pickerCursor = clampIndex(this.pickerCursor + delta, rows.length);
 			return;
-		}
-		if (isSkills && this.skillsSortMode === "group" && !this.pickerQuery.trim()) {
-			if (matchesKey(data, "left")) {
-				const grp = this.selectedSkillGroup ?? rows[clampIndex(this.pickerCursor, rows.length)]?.group ?? "local";
-				if (!this.collapsedSkillGroups.has(grp)) this.toggleSkillGroupCollapse(grp, true);
-				else this.selectedSkillGroup = grp;
-				return;
-			}
-			if (matchesKey(data, "right") && this.selectedSkillGroup !== undefined) {
-				if (this.collapsedSkillGroups.has(this.selectedSkillGroup)) this.toggleSkillGroupCollapse(this.selectedSkillGroup, true);
-				else this.moveSkillPickerCursor(rows, 1, false);
-				return;
-			}
 		}
 		if (this.pickerKind === "model") {
 			if (isEnter(data)) {
@@ -808,22 +873,13 @@ export class PresetsModalController {
 			}
 		} else {
 			if (ch === " ") {
-				if (isSkills) this.toggleSelectedSkillOrGroup(rows);
-				else {
-					const sel = rows[clampIndex(this.pickerCursor, rows.length)];
-					if (sel) this.pickerSelected.has(sel.id) ? this.pickerSelected.delete(sel.id) : this.pickerSelected.add(sel.id);
-				}
+				const sel = rows[clampIndex(this.pickerCursor, rows.length)];
+				if (sel) this.pickerSelected.has(sel.id) ? this.pickerSelected.delete(sel.id) : this.pickerSelected.add(sel.id);
 				return;
 			}
-			if (isSkills && matchesKey(data, "ctrl+e")) { if (this.skillsSortMode === "group") this.toggleAllSkillGroupsCollapse(rows); return; }
-			if (isSkills && matchesKey(data, "ctrl+g")) return this.cycleTargetSkillGroup(rows);
-			if (isSkills && matchesKey(data, "ctrl+s")) return this.toggleSortMode();
 			if (matchesKey(data, "ctrl+a")) {
-				if (isSkills) this.cycleSkillGroupIds(rows.map((r) => r.id));
-				else {
-					const all = rows.length > 0 && rows.every((r) => this.pickerSelected.has(r.id));
-					for (const r of rows) all ? this.pickerSelected.delete(r.id) : this.pickerSelected.add(r.id);
-				}
+				const all = rows.length > 0 && rows.every((r) => this.pickerSelected.has(r.id));
+				for (const r of rows) all ? this.pickerSelected.delete(r.id) : this.pickerSelected.add(r.id);
 				return;
 			}
 			if (isEnter(data)) return this.commitPicker();
@@ -891,14 +947,13 @@ export class PresetsModalController {
 			const selectedSkill = items.length && !(this.skillsSortMode === "group" && this.selectedSkillGroup !== undefined) ? items[clampIndex(this.pickerCursor, items.length)] : undefined;
 			const leftBox = renderBoxPane({
 				title: "Preset · Skills",
-				rightLabel: this.pickerFocus === "list" ? "Space · Tab" : "Tab list",
 				width: leftW,
 				height: modalH,
 				focused: this.pickerFocus === "list",
 				lines: this.renderPickerBody(leftW - 2, Math.max(4, modalH - 2), startCol + 1, startRow + 1, items, true),
 			});
 			const rightBox = this.renderSkillPreviewBox(selectedSkill, items, rightX, startRow, rightW, modalH);
-			return blitBox(screen, joinColumns(leftBox, rightBox, leftW, rightW, 1), startCol, startRow, modalW, totalWidth);
+			return blitBoxIntoScreen(screen, joinColumns(leftBox, rightBox, leftW, rightW, 1), startCol, startRow, modalW, totalWidth);
 		}
 		this.previewBounds = undefined;
 		this.splitPreviewVisible = false;
@@ -914,23 +969,22 @@ export class PresetsModalController {
 		};
 		if (this.view === "apply-confirm" && this.applyConfirmPreset && this.applyConfirmImpact) {
 			const { h, row, col } = fitModal(Math.min(20, Math.max(11, 8 + this.applyConfirmImpact.changedFields.length + this.applyConfirmImpact.cacheReasons.length)));
-			return blitBox(screen, renderApplyPresetConfirmBox(this.applyConfirmPreset, this.applyConfirmImpact, modalW, h), col, row, modalW, totalWidth);
+			return blitBoxIntoScreen(screen, renderApplyPresetConfirmBox(this.applyConfirmPreset, this.applyConfirmImpact, modalW, h), col, row, modalW, totalWidth);
 		}
 		const pickerItems = this.view === "picker" ? this.getPickerRows() : undefined;
 		const listLen = this.deps.store.getAll().length;
-		const targetH = this.view === "form" ? 24
+		const targetH = this.view === "form" ? 20
 			: this.view === "list" ? (listLen ? Math.min(24, Math.max(12, listLen + 8)) : 11)
 			: Math.min(24, Math.max(11, (pickerItems?.length ?? 0) + (this.pickerKind === "skills" && this.skillsSortMode === "group" ? 9 : 6)));
 		const { h: modalH, row: startRow, col: startCol } = fitModal(targetH);
 		const innerW = modalW - 2;
 		const bodyH = Math.max(4, modalH - 2);
-		const hasApplied = Boolean(this.deps.getAppliedPresetName?.());
-		const [title, rightLabel, lines] = this.view === "list"
-			? [this.applyMode ? "Apply Preset" : "Subagent Presets", this.deps.onApplyPresetInPlace ? (this.applyMode ? (hasApplied ? "Enter apply · e edit · R revert · Esc" : "Enter apply · e edit · Esc") : (hasApplied ? "a apply · R revert · n new · d del · Esc" : "a apply · n new · d del · Esc")) : "n new · d del · Esc", this.renderListBody(innerW, bodyH, startCol + 1, startRow + 1)]
+		const [title, lines] = this.view === "list"
+			? [this.applyMode ? "Apply Preset" : "Subagent Presets", this.renderListBody(innerW, bodyH, startCol + 1, startRow + 1)]
 			: this.view === "form"
-				? [this.editingOriginalName ? `Edit Preset · @${this.editingOriginalName}` : "New Preset", "Ctrl+S save · Esc", this.renderFormBody(innerW, bodyH, startCol + 1, startRow + 1)]
-				: [`Preset · ${PICKER_LABELS[this.pickerKind]}`, this.pickerKind === "model" ? "Enter · Esc" : "Space · Enter · Esc", this.renderPickerBody(innerW, bodyH, startCol + 1, startRow + 1, pickerItems, false)];
-		blitBox(screen, renderBoxPane({ title, rightLabel, width: modalW, height: modalH, focused: true, lines }), startCol, startRow, modalW, totalWidth);
+				? [this.editingOriginalName ? `Edit Preset · @${this.editingOriginalName}` : "New Preset", this.renderFormBody(innerW, bodyH, startCol + 1, startRow + 1)]
+				: [`Preset · ${PICKER_LABELS[this.pickerKind]}`, this.renderPickerBody(innerW, bodyH, startCol + 1, startRow + 1, pickerItems, false)];
+		blitBoxIntoScreen(screen, renderBoxPane({ title, width: modalW, height: modalH, focused: true, lines }), startCol, startRow, modalW, totalWidth);
 	}
 
 	private renderListBody(innerW: number, bodyH: number, originX: number, originY: number): string[] {
@@ -939,26 +993,31 @@ export class PresetsModalController {
 		const countInfo = `${presets.length} preset${presets.length === 1 ? "" : "s"}`;
 		const maxToolbarX = originX + innerW - (countInfo.length + 1);
 		const cur = () => presets[this.listCursor];
+		const hasApplied = Boolean(this.deps.getAppliedPresetName?.());
 		const btns: Array<[string, string, boolean, () => void]> = [
-			["+ New (n)", PALETTE.ink, false, () => this.startCreateForm()],
+			["[N]ew", PALETTE.ink, false, () => this.startCreateForm()],
 			...(presets.length ? [
 				...(this.applyMode && this.deps.onApplyPresetInPlace
 					? [
-						["Apply (Enter)", PALETTE.focus, true, () => { const p = cur(); if (p) this.openApplyConfirm(p); }] as [string, string, boolean, () => void],
-						["Edit (e)", PALETTE.inkMuted, false, () => { const p = cur(); if (p) this.startEditForm(p); }] as [string, string, boolean, () => void],
+						["[A]pply", PALETTE.focus, true, () => { const p = cur(); if (p) this.openApplyConfirm(p); }] as [string, string, boolean, () => void],
+						["[E]dit", PALETTE.inkMuted, false, () => { const p = cur(); if (p) this.startEditForm(p); }] as [string, string, boolean, () => void],
 					]
 					: [
-						["Edit (Enter)", PALETTE.ink, false, () => { const p = cur(); if (p) this.startEditForm(p); }] as [string, string, boolean, () => void],
+						["[E]dit", PALETTE.ink, false, () => { const p = cur(); if (p) this.startEditForm(p); }] as [string, string, boolean, () => void],
 					]),
-				["Delete (d)", PALETTE.inkMuted, false, () => { const p = cur(); if (p) this.confirmDeleteName = p.name; }] as [string, string, boolean, () => void],
-				...(!this.applyMode && this.deps.onApplyPresetInPlace ? [["[a] Apply in-place", PALETTE.focus, false, () => { const p = cur(); if (p) this.openApplyConfirm(p); }] as [string, string, boolean, () => void]] : []),
+				["[D]elete", PALETTE.inkMuted, false, () => { const p = cur(); if (p) this.confirmDeleteName = p.name; }] as [string, string, boolean, () => void],
+				...(!this.applyMode && this.deps.onApplyPresetInPlace ? [["[A]pply", PALETTE.focus, false, () => { const p = cur(); if (p) this.openApplyConfirm(p); }] as [string, string, boolean, () => void]] : []),
 			] : []),
+			...(hasApplied && this.deps.onRevertAppliedPreset ? [["[R]evert", PALETTE.accent, false, () => { this.executeRevertAppliedPreset(); }] as [string, string, boolean, () => void]] : []),
 		];
 		let bx = originX + 1;
 		const leftBar = ` ${btns.map(([lbl, col, bold, fn]) => {
 			const w = Math.min(lbl.length, maxToolbarX - bx);
 			if (w > 0) this.hits.add(bx, originY, w, 1, fn);
 			bx += lbl.length + 3;
+			if (lbl.startsWith("[") && lbl[2] === "]") {
+				return `${paint(lbl.slice(0, 3), PALETTE.inkMuted)}${bold ? paint(lbl.slice(3), col, PALETTE.bold) : paint(lbl.slice(3), col)}`;
+			}
 			return bold ? paint(lbl, col, PALETTE.bold) : paint(lbl, col);
 		}).join(paint(" · ", PALETTE.border))}`;
 		rows.push(fillRow(leftBar, `${paint(countInfo, PALETTE.inkMuted)} `, innerW), paint("─".repeat(innerW), PALETTE.border));
@@ -966,7 +1025,7 @@ export class PresetsModalController {
 		const footerLines = bodyH >= 10 ? 4 : 2;
 		const listH = Math.max(2, bodyH - rows.length - footerLines);
 		if (!presets.length) {
-			rows.push("", padRight(`  ${paint("No subagent presets configured yet.", PALETTE.ink, PALETTE.bold)}`, innerW), padRight(`  ${paint("Press n to create a reusable @name subagent preset.", PALETTE.inkMuted)}`, innerW));
+			rows.push("", padRight(`  ${paint("No presets configured yet.", PALETTE.inkMuted)}`, innerW));
 			while (rows.length < bodyH) rows.push("");
 			return rows.slice(0, bodyH);
 		}
@@ -979,17 +1038,11 @@ export class PresetsModalController {
 			const isSel = idx === this.listCursor;
 			const isApplied = appliedName === p.name;
 			const scopeTag = p.scope === "global" ? "glob" : "proj";
-			const counts = [
-				p.skills.length && `${p.skills.length}s`,
-				p.visibleSkills?.length && `${p.visibleSkills.length}v`,
-				p.tools.length && `${p.tools.length}t`,
-				p.mcpServers.length && `${p.mcpServers.length}mcp`,
-				p.systemPrompt?.trim() && "prompt",
-			].filter(Boolean);
-			const rightMeta = `${p.model || "inherit"} (${p.thinking})${counts.length ? ` · ${counts.join(" ")}` : ""} `;
+			const dot = isApplied ? (isSel ? "●" : paint("●", PALETTE.success)) : " ";
+			const rightMeta = `${p.model || "inherit"} · ${p.thinking} · ${scopeTag} `;
 			const left = isSel
-				? `  @${p.name} · ${scopeTag}${isApplied ? " [active]" : ""}`
-				: `  ${paint(`@${p.name}`, PALETTE.ink)} ${paint(`· ${scopeTag}`, PALETTE.inkMuted)}${isApplied ? ` ${paint("[active]", PALETTE.success)}` : ""}`;
+				? ` ${dot} @${p.name}${isApplied ? " [active]" : ""}`
+				: ` ${dot} ${paint(`@${p.name}`, PALETTE.ink)}${isApplied ? ` ${paint("[active]", PALETTE.success)}` : ""}`;
 			const rightFit = truncateToWidth(rightMeta, Math.max(8, innerW - visibleWidth(left) - 2), "…");
 			const line = fillRow(left, isSel ? rightFit : paint(rightFit, PALETTE.inkMuted), innerW);
 			this.hits.add(originX, originY + rows.length, innerW, 1, () => {
@@ -1008,16 +1061,28 @@ export class PresetsModalController {
 			rows.push(c.line);
 			for (const h of c.hits) this.hits.add(h.x, confirmY, h.width, 1, h.onClick);
 		} else if (footerLines >= 4) {
-			const mcpPart = ` ${paint("MCP:", PALETTE.inkMuted)} ${paint(summarizeList(sel.mcpServers, "none", 3), PALETTE.ink)}`;
+			const kv = (lbl: string, val: string, muted = false, pad = 8) => `${paint(lbl.padEnd(pad), PALETTE.inkMuted)}${paint(val, muted ? PALETTE.inkMuted : PALETTE.ink)}`;
+			const splitRow = (leftText: string, rightText: string) => {
+				if (innerW < 58 || !rightText) return padRight(`  ${truncateToWidth(leftText, Math.max(8, innerW - 3), "…")}`, innerW);
+				const colW = Math.floor((innerW - 4) / 2);
+				const lCell = padRight(truncateToWidth(leftText, colW - 2, "…"), colW);
+				const rCell = truncateToWidth(rightText, Math.max(8, innerW - 3 - colW), "…");
+				return padRight(`  ${lCell}${rCell}`, innerW);
+			};
+			const visCount = sel.visibleSkills?.length ?? 0;
+			const skillsSummary = sel.skills.length
+				? `${summarizeList(sel.skills, "", 3)}${visCount ? ` (+${visCount} vis)` : ""}`
+				: visCount ? `${summarizeList(sel.visibleSkills ?? [], "", 3)} (visible)` : "none";
+			const toolsSummary = sel.tools.length ? summarizeList(sel.tools, "", 4) : "all";
+			const mcpSummary = sel.mcpServers.length ? summarizeList(sel.mcpServers, "", 3) : "none";
 			const preview = sel.systemPrompt?.trim().replace(/\s+/g, " ") ?? "";
-			const promptPart = preview ? `   ${paint("Prompt:", PALETTE.inkMuted)} ${paint(truncateToWidth(preview, Math.max(10, innerW - visibleWidth(mcpPart) - 12), "…"), PALETTE.ink)}` : "";
 			rows.push(
-				padRight(` ${paint("Model:", PALETTE.accent, PALETTE.bold)} ${paint(sel.model || "(inherit parent)", PALETTE.ink)}   ${paint("Thinking:", PALETTE.accent, PALETTE.bold)} ${paint(sel.thinking, PALETTE.info, PALETTE.bold)}`, innerW),
-				padRight(` ${paint("Skills:", PALETTE.inkMuted)} ${paint(summarizeList(sel.skills, "none", 4), PALETTE.ink)}   ${paint("Tools:", PALETTE.inkMuted)} ${paint(summarizeList(sel.tools, "all (unrestricted)", 4), PALETTE.ink)}`, innerW),
-				padRight(`${mcpPart}${promptPart}`, innerW),
+				splitRow(kv("Model", sel.model || "inherit parent", !sel.model, 8), kv("Thinking", sel.thinking, false, 10)),
+				splitRow(kv("Skills", skillsSummary, skillsSummary === "none", 8), kv("Tools", toolsSummary, toolsSummary === "all", 10)),
+				splitRow(kv("MCP", mcpSummary, mcpSummary === "none", 8), kv("Prompt", preview || "none", !preview, 10)),
 			);
 		} else {
-			rows.push(padRight(` ${paint(`@${sel.name}`, PALETTE.magenta, PALETTE.bold)} · ${sel.model || "inherit"} (${sel.thinking})`, innerW));
+			rows.push(padRight(`  ${paint(`@${sel.name}`, PALETTE.ink, PALETTE.bold)} ${paint(`· ${sel.model || "inherit"} · ${sel.thinking}`, PALETTE.inkMuted)}`, innerW));
 		}
 		while (rows.length < bodyH) rows.push("");
 		return rows.slice(0, bodyH);
@@ -1030,44 +1095,49 @@ export class PresetsModalController {
 		let focusStart = 0;
 		let focusEnd = 0;
 		const markFocus = (start: number, span = 1) => { focusStart = start; focusEnd = start + span - 1; };
-		const labelPrefix = (f: FormField, label: string) => ` ${paint(label.padEnd(11), this.formField === f ? PALETTE.accent : PALETTE.inkMuted, ...(this.formField === f ? [PALETTE.bold] : []))}  `;
-		const addRow = (field: FormField, label: string, value: string, hint: string, onClick: () => void) => {
+		const hasAlert = Boolean(this.formError || this.formNote);
+		const footerH = 2 + (hasAlert ? 1 : 0);
+		const scrollH = Math.max(3, bodyH - footerH);
+		const labelPrefix = (f: FormField, label: string, pillAligned = false) => {
+			const focused = this.formField === f;
+			const lbl = paint(label.padEnd(10), focused ? PALETTE.focus : PALETTE.inkMuted, ...(focused ? [PALETTE.bold] : []));
+			return `  ${lbl}${pillAligned ? " " : "  "}`;
+		};
+		const chevronFor = (f: FormField) => paint(`${g.caretRight} `, this.formField === f ? PALETTE.focus : PALETTE.border);
+		const addRow = (field: FormField, label: string, value: string, right: string, onClick: () => void, pillAligned = false) => {
 			if (this.formField === field) markFocus(rows.length);
 			deferred.push({ rowStart: rows.length, rowSpan: 1, x: originX, width: innerW, onClick });
-			rows.push(fillRow(`${labelPrefix(field, label)}${value}`, hint && innerW >= 50 ? `${paint(hint, PALETTE.inkMuted)} ` : "", innerW));
+			rows.push(fillRow(`${labelPrefix(field, label, pillAligned)}${value}`, right, innerW));
 		};
 
+		if (scrollH >= 13) rows.push("");
+
 		const hasProject = this.hasProjectScope();
-		const modelOpt = this.findModelOption(this.draft.model);
 		const nameVal = `${paint("@", PALETTE.inkMuted)}${renderInputText(
-			this.draft.name, "slug (e.g. reviewer, fast-scout)", this.formField === "name", this.cursorVisible, PALETTE.ink, true,
+			this.draft.name, "reviewer", this.formField === "name", this.cursorVisible, PALETTE.ink, true,
 		)}`;
 		const scopeVal = (["project", "global"] as const)
 			.map((sc) => pill(` ${sc} `, this.draft.scope === sc, PALETTE.inkMuted)).join(" ");
 		const modelVal = this.draft.model
 			? paint(this.draft.model, PALETTE.ink)
-			: paint("(inherit parent model)", PALETTE.inkMuted);
-		const modelHint = modelOpt
-			? `${formatThinkingRange(modelOpt.supportedThinkingLevels)} · Enter pick`
-			: "←→ cycle · Enter pick/type";
-		addRow("name", "Name", nameVal, "a-z 0-9 - _", () => { this.formField = "name"; });
-		addRow("scope", "Scope", scopeVal, hasProject ? "Space/←→ toggle" : "global only (no cwd)", () => {
+			: paint("inherit parent", PALETTE.inkMuted);
+		addRow("name", "Name", nameVal, "", () => { this.formField = "name"; });
+		addRow("scope", "Scope", scopeVal, hasProject ? "" : paint("global only ", PALETTE.inkMuted), () => {
 			this.formField = "scope";
 			if (hasProject) this.draft.scope = this.draft.scope === "project" ? "global" : "project";
-		});
-		addRow("model", "Model", modelVal, modelHint, () => { this.formField = "model"; this.openPicker("model"); });
+		}, true);
+		addRow("model", "Model", modelVal, chevronFor("model"), () => { this.formField = "model"; this.openPicker("model"); });
 
 		const thinkRowIdx = rows.length;
 		if (this.formField === "thinking") markFocus(thinkRowIdx);
-		const tPrefix = labelPrefix("thinking", "Thinking");
-		const tPrefixW = visibleWidth(tPrefix);
 		const supported = this.getSupportedThinkingForDraft();
 		const levels = supported.includes(this.draft.thinking) ? supported : [...supported, this.draft.thinking];
 		const fullW = levels.reduce((s, l) => s + l.length + 2, 0) + Math.max(0, levels.length - 1);
-		const hintRaw = "←→ cycle ";
-		const tight = fullW > Math.max(8, innerW - tPrefixW - 1);
-		const showHint = !tight && tPrefixW + fullW + 1 + hintRaw.length <= innerW;
-		const maxEndX = originX + (showHint ? innerW - hintRaw.length - 1 : innerW);
+		const basePrefixW = 14;
+		const tight = fullW > Math.max(8, innerW - basePrefixW - 1);
+		const tPrefix = labelPrefix("thinking", "Thinking", !tight);
+		const tPrefixW = visibleWidth(tPrefix);
+		const maxEndX = originX + innerW;
 		let pillX = originX + tPrefixW;
 		const tParts = levels.map((lvl) => {
 			const raw = tight ? lvl : ` ${lvl} `;
@@ -1076,7 +1146,9 @@ export class PresetsModalController {
 			pillX += raw.length + 1;
 			return pill(raw, this.draft.thinking === lvl, PALETTE.inkMuted);
 		});
-		rows.push(fillRow(`${tPrefix}${tParts.join(" ")}`, showHint ? paint(hintRaw, PALETTE.inkMuted) : "", innerW));
+		rows.push(fillRow(`${tPrefix}${tParts.join(" ")}`, "", innerW));
+
+		if (scrollH >= 11) rows.push("");
 
 		const onSkills = this.draft.skills;
 		const visSkills = this.draft.visibleSkills ?? [];
@@ -1085,46 +1157,59 @@ export class PresetsModalController {
 		const mcpTools = this.draft.mcpServers.reduce((a, n) => a + (mcpServers.find((s) => s.name === n)?.tools.length ?? 0), 0);
 		const skillsVal = skillParts.length
 			? `${skillParts.join(paint(" · ", PALETTE.border))} ${paint(`(${summarizeList([...onSkills, ...visSkills], "", 3)})`, PALETTE.inkMuted)}`
-			: paint(`none (${this.deps.getAvailableSkills().length} available)`, PALETTE.inkMuted);
+			: paint(`none (${this.deps.getAvailableSkills().length})`, PALETTE.inkMuted);
 		const toolsVal = this.draft.tools.length
 			? `${paint(`${this.draft.tools.length} selected`, PALETTE.success, PALETTE.bold)} ${paint(`(${summarizeList(this.draft.tools, "", 4)})`, PALETTE.inkMuted)}`
-			: paint(`all / unrestricted (${this.deps.getAvailableTools().length} discovered)`, PALETTE.inkMuted);
+			: paint(`all (${this.deps.getAvailableTools().length})`, PALETTE.inkMuted);
 		const mcpSummary = summarizeList(this.draft.mcpServers, "", 3);
 		const mcpVal = this.draft.mcpServers.length
 			? `${paint(`${this.draft.mcpServers.length} selected`, PALETTE.success, PALETTE.bold)} ${paint(`(${mcpSummary}${mcpTools ? ` · ${mcpTools} ${mcpTools === 1 ? "tool" : "tools"}` : ""})`, PALETTE.inkMuted)}`
-			: paint(`none (${mcpServers.length} available)`, PALETTE.inkMuted);
-		addRow("skills", "Skills", skillsVal, "Enter pick", () => { this.formField = "skills"; this.openPicker("skills"); });
-		addRow("tools", "Tools", toolsVal, "Enter pick", () => { this.formField = "tools"; this.openPicker("tools"); });
-		addRow("mcpServers", "MCP", mcpVal, "Enter pick", () => { this.formField = "mcpServers"; this.openPicker("mcp"); });
+			: paint(`none (${mcpServers.length})`, PALETTE.inkMuted);
+		addRow("skills", "Skills", skillsVal, chevronFor("skills"), () => { this.formField = "skills"; this.openPicker("skills"); });
+		addRow("tools", "Tools", toolsVal, chevronFor("tools"), () => { this.formField = "tools"; this.openPicker("tools"); });
+		addRow("mcpServers", "MCP", mcpVal, chevronFor("mcpServers"), () => { this.formField = "mcpServers"; this.openPicker("mcp"); });
+
+		if (scrollH >= 11) rows.push("");
 
 		const pFocused = this.formField === "systemPrompt";
-		const boxH = Math.max(3, Math.min(8, Math.max(3, bodyH - rows.length - 4)));
-		const boxW = Math.max(20, innerW - 4);
+		const promptBodyH = Math.max(2, scrollH - rows.length - 1);
+		const promptWrapW = Math.max(10, innerW - 6);
 		const rawPrompt = this.draft.systemPrompt ?? "";
 		const cursor = pFocused ? `${CURSOR_MARKER}${this.cursorVisible ? `${PALETTE.inverse} ${PALETTE.reset}` : " "}` : "";
-		const boxLines = !rawPrompt
-			? [` ${renderInputText("", "Optional system prompt for this subagent…", pFocused, this.cursorVisible)}`]
-			: wrapSystemPromptLines(rawPrompt, Math.max(8, boxW - 5)).slice(-Math.max(1, boxH - 2)).map((ln, i, a) => ` ${paint(ln, PALETTE.ink)}${i === a.length - 1 ? cursor : ""}`);
-		const hdrColor = pFocused ? PALETTE.accent : PALETTE.border;
-		const hdrLeft = ` ${paint("System Prompt", pFocused ? PALETTE.accent : PALETTE.inkMuted, PALETTE.bold)} `;
-		const hdrRight = pFocused ? ` ${paint("Enter newline · Tab next", PALETTE.inkMuted)} ` : "";
-		const promptSection = [`${paint("─", hdrColor)}${hdrLeft}${paint("─".repeat(Math.max(1, boxW - visibleWidth(hdrLeft) - visibleWidth(hdrRight) - 1)), hdrColor)}${hdrRight}`, ...boxLines.slice(0, Math.max(1, boxH - 1))];
+		const contentLines = !rawPrompt
+			? [renderInputText("", "Optional instructions…", pFocused, this.cursorVisible)]
+			: wrapSystemPromptLines(rawPrompt, promptWrapW).slice(-promptBodyH).map((ln, i, a) => `${paint(ln, PALETTE.ink)}${i === a.length - 1 ? cursor : ""}`);
 		const promptStart = rows.length;
-		for (const ln of promptSection) rows.push(padRight(`  ${ln}`, innerW));
-		if (pFocused) markFocus(promptStart, promptSection.length);
-		deferred.push({ rowStart: promptStart, rowSpan: promptSection.length, x: originX + 2, width: boxW, onClick: () => { this.formField = "systemPrompt"; } });
+		rows.push(padRight(`  ${paint("System Prompt", pFocused ? PALETTE.focus : PALETTE.inkMuted, ...(pFocused ? [PALETTE.bold] : []))}`, innerW));
+		for (let i = 0; i < promptBodyH; i++) {
+			rows.push(padRight(`  ${contentLines[i] ?? ""}`, innerW));
+		}
+		if (pFocused) markFocus(promptStart, 1 + promptBodyH);
+		deferred.push({ rowStart: promptStart, rowSpan: 1 + promptBodyH, x: originX, width: innerW, onClick: () => { this.formField = "systemPrompt"; } });
 
-		const statusMsg = this.formError
-			? paint(`! ${this.formError}`, PALETTE.danger, PALETTE.bold)
-			: this.formNote
-				? paint(`${g.diamond} ${this.formNote}`, PALETTE.accent)
-				: paint(`Reference in prompts with @${this.draft.name.trim() || "<name>"}`, PALETTE.inkMuted);
-		rows.push(padRight(`  ${statusMsg}`, innerW));
-		rows.push(paint("─".repeat(innerW), PALETTE.border));
+		const maxScroll = Math.max(0, rows.length - scrollH);
+		this.lastFormMaxScroll = maxScroll;
+		this.formScroll = maxScroll === 0 ? 0 : Math.max(0, Math.min(maxScroll, focusStart < this.formScroll ? focusStart : focusEnd >= this.formScroll + scrollH ? focusEnd - scrollH + 1 : this.formScroll));
+		const visEnd = this.formScroll + scrollH;
+		for (const h of deferred) {
+			const s = Math.max(h.rowStart, this.formScroll);
+			const e = Math.min(h.rowStart + h.rowSpan, visEnd);
+			const w = Math.min(h.width, originX + innerW - h.x);
+			if (e > s && w > 0) this.hits.add(h.x, originY + (s - this.formScroll), w, e - s, h.onClick);
+		}
+		const out = rows.slice(this.formScroll, visEnd);
+		while (out.length < scrollH) out.push("");
 
-		const actRow = rows.length;
+		if (hasAlert) {
+			const alertMsg = this.formError
+				? paint(`! ${this.formError}`, PALETTE.danger, PALETTE.bold)
+				: paint(`${g.diamond} ${this.formNote}`, PALETTE.accent);
+			out.push(padRight(`  ${alertMsg}`, innerW));
+		}
+		out.push(paint("─".repeat(innerW), PALETTE.border));
+
+		const actY = originY + out.length;
 		const actFocused = this.formField === "actions" || this.editConfirmDelete;
-		if (actFocused) { focusStart = Math.max(0, actRow - 1); focusEnd = actRow; }
 		if (this.editConfirmDelete && this.editingOriginalName) {
 			const c = buildConfirmRow(
 				this.editingOriginalName, originX, innerW,
@@ -1134,35 +1219,36 @@ export class PresetsModalController {
 				},
 				() => { this.editConfirmDelete = false; },
 			);
-			rows.push(c.line);
-			for (const h of c.hits) deferred.push({ rowStart: actRow, rowSpan: 1, ...h });
+			out.push(c.line);
+			for (const h of c.hits) this.hits.add(h.x, actY, h.width, 1, h.onClick);
 		} else {
-			const actions: Array<[string, string, () => void]> = [
-				[innerW < 42 ? " Save " : " Save (Ctrl+S) ", PALETTE.success, () => this.saveDraft()],
-				[" Cancel ", PALETTE.inkMuted, () => { this.editConfirmDelete = false; this.formError = undefined; this.view = "list"; }],
-				...(this.editingOriginalName ? [[" Delete ", PALETTE.danger, () => { this.formField = "actions"; this.actionBtnIdx = 2; this.editConfirmDelete = true; }] as [string, string, () => void]] : []),
-			];
-			let ax = originX + 1;
-			rows.push(padRight(` ${actions.map(([lbl, col, fn], i) => {
-				deferred.push({ rowStart: actRow, rowSpan: 1, x: ax, width: lbl.length, onClick: fn });
-				ax += lbl.length + 2;
-				return actFocused && this.actionBtnIdx === i ? `${PALETTE.inverse}${PALETTE.bold}${lbl}${PALETTE.reset}` : paint(lbl, col, PALETTE.bold);
-			}).join("  ")}`, innerW));
+			const saveLbl = innerW < 42 ? " Save " : " [Ctrl+S] Save ";
+			const cancelLbl = " Cancel ";
+			const saveFocused = actFocused && this.actionBtnIdx === 0;
+			const cancelFocused = actFocused && this.actionBtnIdx === 1;
+			const saveStyled = saveFocused
+				? `${PALETTE.inverse}${PALETTE.bold}${saveLbl}${PALETTE.reset}`
+				: innerW < 42
+					? paint(saveLbl, PALETTE.success, PALETTE.bold)
+					: ` ${paint("[Ctrl+S]", PALETTE.inkMuted)} ${paint("Save", PALETTE.success, PALETTE.bold)} `;
+			const cancelStyled = cancelFocused
+				? `${PALETTE.inverse}${PALETTE.bold}${cancelLbl}${PALETTE.reset}`
+				: paint(cancelLbl, PALETTE.inkMuted);
+			const leftActs = ` ${saveStyled} ${cancelStyled}`;
+			this.hits.add(originX + 1, actY, saveLbl.length, 1, () => this.saveDraft());
+			this.hits.add(originX + 1 + saveLbl.length + 1, actY, cancelLbl.length, 1, () => { this.editConfirmDelete = false; this.formError = undefined; this.view = "list"; });
+
+			let rightAct = "";
+			if (this.editingOriginalName) {
+				const delLbl = " Delete ";
+				const delFocused = actFocused && this.actionBtnIdx === 2;
+				rightAct = `${delFocused ? `${PALETTE.inverse}${PALETTE.danger}${PALETTE.bold}${delLbl}${PALETTE.reset}` : paint(delLbl, PALETTE.danger)} `;
+				this.hits.add(originX + Math.max(0, innerW - delLbl.length - 1), actY, delLbl.length, 1, () => { this.formField = "actions"; this.actionBtnIdx = 2; this.editConfirmDelete = true; });
+			}
+			out.push(fillRow(leftActs, rightAct, innerW));
 		}
 
-		const maxScroll = Math.max(0, rows.length - bodyH);
-		this.lastFormMaxScroll = maxScroll;
-		this.formScroll = maxScroll === 0 ? 0 : Math.max(0, Math.min(maxScroll, focusStart < this.formScroll ? focusStart : focusEnd >= this.formScroll + bodyH ? focusEnd - bodyH + 1 : this.formScroll));
-		const visEnd = this.formScroll + bodyH;
-		for (const h of deferred) {
-			const s = Math.max(h.rowStart, this.formScroll);
-			const e = Math.min(h.rowStart + h.rowSpan, visEnd);
-			const w = Math.min(h.width, originX + innerW - h.x);
-			if (e > s && w > 0) this.hits.add(h.x, originY + (s - this.formScroll), w, e - s, h.onClick);
-		}
-		const out = rows.slice(this.formScroll, visEnd);
-		while (out.length < bodyH) out.push("");
-		return out;
+		return out.slice(0, bodyH);
 	}
 
 	private renderSkillPreviewBox(item: PickerRowItem | undefined, allItems: readonly PickerRowItem[], originX: number, originY: number, width: number, height: number): string[] {
@@ -1182,62 +1268,46 @@ export class PresetsModalController {
 		if (this.skillsSortMode === "group" && this.selectedSkillGroup !== undefined) {
 			const grp = this.selectedSkillGroup;
 			syncKey(`group:${grp}`);
-			const grpItems = allItems.filter((it) => (it.group ?? "local") === grp);
-			const grpColor = grpItems[0]?.groupColor ?? resolveSkillGroupColor(grp);
+			const grpEntries = this.toPickerSkillEntries(allItems.filter((it) => (it.group ?? "local") === grp));
 			const collapsed = !this.pickerQuery.trim() && this.collapsedSkillGroups.has(grp);
-			const onN = grpItems.filter((it) => this.getSkillPickerState(it.id) === "on").length;
-			const visN = grpItems.filter((it) => this.getSkillPickerState(it.id) === "visible").length;
-			const countLbl = `(${grpItems.length} ${grpItems.length === 1 ? "skill" : "skills"})`;
-			const foldLbl = paint(collapsed ? `${g.caretRight} collapsed` : `${g.caretDown} expanded`, collapsed ? PALETTE.accent : PALETTE.inkMuted);
-			const lines = [
-				`  ${paint("●", grpColor, PALETTE.bold)} ${paint(grp, grpColor, PALETTE.bold)} ${paint(countLbl, PALETTE.inkMuted)}  ${foldLbl}`,
-				`  ${paint(`● ${onN} on (injected)`, PALETTE.success)} · ${paint(`${g.modelOff} ${visN} visible`, PALETTE.accent)} · ${paint(`○ ${grpItems.length - onN - visN} off`, PALETTE.inkMuted)}`,
-				`  ${paint("Space / ←→", PALETTE.ink, PALETTE.bold)} ${paint("fold", PALETTE.inkMuted)} · ` +
-					`${paint("^G", PALETTE.ink, PALETTE.bold)} ${paint("cycle group", PALETTE.inkMuted)} · ` +
-					`${paint("^E", PALETTE.ink, PALETTE.bold)} ${paint("fold all", PALETTE.inkMuted)}`,
-				paint("─".repeat(innerW), PALETTE.border),
-				...grpItems.map((it) => {
-					const st = this.getSkillPickerState(it.id);
-					const glyph = st === "on" ? paint("●", PALETTE.success, PALETTE.bold) : st === "visible" ? paint(g.modelOff, PALETTE.accent) : paint("○", PALETTE.inkMuted);
-					const desc = it.detail && it.detail !== "skill" ? `  ${paint(it.detail.replace(/\s+/g, " ").trim(), PALETTE.inkMuted)}` : "";
-					return `  ${glyph} ${paint(it.label, st === "on" ? PALETTE.ink : st === "visible" ? PALETTE.accent : PALETTE.inkMuted, ...(st === "on" ? [PALETTE.bold] : []))}${desc}`;
-				}),
-			];
+			const lines = renderSharedSkillGroupInspectorLines({ group: grp, entries: grpEntries, innerW });
 			clampScroll(lines.length);
 			return renderBoxPane({ title: `Skill Group · ${grp}`, rightLabel: collapsed ? "collapsed" : "expanded", width, height, focused, lines: lines.slice(this.skillPreviewScroll, this.skillPreviewScroll + viewportH) });
 		}
 
 		syncKey(item ? `${item.id}:${item.filePath ?? ""}:${item.content?.length ?? 0}` : "");
-		const lines: string[] = [];
+		let lines: string[] = [];
 		let modeRowIdx = -1;
 		const pillHits: Array<[number, number, PresetSkillState]> = [];
 		if (!item) {
-			lines.push(paint("  No matching skill selected.", PALETTE.inkMuted));
+			lines = [paint("  No matching skill selected.", PALETTE.inkMuted)];
 		} else {
 			const presetState = this.getSkillPickerState(item.id);
-			const st = item.state ?? "enabled";
-			const sess = st === "model-disabled" ? paint(`session: ${formatSkillStateLabel(st).toLowerCase()}`, PALETTE.inkMuted) : st === "disabled" ? paint("session: off", PALETTE.danger) : "";
-			const grp = item.group ?? "local";
-			const badges = [paint(`● ${grp}`, item.groupColor ?? resolveSkillGroupColor(grp), PALETTE.bold), sess].filter(Boolean).join("  ");
-			const header = `  ${paint(item.label, PALETTE.ink, PALETTE.bold)}  ${badges}`;
-			lines.push(...(visibleWidth(header) <= innerW ? [header] : [`  ${paint(item.label, PALETTE.ink, PALETTE.bold)}`, `  ${badges}`]));
 			let col = visibleWidth("  Preset  ");
-			const modes: Array<[PresetSkillState, string, string]> = [["off", " ○ Off ", PALETTE.inkMuted], ["visible", ` ${g.modelOff} Visible `, PALETTE.accent], ["on", innerW >= 50 ? " ● On (injected) " : " ● On ", PALETTE.success]];
-			modeRowIdx = lines.length;
-			lines.push(`  ${paint("Preset", PALETTE.inkMuted)}  ${modes.map(([ms, raw, color]) => {
+			const modes: Array<[PresetSkillState, string, string]> = [["off", " ○ Off ", PALETTE.inkMuted], ["visible", ` ${g.modelOff} Visible `, PALETTE.accent], ["on", " ● On ", PALETTE.success]];
+			const modeRow = `  ${paint("Preset", PALETTE.inkMuted)}  ${modes.map(([ms, raw, color]) => {
 				const w = visibleWidth(raw);
 				pillHits.push([col, w, ms]);
 				col += w + 1;
 				return pill(raw, presetState === ms, color);
-			}).join(" ")}`);
-			if (item.detail && item.detail !== "skill" && !item.isUnavailable) lines.push(...wrapPlain(item.detail, Math.max(12, innerW - 4)).map((dl) => `  ${paint(dl, PALETTE.inkMuted)}`));
-			if (item.filePath) lines.push(`  ${paint("Path ", PALETTE.inkMuted)}${paint(truncateToWidth(item.filePath, Math.max(10, innerW - 9), "…"), PALETTE.inkMuted)}`);
+			}).join(" ")}`;
+			const metaLines = [modeRow];
+			if (item.filePath) metaLines.push(`  ${paint("Path ", PALETTE.inkMuted)}${paint(truncateToWidth(item.filePath, Math.max(10, innerW - 9), "…"), PALETTE.inkMuted)}`);
 			const bodyText = item.content !== undefined
 				? normalizeLineEndings(item.content).replace(/^---\n[\s\S]*?\n---\n?/, "").trim() || normalizeLineEndings(item.content).trim()
 				: item.filePath ? readSkillMarkdownBody(item.filePath, this.getSkillContentCache()) : undefined;
-			lines.push(paint("─".repeat(innerW), PALETTE.border));
-			if (bodyText) lines.push(...this.getMarkdownRenderer().render(bodyText, innerW, 2));
-			else lines.push(paint(item.isUnavailable ? "  (Saved skill — not currently discovered)" : item.filePath ? "  (Could not read skill file)" : "  (No SKILL.md file path available)", PALETTE.inkMuted));
+			const headerProbe = `  ${paint(item.label, PALETTE.ink, PALETTE.bold)}  ${paint(item.group ?? "local", PALETTE.inkMuted)}`;
+			modeRowIdx = visibleWidth(headerProbe) <= innerW ? 1 : 2;
+			lines = renderSharedSkillDetailLines({
+				name: item.label,
+				group: item.group ?? "local",
+				description: item.detail && item.detail !== "skill" && !item.isUnavailable ? item.detail : undefined,
+				metaLines,
+				markdownBody: bodyText,
+				emptyBodyNote: item.isUnavailable ? "(Saved skill — not currently discovered)" : item.filePath ? "(Could not read skill file)" : "(No SKILL.md file path available)",
+				innerW,
+				markdown: this.getMarkdownRenderer(),
+			});
 		}
 		const maxScroll = clampScroll(lines.length);
 		if (item && modeRowIdx >= this.skillPreviewScroll && modeRowIdx < this.skillPreviewScroll + viewportH) {
@@ -1248,11 +1318,9 @@ export class PresetsModalController {
 			}
 		}
 		const pct = maxScroll > 0 ? `${Math.round((this.skillPreviewScroll / maxScroll) * 100)}%` : undefined;
-		const bottomMeta = focused ? (pct ? `Esc list · ${pct}` : "Esc list") : pct ? `Tab read · ${pct}` : undefined;
 		return renderBoxPane({
 			title: item ? `SKILL.md · ${item.label}` : "SKILL.md",
-			rightLabel: focused ? (width >= 58 ? "j/k · PgUp/Dn · Space" : "j/k · Space") : width >= 52 ? "PgUp/Dn · Tab" : "Tab",
-			bottomRight: bottomMeta ? paint(bottomMeta, focused ? PALETTE.accent : PALETTE.inkMuted) : undefined,
+			bottomRight: pct ? paint(pct, focused ? PALETTE.accent : PALETTE.inkMuted) : undefined,
 			width, height, focused,
 			lines: lines.slice(this.skillPreviewScroll, this.skillPreviewScroll + viewportH),
 		});
@@ -1264,16 +1332,30 @@ export class PresetsModalController {
 		const items = precomputed ?? this.getPickerRows();
 		const listFocused = !(compact && this.pickerFocus === "preview");
 		const rows: string[] = [];
-		const filterLeft = ` ${paint(g.promptChevron, listFocused ? PALETTE.accent : PALETTE.inkMuted, PALETTE.bold)} ` + renderInputText(this.pickerQuery, this.pickerKind === "model" ? "Search or type provider/model…" : "Search…", listFocused, this.cursorVisible);
-		const sortPill = isSkills ? (this.skillsSortMode === "group" ? "Group (^S)" : "A-Z (^S)") : "";
+		const sortModeLbl = this.skillsSortMode === "group" ? "Group" : "A-Z";
+		const sortPill = isSkills ? `[S] ${sortModeLbl}` : "";
+		const sortStyled = isSkills ? `${paint("[S]", PALETTE.inkMuted)} ${paint(sortModeLbl, PALETTE.ink)}` : "";
 		let onN = 0;
-		let visN = 0;
-		if (isSkills) for (const st of this.pickerSkillStates.values()) { if (st === "on") onN++; else if (st === "visible") visN++; }
-		const stats = skillStatsTokens(onN, visN, g.modelOff);
-		const countMeta = this.pickerKind === "model" ? `${items.length} ` : isSkills ? (stats.plain ? `${stats.plain} ` : `0/${items.length} `) : `${this.pickerSelected.size}/${items.length} `;
-		const filterRight = isSkills ? `${paint(countMeta, PALETTE.inkMuted)}${paint("· ", PALETTE.border)}${paint(sortPill, PALETTE.accent, PALETTE.bold)} ` : paint(countMeta, PALETTE.inkMuted);
-		rows.push(fillRow(filterLeft, filterRight, innerW), paint("─".repeat(innerW), PALETTE.border));
-		if (isSkills && sortPill) this.hits.add(originX + Math.max(0, innerW - sortPill.length - 1), originY, sortPill.length, 1, () => { this.pickerFocus = "list"; this.toggleSortMode(); });
+		if (isSkills) for (const st of this.pickerSkillStates.values()) { if (st === "on") onN++; }
+		const countMeta = this.pickerKind === "model" ? `${items.length} ` : isSkills ? `${onN}/${items.length} ` : `${this.pickerSelected.size}/${items.length} `;
+		const filterRight = isSkills ? `${paint(countMeta, PALETTE.inkMuted)}${paint("· ", PALETTE.border)}${sortStyled} ` : paint(countMeta, PALETTE.inkMuted);
+		const filterRow = isSkills
+			? renderSharedSkillFilterBar({ query: this.pickerQuery, focused: listFocused && this.pickerFilterMode, cursorVisible: this.cursorVisible, rightStyled: filterRight, width: innerW })
+			: renderSearchBarRow({
+				query: this.pickerQuery,
+				placeholder: this.pickerKind === "model" ? "Search or type provider/model…" : "Search…",
+				width: innerW,
+				rightStyled: filterRight,
+				focused: listFocused,
+				cursorVisible: this.cursorVisible,
+				prefixBold: listFocused,
+			});
+		rows.push(filterRow, paint("─".repeat(innerW), PALETTE.border));
+		if (isSkills) {
+			const sortX = originX + Math.max(0, innerW - sortPill.length - 1);
+			this.hits.add(originX, originY, Math.max(1, sortX - originX), 1, () => { this.pickerFocus = "list"; this.pickerFilterMode = true; });
+			if (sortPill) this.hits.add(sortX, originY, sortPill.length, 1, () => { this.pickerFocus = "list"; this.pickerFilterMode = false; this.toggleSortMode(); });
+		}
 
 		const footerH = this.pickerKind === "model" ? 0 : 2;
 		const listH = Math.max(2, bodyH - rows.length - footerH);
@@ -1285,9 +1367,9 @@ export class PresetsModalController {
 			while (rows.length < bodyH - footerH) rows.push("");
 			rows.push(paint("─".repeat(innerW), PALETTE.border));
 			const footerY = originY + rows.length;
-			const applyBtn = "Apply (Enter)";
-			const backBtn = compact && innerW < 42 ? "Esc" : "Cancel (Esc)";
-			const hint = isSkills ? (compact && innerW < 38 ? "←→ · ^G · ^E " : compact && innerW < 46 ? "←→ fold · ^G grp · ^E " : "Space cycle · ←→ fold · ^G grp · ^E all ") : "Space toggle · ^A all ";
+			const applyBtn = isSkills ? (innerW < 42 ? "[^S] Apply" : "[Ctrl+S] Apply") : "Apply";
+			const backBtn = "Cancel";
+			const hint = isSkills ? (compact && innerW < 42 ? "[A]·[C] " : "[A]ll · [C] fold ") : "[^A] all ";
 			rows.push(fillRow(` ${paint(applyBtn, PALETTE.success, PALETTE.bold)}${paint(" · ", PALETTE.border)}${paint(backBtn, PALETTE.inkMuted)}`, paint(hint, PALETTE.inkMuted), innerW));
 			this.hits.add(originX + 1, footerY, applyBtn.length, 1, () => this.commitPicker());
 			this.hits.add(originX + 1 + applyBtn.length + 3, footerY, backBtn.length, 1, () => { this.view = "form"; });
@@ -1302,88 +1384,72 @@ export class PresetsModalController {
 		this.pickerCursor = clampIndex(this.pickerCursor, items.length);
 		const resolved = this.resolveSkillCursorDisplayIdx(items, displayRows);
 		this.selectedSkillGroup = resolved.selectedGroup;
-		const cIdx = resolved.cursorDisplayIdx;
-		this.pickerScroll = cIdx < this.pickerScroll && resolved.selectedGroup === undefined && cIdx > 0 && displayRows[cIdx - 1]?.kind === "header"
-			? cIdx - 1
-			: ensureScrollVisible(cIdx, this.pickerScroll, listH, displayRows.length);
-		const isAlpha = this.skillsSortMode === "alpha";
+		this.pickerScroll = computeSharedSkillScroll(displayRows, resolved.cursorDisplayIdx, resolved.selectedGroup, this.pickerScroll, listH);
 		for (let i = 0; i < Math.min(listH, displayRows.length - this.pickerScroll); i++) {
 			const row = displayRows[this.pickerScroll + i]!;
 			const rowY = originY + rows.length;
 			if (row.kind === "header") {
-				const total = row.itemIds.length;
-				const caret = row.collapsed ? g.caretRight : g.caretDown;
 				const selHdr = resolved.selectedGroup === row.group;
-				const stats = skillStatsTokens(row.onCount, row.visibleCount, g.modelOff);
-				const ratio = innerW >= 24 && total > 0 ? (stats.plain ? `${stats.plain} ` : `0/${total} `) : "";
-				const left = selHdr && listFocused
-					? ` ${caret} ● ${row.group} (${total})`
-					: ` ${paint(caret, row.collapsed || selHdr ? PALETTE.accent : PALETTE.inkMuted)} ${paint("●", row.color, PALETTE.bold)} ${paint(row.group, selHdr ? PALETTE.accent : row.color, PALETTE.bold)} ${paint(`(${total})`, PALETTE.inkMuted)}`;
-				const right = ratio ? (selHdr && listFocused ? ratio : stats.styled ? `${stats.styled} ` : paint(ratio, PALETTE.inkMuted)) : "";
-				const line = right ? fillRow(left, right, innerW) : padRight(truncateToWidth(left, innerW, "…"), innerW);
-				rows.push(selHdr && listFocused ? paintSelectedRow(line) : line);
+				rows.push(
+					renderSharedSkillGroupHeaderRow({
+						group: row.group,
+						count: row.count,
+						enabledCount: row.enabledCount,
+						collapsed: row.collapsed,
+						selected: selHdr,
+						focused: listFocused,
+						width: innerW,
+					}),
+				);
 				this.hits.add(originX, rowY, innerW, 1, () => { this.pickerFocus = "list"; this.pickerCursor = row.firstItemIdx; this.toggleSkillGroupCollapse(row.group, true); });
 				continue;
 			}
-			const { item, itemIdx } = row;
+			const { entry, itemIdx } = row;
 			const isSel = resolved.selectedGroup === undefined && itemIdx === this.pickerCursor;
-			const st = this.getSkillPickerState(item.id);
-			const glyph = st === "on" ? "●" : st === "visible" ? g.modelOff : "○";
-			const grp = item.group ?? "local";
-			const grpColor = item.groupColor ?? resolveSkillGroupColor(grp);
-			const badge = st === "on" ? "on" : st === "visible" ? "vis" : "";
-			const hasDetail = item.detail && item.detail !== "skill";
-			const detail = badge && hasDetail ? `${badge} · ${item.detail}` : badge || (hasDetail ? item.detail : "");
-			const indent = isAlpha ? " " : "   ";
-			const selRow = isSel && listFocused;
-			const gCol = st === "on" ? PALETTE.success : st === "visible" ? PALETTE.accent : PALETTE.inkMuted;
-			const lCol = isSel ? PALETTE.accent : item.isUnavailable ? PALETTE.inkMuted : PALETTE.ink;
-			const gStyled = st === "on" ? paint(glyph, gCol, PALETTE.bold) : paint(glyph, gCol);
-			const lStyled = isSel || st === "on" ? paint(item.label, lCol, PALETTE.bold) : paint(item.label, lCol);
-			const left = selRow
-				? `${indent}${glyph} ${isAlpha ? "▪ " : ""}${item.label}`
-				: `${indent}${gStyled} ${isAlpha ? `${paint("▪", grpColor)} ` : ""}${lStyled}`;
-			const budget = Math.max(8, innerW - visibleWidth(left) - 3);
-			let right = "";
-			if (selRow) {
-				const rl = compact ? (isAlpha ? (badge ? `${badge} · ${grp}` : grp) : badge) : isAlpha ? `${grp}${detail ? ` · ${detail}` : ""}` : detail;
-				right = rl ? `${truncateToWidth(rl, budget, "…")} ` : "";
-			} else if (compact) {
-				right = isAlpha && budget >= grp.length + 1 ? `${paint(grp, grpColor)} ` : badge && budget >= badge.length + 1 ? paint(`${badge} `, st === "on" ? PALETTE.success : PALETTE.accent) : "";
-			} else if (isAlpha && budget >= grp.length + 2) {
-				const rem = budget - grp.length - 3;
-				right = `${detail && rem >= 8 ? paint(`${truncateToWidth(detail, rem, "…")} · `, PALETTE.inkMuted) : ""}${paint(grp, grpColor)} `;
-			} else if (detail) {
-				right = paint(`${truncateToWidth(detail, budget, "…")} `, PALETTE.inkMuted);
-			}
-			const line = fillRow(left, right, innerW);
-			rows.push(selRow ? paintSelectedRow(line) : line);
-			this.hits.add(originX, rowY, innerW, 1, () => { this.pickerFocus = "list"; this.selectedSkillGroup = undefined; this.pickerCursor = itemIdx; this.cycleSkillPickerState(item.id); });
+			const { line } = renderSharedSkillItemRow({
+				entry,
+				sortMode: this.skillsSortMode,
+				selected: isSel,
+				focused: listFocused,
+				width: innerW,
+				showAlphaGroup: true,
+				inlineDetail: !compact ? entry.description : undefined,
+			});
+			rows.push(line);
+			this.hits.add(originX, rowY, innerW, 1, () => { this.pickerFocus = "list"; this.selectedSkillGroup = undefined; this.pickerCursor = itemIdx; this.cycleSkillPickerState(entry.id); });
 		}
 	}
 
 	private renderSimplePickerRows(rows: string[], items: readonly PickerRowItem[], innerW: number, listH: number, originX: number, originY: number): void {
 		const isModel = this.pickerKind === "model";
-		this.pickerCursor = clampIndex(this.pickerCursor, items.length);
-		this.pickerScroll = ensureScrollVisible(this.pickerCursor, this.pickerScroll, listH, items.length);
-		for (let i = 0; i < Math.min(listH, items.length - this.pickerScroll); i++) {
-			const idx = this.pickerScroll + i;
-			const item = items[idx]!;
-			const isSel = idx === this.pickerCursor;
-			const checked = isModel ? item.id === this.draft.model : this.pickerSelected.has(item.id);
-			const mark = isModel ? (checked ? "(*)" : "( )") : checked ? "[x]" : "[ ]";
-			const left = isSel
-				? `  ${mark} ${item.label}`
-				: `  ${checked ? paint(mark, PALETTE.success, PALETTE.bold) : paint(mark, PALETTE.inkMuted)} ${paint(item.label, item.isCustom ? PALETTE.accent : item.isUnavailable ? PALETTE.inkMuted : PALETTE.ink, ...(item.isCustom ? [PALETTE.bold] : []))}`;
-			const rightRaw = item.detail ? `${truncateToWidth(item.detail, Math.max(8, innerW - visibleWidth(left) - 3), "…")} ` : "";
-			const line = fillRow(left, isSel ? rightRaw : rightRaw ? paint(rightRaw, PALETTE.inkMuted) : "", innerW);
-			this.hits.add(originX, originY + rows.length, innerW, 1, () => {
-				this.pickerCursor = idx;
-				if (isModel) { this.applyModelToDraft(item.id); this.view = "form"; this.formField = "thinking"; }
-				else this.pickerSelected.has(item.id) ? this.pickerSelected.delete(item.id) : this.pickerSelected.add(item.id);
-			});
-			rows.push(isSel ? paintSelectedRow(line) : line);
-		}
+		const baseY = originY + rows.length;
+		const listRes = renderScrollablePickerList({
+			items,
+			selectedIndex: this.pickerCursor,
+			scrollOffset: this.pickerScroll,
+			maxRows: listH,
+			width: innerW,
+			formatRow: (item, isSel, _idx, w) => {
+				const checked = isModel ? item.id === this.draft.model : this.pickerSelected.has(item.id);
+				const mark = isModel ? (checked ? "(*)" : "( )") : checked ? "[x]" : "[ ]";
+				const left = isSel
+					? `  ${mark} ${item.label}`
+					: `  ${checked ? paint(mark, PALETTE.success, PALETTE.bold) : paint(mark, PALETTE.inkMuted)} ${paint(item.label, item.isCustom ? PALETTE.accent : item.isUnavailable ? PALETTE.inkMuted : PALETTE.ink, ...(item.isCustom ? [PALETTE.bold] : []))}`;
+				const rightRaw = item.detail ? `${truncateToWidth(item.detail, Math.max(8, w - visibleWidth(left) - 3), "…")} ` : "";
+				const line = fillRow(left, isSel ? rightRaw : rightRaw ? paint(rightRaw, PALETTE.inkMuted) : "", w);
+				return isSel ? paintSelectedRow(line) : line;
+			},
+			onVisibleRow: (item, idx, rowOffset) => {
+				this.hits.add(originX, baseY + rowOffset, innerW, 1, () => {
+					this.pickerCursor = idx;
+					if (isModel) { this.applyModelToDraft(item.id); this.view = "form"; this.formField = "thinking"; }
+					else this.pickerSelected.has(item.id) ? this.pickerSelected.delete(item.id) : this.pickerSelected.add(item.id);
+				});
+			},
+		});
+		this.pickerCursor = listRes.selectedIndex;
+		this.pickerScroll = listRes.scrollOffset;
+		rows.push(...listRes.lines);
 	}
 }
 

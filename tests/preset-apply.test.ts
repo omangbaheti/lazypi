@@ -211,7 +211,7 @@ test("renderApplyPresetConfirmBox renders diffs, cache warning, keybindings, zer
 		assert.equal(line.includes("48;2;"), false, "must not contain forced RGB background"); assert.equal(line.includes("48;5;"), false, "must not contain forced 256-color background");
 	}
 	const plain = lines.map(stripAnsi).join("\n");
-	for (const pattern of [/Apply Preset @reviewer/, /CACHE BUST/, /model:/, /thinking:/, /tools:/, /\[Enter\] Apply · \[r\] Revert · \[Esc\] Cancel/]) {
+	for (const pattern of [/Apply Preset @reviewer/, /CACHE BUST/, /model:/, /thinking:/, /tools:/, /\[y\] Apply · \[n\] Cancel · \[R\]evert/]) {
 		assert.match(plain, pattern);
 	}
 
@@ -270,7 +270,7 @@ test("PresetsModalController.open('--apply') opens apply confirmation on Enter a
 		modal.open("--apply");
 		const listView = renderModal();
 		assert.match(listView, /Apply Preset/);
-		assert.match(listView, /Apply \(Enter\)/);
+		assert.match(listView, /\[A\]pply · \[E\]dit/);
 
 		modal.handleInput("\r");
 		const confirmView = renderModal();
@@ -281,7 +281,7 @@ test("PresetsModalController.open('--apply') opens apply confirmation on Enter a
 
 		modal.open("");
 		const editListView = renderModal();
-		assert.match(editListView, /Edit \(Enter\)/);
+		assert.match(editListView, /\[E\]dit · \[D\]elete/);
 	});
 });
 
