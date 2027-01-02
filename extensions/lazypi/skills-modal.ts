@@ -1,5 +1,4 @@
 import {
-	compositeTuiLine,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
@@ -28,10 +27,14 @@ import {
 } from "./skills-cli.ts";
 import {
 	HitRegistry,
+	blitBoxIntoScreen,
 	clampIndex,
 	createTextFieldState,
 	ensureScrollVisible,
 	handleTextFieldKey,
+	renderCollapsibleGroupRow,
+	renderFloatingConfirmBox,
+	renderInlineConfirmRow,
 	type TextFieldState,
 } from "./ui-kit.ts";
 
@@ -113,7 +116,7 @@ type SkillsModalHitAction =
 	| { type: "select_add_row"; index: number }
 	| { type: "install_repo_btn"; source: string }
 	| { type: "select_lock_row"; index: number }
-	| { type: "action"; action: "check" | "update_all" | "restore" | "reload" | "confirm_yes" | "confirm_no" };
+	| { type: "action"; action: "check" | "update_all" | "restore" | "reload" | "confirm_yes" | "confirm_no" | "confirm_install_yes" | "confirm_install_no" };
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -151,6 +154,7 @@ export class SkillsModalController {
 	private lockCursor = 0;
 	private lockScroll = 0;
 	private confirmRemove?: { label: string; names: string[] };
+	private confirmInstall?: { source: string; skills?: string[]; label: string; detail: string };
 
 	private busyLabel?: string;
 	private activeAbort?: AbortController;
@@ -190,6 +194,7 @@ export class SkillsModalController {
 		this.openState = true;
 		if (options?.scope) this.scope = options.scope;
 		this.confirmRemove = undefined;
+		this.confirmInstall = undefined;
 		this.banner = undefined;
 		this.refreshLockfile();
 
@@ -230,6 +235,7 @@ export class SkillsModalController {
 		this.cancelBusy();
 		this.openState = false;
 		this.confirmRemove = undefined;
+		this.confirmInstall = undefined;
 		this.hits.clear();
 	}
 
@@ -242,6 +248,7 @@ export class SkillsModalController {
 		this.collapsedAddRepos.clear();
 		this.addCursor = 0;
 		this.addScroll = 0;
+		this.confirmInstall = undefined;
 	}
 
 	private cancelBusy(): void {
@@ -567,16 +574,24 @@ export class SkillsModalController {
 		}
 	}
 
-	private async runInstallFromAdd(): Promise<void> {
+	private openInstallConfirm(row: AddTreeRow): void {
 		if (this.busyLabel) return;
-		const rows = this.buildAddTreeRows();
-		if (rows.length === 0) return;
-		const cur = rows[clampIndex(this.addCursor, rows.length)]!;
-		if (cur.kind === "repo") {
-			await this.executeAdd(cur.source);
-			return;
+		if (row.kind === "repo") {
+			const countDesc = row.loadedFullRepo ? `all ${row.skillCount} skill${row.skillCount === 1 ? "" : "s"}` : "all skills";
+			this.confirmInstall = {
+				source: row.source,
+				label: row.source,
+				detail: `Install ${countDesc} from ${row.source}`,
+			};
+		} else {
+			this.confirmInstall = {
+				source: row.source,
+				skills: [row.name],
+				label: row.name,
+				detail: `Install "${row.name}" from ${row.source}`,
+			};
 		}
-		await this.executeAdd(cur.source, [cur.name]);
+		this.deps.onRequestRender();
 	}
 
 	private async executeAdd(source: string, skills?: string[]): Promise<void> {
@@ -749,6 +764,26 @@ export class SkillsModalController {
 			return;
 		}
 
+		if (this.confirmInstall) {
+			const ch = extractPrintableInput(data);
+			if (ch === "y" || ch === "Y" || matchesKey(data, "enter")) {
+				const pending = this.confirmInstall;
+				this.confirmInstall = undefined;
+				void this.executeAdd(pending.source, pending.skills);
+				return;
+			}
+			if (ch === "n" || ch === "N" || matchesKey(data, "escape")) {
+				this.confirmInstall = undefined;
+				this.deps.onRequestRender();
+				return;
+			}
+			if (ch === "t" || matchesKey(data, "ctrl+t")) {
+				this.toggleScope();
+				return;
+			}
+			return;
+		}
+
 		if (this.confirmRemove) {
 			const ch = extractPrintableInput(data);
 			if (ch === "y" || ch === "Y" || matchesKey(data, "enter")) {
@@ -864,11 +899,37 @@ export class SkillsModalController {
 			this.deps.onRequestRender();
 			return;
 		}
+		if (matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) {
+			if (count > 0) this.addCursor = clampIndex(this.addCursor + 6, count);
+			this.deps.onRequestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) {
+			if (count > 0) this.addCursor = clampIndex(this.addCursor - 6, count);
+			this.deps.onRequestRender();
+			return;
+		}
 
 		const cur = count > 0 ? rows[clampIndex(this.addCursor, count)] : undefined;
 		if (!cur) return;
 
-		if (matchesKey(data, "tab")) {
+		if (matchesKey(data, "left") || ch === "h") {
+			if (!this.collapsedAddRepos.has(cur.source)) {
+				this.collapsedAddRepos.add(cur.source);
+				const parentIdx = rows.findIndex((r) => r.kind === "repo" && r.source === cur.source);
+				if (parentIdx >= 0) this.addCursor = parentIdx;
+				this.deps.onRequestRender();
+			}
+			return;
+		}
+		if (matchesKey(data, "right") || ch === "l") {
+			if (this.collapsedAddRepos.has(cur.source)) {
+				this.collapsedAddRepos.delete(cur.source);
+				this.deps.onRequestRender();
+			}
+			return;
+		}
+		if (matchesKey(data, "tab") || ((ch === " " || matchesKey(data, "space")) && cur.kind === "repo")) {
 			if (this.collapsedAddRepos.has(cur.source)) {
 				this.collapsedAddRepos.delete(cur.source);
 			} else {
@@ -894,7 +955,7 @@ export class SkillsModalController {
 
 
 		if (matchesKey(data, "enter")) {
-			void this.runInstallFromAdd();
+			this.openInstallConfirm(cur);
 		}
 	}
 
@@ -941,6 +1002,16 @@ export class SkillsModalController {
 			this.deps.onRequestRender();
 			return;
 		}
+		if (matchesKey(data, "ctrl+d") || matchesKey(data, "pageDown")) {
+			if (rows.length > 0) this.lockCursor = clampIndex(this.lockCursor + 6, rows.length);
+			this.deps.onRequestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+u") || matchesKey(data, "pageUp")) {
+			if (rows.length > 0) this.lockCursor = clampIndex(this.lockCursor - 6, rows.length);
+			this.deps.onRequestRender();
+			return;
+		}
 		if (ch === "c") {
 			void this.runCheck();
 			return;
@@ -969,6 +1040,22 @@ export class SkillsModalController {
 		const cur = rows[clampIndex(this.lockCursor, rows.length)];
 		if (!cur) return;
 
+		if (matchesKey(data, "left") || ch === "h") {
+			if (!this.collapsedLockRepos.has(cur.source)) {
+				this.collapsedLockRepos.add(cur.source);
+				const parentIdx = rows.findIndex((r) => r.kind === "repo" && r.source === cur.source);
+				if (parentIdx >= 0) this.lockCursor = parentIdx;
+				this.deps.onRequestRender();
+			}
+			return;
+		}
+		if (matchesKey(data, "right") || ch === "l") {
+			if (this.collapsedLockRepos.has(cur.source)) {
+				this.collapsedLockRepos.delete(cur.source);
+				this.deps.onRequestRender();
+			}
+			return;
+		}
 		if (matchesKey(data, "tab") || ((ch === " " || matchesKey(data, "space") || matchesKey(data, "enter")) && cur.kind === "repo")) {
 			if (this.collapsedLockRepos.has(cur.source)) {
 				this.collapsedLockRepos.delete(cur.source);
@@ -999,7 +1086,7 @@ export class SkillsModalController {
 			void this.runUpdate([cur.row.name]);
 			return;
 		}
-		if (ch === "d" || ch === "x") {
+		if (ch === "d" || ch === "x" || matchesKey(data, "delete")) {
 			if (cur.kind === "repo") {
 				const names = cur.skills.map((s) => s.name);
 				if (names.length > 0) {
@@ -1057,7 +1144,12 @@ export class SkillsModalController {
 				return { handled: true, render: true };
 			}
 			if (hit.type === "install_repo_btn") {
-				void this.executeAdd(hit.source);
+				const match = this.buildAddTreeRows().find((r): r is Extract<AddTreeRow, { kind: "repo" }> => r.kind === "repo" && r.source === hit.source);
+				if (match) this.openInstallConfirm(match);
+				else {
+					this.confirmInstall = { source: hit.source, label: hit.source, detail: `Install all skills from ${hit.source}` };
+					this.deps.onRequestRender();
+				}
 				return { handled: true, render: true };
 			}
 			if (hit.type === "select_add_row") {
@@ -1093,6 +1185,12 @@ export class SkillsModalController {
 				else if (hit.action === "reload" && this.deps.onReloadSession) {
 					this.close();
 					this.deps.onReloadSession();
+				} else if (hit.action === "confirm_install_yes" && this.confirmInstall) {
+					const pending = this.confirmInstall;
+					this.confirmInstall = undefined;
+					void this.executeAdd(pending.source, pending.skills);
+				} else if (hit.action === "confirm_install_no") {
+					this.confirmInstall = undefined;
 				} else if (hit.action === "confirm_yes" && this.confirmRemove) {
 					void this.runRemove(this.confirmRemove.names);
 				} else if (hit.action === "confirm_no") {
@@ -1155,7 +1253,9 @@ export class SkillsModalController {
 					: ` ${paint("Search results", PALETTE.ink, PALETTE.bold)} ${paint(`(${repoCount} repo${repoCount === 1 ? "" : "s"})`, PALETTE.inkMuted)}`;
 			body.push(truncateToWidth(leftSub, innerW));
 
-			const detailRows = 2;
+			const curAdd = rows.length > 0 ? rows[clampIndex(this.addCursor, rows.length)] : undefined;
+			const showAddDetail = curAdd?.kind === "skill";
+			const detailRows = showAddDetail ? 2 : 1;
 			const listBudget = Math.max(3, innerH - body.length - detailRows - footerRows);
 
 			if (rows.length === 0) {
@@ -1176,7 +1276,6 @@ export class SkillsModalController {
 					const isSel = this.focusArea === "tree" && idx === this.addCursor;
 
 					if (row.kind === "repo") {
-						const caret = row.collapsed ? "▸" : "▾";
 						const countTxt = row.loadedFullRepo ? `(${row.skillCount})` : `(${row.skillCount}+)`;
 						const installChipPlain = "[+ repo]";
 						const statusParts: string[] = [];
@@ -1184,17 +1283,20 @@ export class SkillsModalController {
 						else if (row.topInstalls) statusParts.push(row.topInstalls);
 						statusParts.push(installChipPlain);
 						const rightPlain = `${statusParts.join(" · ")} `;
-
-						if (isSel) {
-							body.push(paintSelectedRow(fillRow(` ${caret} ${row.source} ${countTxt}`, rightPlain, innerW)));
-						} else {
-							const left = ` ${paint(caret, PALETTE.inkMuted)} ${paint(row.source, PALETTE.ink, PALETTE.bold)} ${paint(countTxt, PALETTE.inkMuted)}`;
-							const rightMeta = statusParts.slice(0, -1).join(" · ");
-							const rightStyled = rightMeta
-								? `${paint(rightMeta, PALETTE.inkMuted)} ${paint("·", PALETTE.border)} ${paint(installChipPlain, PALETTE.focus)} `
-								: `${paint(installChipPlain, PALETTE.focus)} `;
-							body.push(fillRow(left, rightStyled, innerW));
-						}
+						const rightMeta = statusParts.slice(0, -1).join(" · ");
+						const rightStyled = rightMeta
+							? `${paint(rightMeta, PALETTE.inkMuted)} ${paint("·", PALETTE.border)} ${paint(installChipPlain, PALETTE.focus)} `
+							: `${paint(installChipPlain, PALETTE.focus)} `;
+						body.push(renderCollapsibleGroupRow({
+							label: row.source,
+							countText: countTxt,
+							collapsed: row.collapsed,
+							selected: isSel,
+							labelBold: true,
+							rightPlain,
+							rightStyled,
+							width: innerW,
+						}));
 						this.hits.add(startX + 1, rowY, Math.max(1, innerW - installChipPlain.length - 2), 1, { type: "select_add_row", index: idx });
 						this.hits.add(startX + 1 + Math.max(0, innerW - installChipPlain.length - 1), rowY, installChipPlain.length + 1, 1, { type: "install_repo_btn", source: row.source });
 					} else {
@@ -1214,29 +1316,23 @@ export class SkillsModalController {
 			}
 
 			body.push(paint("─".repeat(innerW), PALETTE.border));
-			const cur = rows[this.addCursor];
-			let detailLine = "";
-			if (cur?.kind === "repo") {
-				const repoMeta = `${cur.skillCount}${cur.loadedFullRepo ? "" : "+"} skill${cur.skillCount === 1 ? "" : "s"}${cur.installedCount > 0 ? ` · ${cur.installedCount} installed` : ""}`;
-				detailLine = ` ${paint(cur.source, PALETTE.ink, PALETTE.bold)} ${paint("·", PALETTE.border)} ${paint(repoMeta, PALETTE.inkMuted)}`;
-			} else if (cur?.kind === "skill") {
-				detailLine = ` ${paint(cur.spec, PALETTE.ink)} ${paint(cur.description || cur.url || "", PALETTE.inkMuted)}`;
+			if (showAddDetail && curAdd?.kind === "skill") {
+				const detailLine = ` ${paint(curAdd.spec, PALETTE.ink)} ${paint(curAdd.description || curAdd.url || "", PALETTE.inkMuted)}`;
+				body.push(truncateToWidth(detailLine, innerW));
 			}
-			body.push(truncateToWidth(detailLine, innerW));
 		} else {
 			const lockPathDisplay = snap ? (this.scope === "user" ? "~/skills-lock.json" : snap.lockfilePath) : "skills-lock.json";
 			const missingCount = snap ? snap.entries.filter((e) => !e.installed).length : 0;
 			const metaRight =
 				missingCount > 0
-					? paint(`${missingCount} missing · r restore `, PALETTE.accent)
-					: this.focusArea === "input"
-						? paint(`${lockCount} locked · ↓ manage `, PALETTE.inkMuted)
-						: paint(`${lockCount} locked `, PALETTE.inkMuted);
+					? paint(`${missingCount} missing · [r] restore `, PALETTE.accent)
+					: paint(`${lockCount} locked `, PALETTE.inkMuted);
 			body.push(fillRow(` ${paint("Lockfile", PALETTE.ink, PALETTE.bold)} ${paint(lockPathDisplay, PALETTE.inkMuted)}`, metaRight, innerW));
 
 			const rows = this.buildLockTreeRows();
 			const curLock = this.focusArea === "tree" ? rows[clampIndex(this.lockCursor, rows.length)] : undefined;
-			const detailRows = curLock ? 2 : 1;
+			const showLockDetail = curLock?.kind === "skill";
+			const detailRows = showLockDetail ? 2 : 1;
 			const listBudget = Math.max(3, innerH - body.length - detailRows - footerRows);
 
 			if (rows.length === 0) {
@@ -1267,20 +1363,22 @@ export class SkillsModalController {
 					const isSel = this.focusArea === "tree" && idx === this.lockCursor;
 
 					if (row.kind === "repo") {
-						const caret = row.collapsed ? "▸" : "▾";
 						const statusSummary =
 							row.updateCount > 0
 								? `${row.updateCount} update${row.updateCount === 1 ? "" : "s"} `
 								: row.missingCount > 0
 									? `${row.missingCount} missing `
 									: `${row.installedCount}/${row.skillCount} `;
-						if (isSel) {
-							body.push(paintSelectedRow(fillRow(` ${caret} ${row.source} (${row.skillCount})`, statusSummary, innerW)));
-						} else {
-							const left = ` ${paint(caret, PALETTE.inkMuted)} ${paint(row.source, PALETTE.ink, PALETTE.bold)} ${paint(`(${row.skillCount})`, PALETTE.inkMuted)}`;
-							const rightColor = row.updateCount > 0 || row.missingCount > 0 ? PALETTE.accent : PALETTE.inkMuted;
-							body.push(fillRow(left, paint(statusSummary, rightColor), innerW));
-						}
+						body.push(renderCollapsibleGroupRow({
+							label: row.source,
+							countText: `(${row.skillCount})`,
+							collapsed: row.collapsed,
+							selected: isSel,
+							labelBold: true,
+							rightPlain: statusSummary,
+							rightColor: row.updateCount > 0 || row.missingCount > 0 ? PALETTE.accent : PALETTE.inkMuted,
+							width: innerW,
+						}));
 						this.hits.add(startX + 1, rowY, innerW, 1, { type: "select_lock_row", index: idx });
 					} else {
 						const branch = row.isLastInRepo ? "└─" : "├─";
@@ -1316,31 +1414,31 @@ export class SkillsModalController {
 			}
 
 			body.push(paint("─".repeat(innerW), PALETTE.border));
-			if (curLock) {
-				const detail =
-					curLock.kind === "repo"
-						? ` ${paint(curLock.source, PALETTE.ink, PALETTE.bold)} ${paint("·", PALETTE.border)} ${paint(`${curLock.installedCount}/${curLock.skillCount} installed`, PALETTE.inkMuted)}`
-						: ` ${paint(curLock.row.name, PALETTE.ink, PALETTE.bold)} ${paint("·", PALETTE.border)} ${paint(curLock.row.source, PALETTE.inkMuted)}${curLock.row.commit ? paint(` @ ${curLock.row.commit.slice(0, 10)}`, PALETTE.inkMuted) : ""}`;
+			if (showLockDetail && curLock?.kind === "skill") {
+				const detail = ` ${paint(curLock.row.name, PALETTE.ink, PALETTE.bold)} ${paint("·", PALETTE.border)} ${paint(curLock.row.source, PALETTE.inkMuted)}${curLock.row.commit ? paint(` @ ${curLock.row.commit.slice(0, 10)}`, PALETTE.inkMuted) : ""}`;
 				body.push(truncateToWidth(detail, innerW));
 			}
 		}
 
 		if (this.confirmRemove) {
 			const confirmY = startY + 1 + body.length;
-			const promptTxt = ` ${paint(`Remove ${this.confirmRemove.label} from ${scopeLabel}?`, PALETTE.danger, PALETTE.bold)}`;
-			const yesBtn = "[y] Remove";
-			const noBtn = "[n] Cancel";
-			const rightBtns = `${paint(yesBtn, PALETTE.danger, PALETTE.bold)}  ${paint(noBtn, PALETTE.inkMuted)} `;
-			body.push(fillRow(promptTxt, rightBtns, innerW));
-			const rightW = visibleWidth(rightBtns);
-			this.hits.add(startX + 1 + Math.max(0, innerW - rightW), confirmY, yesBtn.length, 1, { type: "action", action: "confirm_yes" });
-			this.hits.add(startX + 1 + Math.max(0, innerW - noBtn.length - 1), confirmY, noBtn.length, 1, { type: "action", action: "confirm_no" });
+			const confirmRow = renderInlineConfirmRow({
+				prompt: `Remove ${this.confirmRemove.label} from ${scopeLabel}?`,
+				yesLabel: "[y] Remove",
+				noLabel: "[n] Cancel",
+				width: innerW,
+				originX: startX + 1,
+				align: "right",
+			});
+			body.push(confirmRow.line);
+			this.hits.add(confirmRow.yesHit.x, confirmY, confirmRow.yesHit.width, 1, { type: "action", action: "confirm_yes" });
+			this.hits.add(confirmRow.noHit.x, confirmY, confirmRow.noHit.width, 1, { type: "action", action: "confirm_no" });
 		} else if (this.busyLabel) {
 			const spin = SPINNER_FRAMES[this.spinnerFrame] ?? "⠋";
-			body.push(fillRow(` ${paint(spin, PALETTE.focus)} ${paint(this.busyLabel, PALETTE.ink)}`, paint("Esc cancel ", PALETTE.inkMuted), innerW));
+			body.push(fillRow(` ${paint(spin, PALETTE.focus)} ${paint(this.busyLabel, PALETTE.ink)}`, paint("[Esc] cancel ", PALETTE.inkMuted), innerW));
 		} else if (this.banner) {
 			const color = this.banner.kind === "error" ? PALETTE.danger : this.banner.kind === "success" ? PALETTE.success : PALETTE.inkMuted;
-			const right = this.needsReloadHint && this.deps.onReloadSession ? paint("R reload Pi ", PALETTE.focus) : "";
+			const right = this.needsReloadHint && this.deps.onReloadSession ? paint("[R] reload Pi ", PALETTE.focus) : "";
 			const bannerY = startY + 1 + body.length;
 			body.push(fillRow(` ${paint(this.banner.text, color)}`, right, innerW));
 			if (right) {
@@ -1351,10 +1449,10 @@ export class SkillsModalController {
 
 		const footerText =
 			this.focusArea === "input"
-				? "Enter search/inspect · ↓ lockfile · ^T scope · Esc clear/close"
+				? "[^T] scope"
 				: isSearchView
-					? "j/k move · Tab fold · Enter install · ^T scope · / edit · Esc lockfile"
-					: "j/k move · Tab fold · c check · u update · U all · r restore · x remove · t scope · / search";
+					? "[^T] scope · [/] edit"
+					: "[c] check · [u] update · [U] all · [r] restore · [x] remove · [t] scope · [/] search";
 		body.push(truncateToWidth(` ${paint(footerText, PALETTE.inkMuted)}`, innerW));
 
 		const title = "Skills Manager";
@@ -1364,15 +1462,38 @@ export class SkillsModalController {
 			rightLabel: rightLbl,
 			width: modalW,
 			height: modalH,
-			focused: true,
+			focused: !this.confirmInstall,
 			lines: body.map((line) => padRight(truncateToWidth(line, innerW), innerW)),
 		});
 
-		for (let i = 0; i < box.length; i++) {
-			const y = startY + i;
-			if (y >= 0 && y < screen.length) {
-				screen[y] = compositeTuiLine(screen[y]!, box[i]!, startX, modalW, totalWidth);
-			}
+		blitBoxIntoScreen(screen, box, startX, startY, modalW, totalWidth);
+
+		if (this.confirmInstall) {
+			this.hits.clear();
+			const cw = Math.min(Math.max(44, Math.min(64, modalW - 4)), totalWidth - 2);
+			const ch = 6;
+			const cx = Math.max(0, Math.floor((totalWidth - cw) / 2));
+			const cy = Math.max(0, Math.floor((totalHeight - ch) / 2));
+			const cInnerW = Math.max(10, cw - 2);
+			const scopeToggleBtn = "[t] scope";
+			const confirmBox = renderFloatingConfirmBox({
+				title: this.confirmInstall.skills ? "Confirm Install" : "Install Repository",
+				bodyLines: [
+					padRight(truncateToWidth(` ${paint(this.confirmInstall.detail, PALETTE.ink, PALETTE.bold)}`, cInnerW), cInnerW),
+					fillRow(` ${paint("Scope:", PALETTE.inkMuted)} ${paint(scopeLabel, PALETTE.focus, PALETTE.bold)}`, `${paint(scopeToggleBtn, PALETTE.inkMuted)} `, cInnerW),
+				],
+				yesLabel: "[y] Install",
+				noLabel: "[n] Cancel",
+				width: cw,
+				height: ch,
+				borderColor: PALETTE.focus,
+				xOffset: cx,
+				yOffset: cy,
+			});
+			blitBoxIntoScreen(screen, confirmBox.lines, cx, cy, cw, totalWidth);
+			this.hits.add(cx + 1 + Math.max(0, cInnerW - scopeToggleBtn.length - 1), cy + 2, scopeToggleBtn.length, 1, { type: "toggle_scope" });
+			if (confirmBox.yesHit) this.hits.add(confirmBox.yesHit.x, confirmBox.yesHit.y, confirmBox.yesHit.width, 1, { type: "action", action: "confirm_install_yes" });
+			if (confirmBox.noHit) this.hits.add(confirmBox.noHit.x, confirmBox.noHit.y, confirmBox.noHit.width, 1, { type: "action", action: "confirm_install_no" });
 		}
 	}
 }

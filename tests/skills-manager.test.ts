@@ -291,6 +291,16 @@ test("SkillsModalController renders repo tree, directly installs repos, expands 
 
 	modal.handleInput("\r");
 	await flushAsync();
+	assert.equal(calls.add.length, 0);
+	const confirmScreen = Array.from({ length: 28 }, () => " ".repeat(108));
+	modal.composite(confirmScreen, 108, 28, true);
+	const confirmRendered = stripAnsiCodes(confirmScreen.join("\n"));
+	assert.ok(confirmRendered.includes("Install Repository") && confirmRendered.includes("[y] Install") && confirmRendered.includes("[n] Cancel"));
+	modal.handleInput("n");
+	assert.equal(calls.add.length, 0);
+	modal.handleInput("\r");
+	modal.handleInput("y");
+	await flushAsync();
 	assert.equal(calls.add.length, 1);
 	assert.deepEqual(calls.add[0], {
 		source: "pbakaus/impeccable",
@@ -314,6 +324,7 @@ test("SkillsModalController renders repo tree, directly installs repos, expands 
 
 	modal.handleInput("j");
 	modal.handleInput("\r");
+	modal.handleInput("\r");
 	await flushAsync();
 	assert.equal(calls.add.length, 2);
 	assert.deepEqual(calls.add[1], {
@@ -331,6 +342,7 @@ test("SkillsModalController renders repo tree, directly installs repos, expands 
 	modal.handleInput("\t");
 
 	modal.handleInput("\r");
+	modal.handleInput("y");
 	await flushAsync();
 	assert.equal(calls.add.length, 3);
 	assert.deepEqual(calls.add[2], {
