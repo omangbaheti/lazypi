@@ -5,6 +5,8 @@ const RESET = "\x1b[0m";
 const SGR_SEQUENCE_RE = /\x1b\[([0-9;:]*)m/g;
 const NON_SGR_ESCAPE_RE =
 	/\x1b_pi:c\x07|\x1b\[[0-9;:]*m|\x1b\][\s\S]*?(?:\x07|\x1b\\)|\x1b[PX^_][\s\S]*?(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+const SAFE_OSC8_RE = /^\x1b\]8;;(?:(?:https?:\/\/|file:\/\/|mailto:)[^\x00-\x1f\x7f]{1,2048})?(?:\x07|\x1b\\)$/i;
+const FIRST_OSC8_URL_RE = /\x1b\]8;[^;]*;((?:https?:\/\/|file:\/\/|mailto:)[^\x00-\x1f\x7f]{1,2048})(?:\x07|\x1b\\)/i;
 const UNSAFE_C0_RE = /[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g;
 const INTERNAL_RESET_RE = /\x1b\[0?m/g;
 const STRIP_ALL_SGR_AND_CURSOR_RE = /\x1b_pi:c\x07|\x1b\[[0-9;:]*m/g;
@@ -48,7 +50,11 @@ export function sanitizeTerminalLine(line: string): string {
 	const hasCursorMarker = out.includes("\x1b_pi:c\x07");
 	if (hasCursorMarker) out = out.replaceAll("\x1b_pi:c\x07", CURSOR_MARKER_SENTINEL);
 	if (out.includes("\x1b")) {
-		out = out.replace(NON_SGR_ESCAPE_RE, (seq) => (seq.startsWith("\x1b[") && seq.endsWith("m") ? seq : ""));
+		out = out.replace(NON_SGR_ESCAPE_RE, (seq) => {
+			if (seq.startsWith("\x1b[") && seq.endsWith("m")) return seq;
+			if (SAFE_OSC8_RE.test(seq)) return seq.endsWith("\x07") ? `${seq.slice(0, -1)}\x1b\\` : seq;
+			return "";
+		});
 	}
 	if (out.includes("\r")) out = out.replace(/\r/g, "");
 	if (UNSAFE_C0_RE.test(out)) {
@@ -56,6 +62,11 @@ export function sanitizeTerminalLine(line: string): string {
 		out = out.replace(UNSAFE_C0_RE, "");
 	}
 	return hasCursorMarker ? out.replaceAll(CURSOR_MARKER_SENTINEL, "\x1b_pi:c\x07") : out;
+}
+
+export function extractFirstOsc8Link(line: string): string | undefined {
+	if (!line || !line.includes("\x1b]8;")) return undefined;
+	return FIRST_OSC8_URL_RE.exec(line)?.[1];
 }
 
 export const PALETTE = {
